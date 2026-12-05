@@ -1,40 +1,72 @@
 import express from "express";
+import compression from "compression";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import crypto from "crypto";
 import nodemailer from "nodemailer";
-import { initializeApp, getApps } from "firebase-admin/app";
+import { initializeApp, getApps, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
+import { getAppCheck } from "firebase-admin/app-check";
 import Stripe from "stripe";
 import fs from "fs";
-
-import {
-  scheduleFeedbackRequest,
-  processScheduledFeedbackQueue,
-  getFeedbackByToken,
-  submitFeedbackAnswer,
-  getAllFeedbackRequests,
-  resolveFeedbackAlert,
-} from "./server/feedbackShieldService";
+import { createOnlineBookingRouter } from "./server/onlineBookingRoutes";
 
 dotenv.config({ override: true });
 
-// Initialize Firebase Admin SDK using settings from firebase-applet-config.json if available
+// Helper to sanitize environment variables (removes quotes, leading/trailing whitespace, and invisible unicode characters)
+const sanitizeEnv = (val?: string | null): string => {
+  if (!val) return "";
+  return val
+    .replace(/[\u200B-\u200D\uFEFF\u2060]/g, "")
+    .trim()
+    .replace(/^['"`]+|['"`]+$/g, "")
+    .trim();
+};
+
+function parseFirebaseServiceAccount(): Record<string, any> | null {
+  const raw = sanitizeEnv(process.env.FIREBASE_SERVICE_ACCOUNT);
+  if (!raw) return null;
+  try {
+    if (raw.startsWith("{")) {
+      return JSON.parse(raw);
+    }
+    const decoded = Buffer.from(raw, "base64").toString("utf8").trim();
+    if (decoded.startsWith("{")) {
+      return JSON.parse(decoded);
+    }
+  } catch (err: any) {
+    console.warn("[Firebase Admin] Invalid FIREBASE_SERVICE_ACCOUNT secret format:", err?.message || err);
+  }
+  return null;
+}
+
+let adminCredentialsConfigured = false;
+
+// Initialize Firebase Admin SDK using Service Account Secret when available, falling back to projectId
 try {
   if (getApps().length === 0) {
     const configPath = path.join(process.cwd(), "firebase-applet-config.json");
-    if (fs.existsSync(configPath)) {
-      const config = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+    const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf-8")) : {};
+    const serviceAccount = parseFirebaseServiceAccount();
+
+    if (serviceAccount && serviceAccount.client_email && serviceAccount.private_key) {
+      initializeApp({
+        credential: cert(serviceAccount as any),
+        projectId: config.projectId || serviceAccount.project_id,
+      });
+      adminCredentialsConfigured = true;
+      console.log("[Firebase Admin] Initialized with full Service Account credentials for projectId:", config.projectId || serviceAccount.project_id);
+    } else if (config.projectId) {
       initializeApp({
         projectId: config.projectId,
       });
-      console.log("[Firebase Admin] Initialized successfully with projectId:", config.projectId);
+      console.warn("[Firebase Admin] Initialized with projectId only (FIREBASE_SERVICE_ACCOUNT not set). Server Firestore writes may require Service Account credentials.");
     } else {
       initializeApp();
-      console.log("[Firebase Admin] Initialized successfully using default credentials");
+      console.log("[Firebase Admin] Initialized using default environment credentials");
     }
   }
 } catch (e: any) {
@@ -65,23 +97,345 @@ function getAdminDb() {
   return getFirestore();
 }
 
+interface AuthenticatedRequest extends express.Request {
+  authUser?: {
+    uid: string;
+    email?: string;
+    emailVerified?: boolean;
+  };
+  rawBody?: string;
+}
+
+async function requireAuth(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  const enforceAppCheck = sanitizeEnv(process.env.FIREBASE_APPCHECK_ENFORCE).toLowerCase() === "true";
+  const appCheckHeader = String(req.headers["x-firebase-appcheck"] || "").trim();
+  if (appCheckHeader || enforceAppCheck) {
+    if (!appCheckHeader && enforceAppCheck) {
+      return res.status(401).json({ success: false, error: "Verifica di sicurezza App Check mancante." });
+    }
+    if (appCheckHeader) {
+      try {
+        await getAppCheck().verifyToken(appCheckHeader);
+      } catch (appCheckErr: any) {
+        console.warn("[AppCheck Middleware] Invalid App Check token:", appCheckErr?.message || appCheckErr);
+        if (enforceAppCheck) {
+          return res.status(401).json({ success: false, error: "Token di integrità App Check non valido." });
+        }
+      }
+    }
+  }
+
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ success: false, error: "Autenticazione richiesta (Token mancante)." });
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return res.status(401).json({ success: false, error: "Token di autenticazione vuoto." });
+  }
+  try {
+    const decoded = await getAuth().verifyIdToken(idToken);
+    req.authUser = {
+      uid: decoded.uid,
+      email: decoded.email,
+      emailVerified: decoded.email_verified,
+    };
+    return next();
+  } catch (err: any) {
+    console.warn("[Auth Middleware] Invalid Firebase ID token:", err?.message || err);
+    return res.status(401).json({ success: false, error: "Sessione non valida o scaduta. Ricarica la pagina o effettua di nuovo l'accesso." });
+  }
+}
+
+async function isAuthorizedTenant(authUid: string, requestedOwnerId: string): Promise<boolean> {
+  if (!authUid || !requestedOwnerId) return false;
+  if (authUid === requestedOwnerId) return true;
+  if (!adminCredentialsConfigured) return false;
+  try {
+    const db = getAdminDb();
+    const userDoc = await db.collection("users").doc(authUid).get();
+    if (userDoc.exists && userDoc.data()?.tenant_id === requestedOwnerId) return true;
+    const teamDoc = await db.collection("team").doc(authUid).get();
+    if (teamDoc.exists && teamDoc.data()?.ownerId === requestedOwnerId) return true;
+  } catch (err) {
+    console.warn("[Auth Tenant Check] Could not verify team membership:", err);
+  }
+  return false;
+}
+
+const EPHEMERAL_VERIFICATION_SECRET = crypto.randomBytes(32).toString("hex");
+function getVerificationSecret(): string {
+  return (
+    sanitizeEnv(process.env.SESSION_SECRET) ||
+    sanitizeEnv(process.env.STRIPE_SECRET_KEY) ||
+    EPHEMERAL_VERIFICATION_SECRET
+  );
+}
+
+function escapeHtmlStr(input: unknown): string {
+  return String(input ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getClientIp(req: express.Request): string {
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    return xff.split(",")[0].trim();
+  }
+  if (Array.isArray(xff) && xff.length > 0) {
+    return String(xff[0]).trim();
+  }
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+const rateLimitStore = new Map<string, number[]>();
+function checkRateLimit(bucketKey: string, maxRequests: number, windowMs: number): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const existing = (rateLimitStore.get(bucketKey) || []).filter((ts) => ts > cutoff);
+
+  if (existing.length >= maxRequests) {
+    const oldest = existing[0] || now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    rateLimitStore.set(bucketKey, existing);
+    return { allowed: false, retryAfterSec };
+  }
+
+  existing.push(now);
+  rateLimitStore.set(bucketKey, existing);
+
+  // Light periodic pruning to keep memory bounded
+  if (rateLimitStore.size > 5000) {
+    for (const [k, timestamps] of rateLimitStore.entries()) {
+      if (timestamps.length === 0 || timestamps[timestamps.length - 1] < now - 60 * 60 * 1000) {
+        rateLimitStore.delete(k);
+      }
+    }
+  }
+
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function isAllowedPublicOrigin(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "sforbiciasmart.app" ||
+      host === "www.sforbiciasmart.app" ||
+      host.endsWith(".sforbiciasmart.app") ||
+      host.endsWith(".run.app")
+    ) {
+      return true;
+    }
+    if (process.env.NODE_ENV !== "production" && (host === "localhost" || host === "127.0.0.1")) {
+      return true;
+    }
+    const envAppUrl = sanitizeEnv(process.env.APP_URL);
+    if (envAppUrl) {
+      try {
+        if (new URL(envAppUrl).hostname.toLowerCase() === host) return true;
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function resolvePublicAppUrl(req: express.Request, preferredUrl?: string): string {
+  const candidates: string[] = [];
+  if (preferredUrl && typeof preferredUrl === "string") candidates.push(preferredUrl.trim());
+  const origin = req.get("origin");
+  if (origin) candidates.push(origin.trim());
+  const referer = req.get("referer");
+  if (referer) {
+    try {
+      candidates.push(new URL(referer).origin);
+    } catch {
+      // ignore invalid referer
+    }
+  }
+  const envAppUrl = sanitizeEnv(process.env.APP_URL);
+  if (envAppUrl) candidates.push(envAppUrl);
+
+  for (const candidate of candidates) {
+    if (candidate && isAllowedPublicOrigin(candidate)) {
+      try {
+        return new URL(candidate).origin.replace(/\/+$/, "");
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  const forwardedHost = (req.get("x-forwarded-host") || req.get("host") || "").trim();
+  if (forwardedHost) {
+    const proto = req.get("x-forwarded-proto") || (forwardedHost.includes("localhost") ? "http" : "https");
+    const constructed = `${proto}://${forwardedHost}`;
+    if (isAllowedPublicOrigin(constructed)) {
+      return constructed.replace(/\/+$/, "");
+    }
+  }
+
+  return "https://sforbiciasmart.app";
+}
+
+async function resolveTenantAccess(
+  authUid: string,
+  authEmail?: string
+): Promise<{
+  ownerId: string;
+  plan: string;
+  role: "owner" | "receptionist" | "operator";
+  allowedSalonIds: string[] | null;
+  resolvedFromDb: boolean;
+}> {
+  if (!adminCredentialsConfigured) {
+    return { ownerId: authUid, plan: "unknown", role: "owner", allowedSalonIds: null, resolvedFromDb: false };
+  }
+
+  const db = getAdminDb();
+  let ownerId = authUid;
+  let role: "owner" | "receptionist" | "operator" = "owner";
+  let matchedTeamDoc: FirebaseFirestore.DocumentData | null = null;
+
+  const classifyTeamDoc = (t: FirebaseFirestore.DocumentData): "receptionist" | "operator" => {
+    const accType = String(t.accountType || "").trim().toLowerCase();
+    const roleStr = String(t.role || "").trim().toLowerCase();
+    if (accType === "operator") return "operator";
+    if (accType === "receptionist" || roleStr === "receptionist") return "receptionist";
+    return "operator";
+  };
+
+  const fetchStaffTeamDoc = async (expectedOwnerId?: string): Promise<FirebaseFirestore.DocumentData | null> => {
+    const teamUidSnap = await db.collection("team").doc(authUid).get();
+    if (teamUidSnap.exists) {
+      const td = teamUidSnap.data() || {};
+      if (!expectedOwnerId || String(td.ownerId || "") === expectedOwnerId) {
+        return td;
+      }
+    }
+    if (authEmail) {
+      const teamEmailSnap = await db.collection("team").doc(authEmail.trim().toLowerCase()).get();
+      if (teamEmailSnap.exists) {
+        const td = teamEmailSnap.data() || {};
+        if (!expectedOwnerId || String(td.ownerId || "") === expectedOwnerId) {
+          return td;
+        }
+      }
+    }
+    return null;
+  };
+
+  const userSnap = await db.collection("users").doc(authUid).get();
+  if (userSnap.exists) {
+    const u = userSnap.data() || {};
+    if (u.tenant_id && typeof u.tenant_id === "string") {
+      ownerId = u.tenant_id;
+    }
+    const uRole = String(u.role || "").trim().toLowerCase();
+    if (uRole === "operator") {
+      role = "operator";
+      matchedTeamDoc = await fetchStaffTeamDoc(ownerId);
+    } else if (uRole === "receptionist") {
+      role = "receptionist";
+      matchedTeamDoc = await fetchStaffTeamDoc(ownerId);
+    } else if (ownerId !== authUid) {
+      matchedTeamDoc = await fetchStaffTeamDoc(ownerId);
+      role = matchedTeamDoc ? classifyTeamDoc(matchedTeamDoc) : "operator";
+    }
+  } else {
+    matchedTeamDoc = await fetchStaffTeamDoc();
+    if (matchedTeamDoc && matchedTeamDoc.ownerId) {
+      ownerId = String(matchedTeamDoc.ownerId);
+      if (ownerId !== authUid) role = classifyTeamDoc(matchedTeamDoc);
+    }
+  }
+
+  let allowedSalonIds: string[] | null = null;
+  if (role !== "owner") {
+    const rawIds = Array.isArray(matchedTeamDoc?.salonIds) ? matchedTeamDoc!.salonIds : [];
+    allowedSalonIds = Array.from(
+      new Set(rawIds.map((s: any) => String(s || "").trim()).filter(Boolean))
+    );
+  }
+
+  const settingsSnap = await db.collection("business_settings").doc(ownerId).get();
+  const rawPlan = settingsSnap.exists ? String(settingsSnap.data()?.userPlan || "free") : "free";
+  return { ownerId, plan: rawPlan, role, allowedSalonIds, resolvedFromDb: true };
+}
+
+function isServerProOrHigher(plan: string): boolean {
+  return plan === "pro" || plan === "elite_ai" || plan === "unlimited";
+}
+
+function isServerEliteAI(plan: string): boolean {
+  return plan === "elite_ai" || plan === "unlimited";
+}
+
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+
+// Gzip compression for all JS/CSS/HTML/SVG/JSON responses (~70% network payload reduction)
+app.use(compression({ threshold: 1024 }));
+
+// Security headers & strict CORS allowlist (enables Capacitor iOS/Android native containers without wildcard CORS)
+const NATIVE_ALLOWED_CORS_ORIGINS = new Set([
+  "https://sforbiciasmart.app",
+  "https://www.sforbiciasmart.app",
+  "capacitor://localhost",
+  "ionic://localhost",
+  "https://localhost",
+  "http://localhost",
+  "http://localhost:3000",
+]);
+
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  if (process.env.NODE_ENV === "production") {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+
+  const origin = req.headers.origin;
+  if (origin && (NATIVE_ALLOWED_CORS_ORIGINS.has(origin) || isAllowedPublicOrigin(origin))) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Firebase-AppCheck");
+    res.setHeader("Access-Control-Max-Age", "600");
+  }
+
+  if (req.method === "OPTIONS") {
+    return res.status(204).end();
+  }
+  return next();
+});
 
 app.use(express.json({
+  limit: "15mb",
   verify: (req: any, res, buf) => {
     req.rawBody = buf.toString();
   }
 }));
 
 let aiClient: GoogleGenAI | null = null;
+let lastApiKeyUsed = "";
 
 function getGeminiClient(): GoogleGenAI {
-  if (!aiClient) {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      throw new Error("La chiave API di Gemini (GEMINI_API_KEY) non è configurata nei Secrets dell'applicazione.");
-    }
+  const apiKey = sanitizeEnv(process.env.GEMINI_API_KEY);
+  if (!apiKey) {
+    throw new Error("La chiave API di Gemini (GEMINI_API_KEY) non è configurata nei Secrets dell'applicazione.");
+  }
+  if (!aiClient || lastApiKeyUsed !== apiKey) {
     aiClient = new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -90,13 +444,247 @@ function getGeminiClient(): GoogleGenAI {
         },
       },
     });
+    lastApiKeyUsed = apiKey;
   }
   return aiClient;
 }
 
-// 1. Live Check / API Health
-app.get("/api/health", (req, res) => {
-  res.json({ status: "ok", service: "SforbiciaSmart Backend" });
+// ==========================================
+// SELF-HEALING GEMINI MODEL WATERFALL & CREDIT MONITOR
+// ==========================================
+const TEXT_MODELS_WATERFALL = [
+  process.env.GEMINI_TEXT_MODEL,
+  "gemini-3.8-flash",
+  "gemini-flash-latest",
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
+].filter(Boolean) as string[];
+
+const IMAGE_MODELS_WATERFALL = [
+  process.env.GEMINI_IMAGE_MODEL,
+  "gemini-nano-banana-2.1",
+  "gemini-3.1-flash-lite-image",
+  "gemini-3-pro-image",
+].filter(Boolean) as string[];
+
+let cachedWorkingTextModel: string | null = null;
+let cachedWorkingImageModel: string | null = null;
+let prepayDepletedUntil = 0;
+
+function isPrepayDepletedError(err: any): boolean {
+  const msg = String(err?.message || err || "");
+  return (
+    msg.includes('"code":402') ||
+    msg.includes("prepayment credits are depleted") ||
+    msg.includes("RESOURCE_EXHAUSTED")
+  );
+}
+
+function isModelNotFoundError(err: any): boolean {
+  const msg = String(err?.message || err || "");
+  return msg.includes("404") || msg.includes("NOT_FOUND") || msg.includes("not found");
+}
+
+async function discoverFallbackModel(ai: GoogleGenAI, type: "text" | "image"): Promise<string | null> {
+  try {
+    const pager = await ai.models.list();
+    const names: string[] = [];
+    for await (const m of pager) {
+      if (m?.name) {
+        names.push(m.name.replace(/^models\//, ""));
+      }
+    }
+    if (type === "image") {
+      return (
+        names.find((n) => n.includes("flash") && n.includes("image")) ||
+        names.find((n) => n.includes("banana") || n.includes("image")) ||
+        null
+      );
+    }
+    return (
+      names.find((n) => n.includes("3.8-flash")) ||
+      names.find((n) => n === "gemini-flash-latest") ||
+      names.find((n) => n.includes("flash-lite")) ||
+      names.find((n) => n.includes("flash") && !n.includes("image") && !n.includes("tts") && !n.includes("live")) ||
+      null
+    );
+  } catch {
+    return null;
+  }
+}
+
+async function generateTextWithWaterfall(options: {
+  contents: any;
+  systemInstruction?: string;
+  responseMimeType?: string;
+  timeoutMs?: number;
+}): Promise<{ text: string; modelUsed: string }> {
+  if (Date.now() < prepayDepletedUntil) {
+    throw new Error("PREPAY_CREDITS_DEPLETED_CACHED");
+  }
+
+  const ai = getGeminiClient();
+  const orderedModels = cachedWorkingTextModel
+    ? [cachedWorkingTextModel, ...TEXT_MODELS_WATERFALL.filter((m) => m !== cachedWorkingTextModel)]
+    : [...TEXT_MODELS_WATERFALL];
+
+  const runCall = async (modelName: string) => {
+    const config: Record<string, any> = {};
+    if (options.systemInstruction) config.systemInstruction = options.systemInstruction;
+    if (options.responseMimeType) config.responseMimeType = options.responseMimeType;
+
+    const callPromise = ai.models.generateContent({
+      model: modelName,
+      contents: options.contents,
+      config: Object.keys(config).length > 0 ? config : undefined,
+    });
+
+    if (options.timeoutMs) {
+      return await Promise.race([
+        callPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`Timeout ${options.timeoutMs}ms on ${modelName}`)), options.timeoutMs)
+        ),
+      ]);
+    }
+    return await callPromise;
+  };
+
+  let lastErr: any = null;
+  for (const modelName of orderedModels) {
+    try {
+      const response = await runCall(modelName);
+      const text = (response.text || "").trim();
+      if (text) {
+        cachedWorkingTextModel = modelName;
+        prepayDepletedUntil = 0;
+        return { text, modelUsed: modelName };
+      }
+    } catch (err: any) {
+      lastErr = err;
+      if (isPrepayDepletedError(err)) {
+        prepayDepletedUntil = Date.now() + 5 * 60 * 1000;
+        throw err;
+      }
+      if (cachedWorkingTextModel === modelName && isModelNotFoundError(err)) {
+        cachedWorkingTextModel = null;
+      }
+    }
+  }
+
+  // Tier 3: Dynamic model discovery if all known aliases changed
+  const discovered = await discoverFallbackModel(ai, "text");
+  if (discovered && !orderedModels.includes(discovered)) {
+    const response = await runCall(discovered);
+    const text = (response.text || "").trim();
+    if (text) {
+      cachedWorkingTextModel = discovered;
+      prepayDepletedUntil = 0;
+      return { text, modelUsed: discovered };
+    }
+  }
+
+  throw lastErr || new Error("Nessun modello Gemini disponibile.");
+}
+
+async function generateImageWithWaterfall(options: {
+  parts: any[];
+  aspectRatio?: string;
+  imageSize?: "1K" | "2K" | "4K";
+  bypassCacheCheck?: boolean;
+}): Promise<{ imageDataUrl: string; modelUsed: string; textNote?: string }> {
+  if (!options.bypassCacheCheck && Date.now() < prepayDepletedUntil) {
+    throw new Error("PREPAY_CREDITS_DEPLETED_CACHED");
+  }
+
+  const ai = getGeminiClient();
+  const orderedModels = cachedWorkingImageModel
+    ? [cachedWorkingImageModel, ...IMAGE_MODELS_WATERFALL.filter((m) => m !== cachedWorkingImageModel)]
+    : [...IMAGE_MODELS_WATERFALL];
+
+  const extractImage = (response: any, modelName: string) => {
+    const parts = response?.candidates?.[0]?.content?.parts ?? [];
+    let imageDataUrl = "";
+    let textNote = "";
+    for (const part of parts) {
+      if (part.inlineData?.data) {
+        const mime = part.inlineData.mimeType || "image/png";
+        imageDataUrl = `data:${mime};base64,${part.inlineData.data}`;
+      } else if (part.text) {
+        textNote += part.text + " ";
+      }
+    }
+    if (imageDataUrl) {
+      cachedWorkingImageModel = modelName;
+      prepayDepletedUntil = 0;
+      return { imageDataUrl, modelUsed: modelName, textNote: textNote.trim() };
+    }
+    return null;
+  };
+
+  let lastErr: any = null;
+  for (const modelName of orderedModels) {
+    try {
+      const supportsImageSize =
+        modelName === "gemini-nano-banana-2.1" || modelName === "gemini-3-pro-image";
+      const imageConfig: Record<string, string> = {};
+      if (options.aspectRatio) imageConfig.aspectRatio = options.aspectRatio;
+      if (options.imageSize && supportsImageSize) imageConfig.imageSize = options.imageSize;
+
+      const response = await ai.models.generateContent({
+        model: modelName,
+        contents: { parts: options.parts },
+        config: Object.keys(imageConfig).length > 0 ? { imageConfig } : undefined,
+      });
+      const extracted = extractImage(response, modelName);
+      if (extracted) return extracted;
+    } catch (err: any) {
+      lastErr = err;
+      if (isPrepayDepletedError(err)) {
+        prepayDepletedUntil = Date.now() + 5 * 60 * 1000;
+        throw err;
+      }
+      if (cachedWorkingImageModel === modelName && isModelNotFoundError(err)) {
+        cachedWorkingImageModel = null;
+      }
+    }
+  }
+
+  // Tier 3: Dynamic image model discovery
+  const discovered = await discoverFallbackModel(ai, "image");
+  if (discovered && !orderedModels.includes(discovered)) {
+    const response = await ai.models.generateContent({
+      model: discovered,
+      contents: { parts: options.parts },
+    });
+    const extracted = extractImage(response, discovered);
+    if (extracted) return extracted;
+  }
+
+  throw lastErr || new Error("Nessun modello Gemini Image disponibile.");
+}
+
+// 1. Live Check / API Health & Firestore Connectivity Probe
+app.get("/api/health", async (_req, res) => {
+  let dbStatus: "connected" | "client-sdk-only" | "degraded" = adminCredentialsConfigured
+    ? "connected"
+    : "client-sdk-only";
+
+  if (adminCredentialsConfigured) {
+    try {
+      await getAdminDb().collection("business_settings").limit(1).get();
+      dbStatus = "connected";
+    } catch {
+      dbStatus = "degraded";
+    }
+  }
+
+  res.status(dbStatus === "degraded" ? 503 : 200).json({
+    status: dbStatus === "degraded" ? "degraded" : "ok",
+    service: "SforbiciaSmart Backend",
+    database: dbStatus,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Stripe integrations and webhook services are fully integrated and configured.
@@ -110,51 +698,16 @@ async function sendEmailViaZoho(options: {
   fromAddress?: string;
   ownerId?: string;
 }) {
-  let tenantId = options.ownerId;
-  if (!tenantId) {
-    try {
-      const db = getAdminDb();
-      const userSnap = await db.collection("users").where("email", "==", options.to.trim().toLowerCase()).get();
-      if (!userSnap.empty) {
-        const userData = userSnap.docs[0].data();
-        tenantId = userData.tenant_id || userData.id || userSnap.docs[0].id;
-      }
-    } catch (err) {
-      console.warn("Could not retrieve tenantId for SMTP custom settings lookup:", err);
-    }
-  }
+  // Load strictly from .env / Secrets (no Firestore lookup or hardcoded passwords)
+  const smtpHost = sanitizeEnv(process.env.MAIL_HOST) || "smtppro.zoho.eu";
+  const smtpPort = process.env.MAIL_PORT ? parseInt(sanitizeEnv(process.env.MAIL_PORT), 10) : 465;
+  const mailUser = sanitizeEnv(process.env.MAIL_USERNAME) || "info@sforbiciasmart.app";
+  const mailPass = sanitizeEnv(process.env.MAIL_PASSWORD) || null;
+  const mailFromName = options.fromName || sanitizeEnv(process.env.MAIL_FROM_NAME) || "SforbiciaSmart";
+  const mailFromAddr = options.fromAddress || sanitizeEnv(process.env.MAIL_FROM_ADDRESS) || sanitizeEnv(process.env.MAIL_FROM_ADDR) || mailUser;
 
-  // Load from Env by default
-  let smtpHost = process.env.MAIL_HOST || "smtppro.zoho.eu";
-  let smtpPort = process.env.MAIL_PORT ? parseInt(process.env.MAIL_PORT, 10) : 465;
-  let mailUser = process.env.MAIL_USERNAME || "info@sforbiciasmart.app";
-  let mailPass = process.env.MAIL_PASSWORD ? process.env.MAIL_PASSWORD.trim() : null;
-  if (!mailPass || mailPass === "" || mailPass === "MY_MAIL_PASSWORD" || mailPass === "YOUR_ZOHO_APP_PASSWORD_HERE" || mailPass === "0TGZLr6JVP9n" || mailPass === "RsFJUmcRn16H" || mailPass === "iVvKVXAy6tBV") {
-    mailPass = "3Unkk0EuZbkP";
-  }
-  let mailFromName = options.fromName || process.env.MAIL_FROM_NAME || "SforbiciaSmart";
-  let mailFromAddr = options.fromAddress || process.env.MAIL_FROM_ADDRESS || process.env.MAIL_FROM_ADDR || mailUser;
-
-  // Overwrite with Firestore settings if they exist
-  if (tenantId) {
-    try {
-      const db = getAdminDb();
-      const settingsSnap = await db.collection("business_settings").doc(tenantId).get();
-      if (settingsSnap.exists) {
-        const data = settingsSnap.data();
-        if (data) {
-          if (data.smtpHost && data.smtpHost.trim()) smtpHost = data.smtpHost.trim();
-          if (data.smtpPort) smtpPort = parseInt(data.smtpPort, 10) || 465;
-          if (data.smtpUsername && data.smtpUsername.trim()) mailUser = data.smtpUsername.trim();
-          if (data.smtpPassword && data.smtpPassword.trim()) mailPass = data.smtpPassword.trim();
-          if (data.smtpFromName && data.smtpFromName.trim()) mailFromName = data.smtpFromName.trim();
-          if (data.smtpFromAddr && data.smtpFromAddr.trim()) mailFromAddr = data.smtpFromAddr.trim();
-          console.log(`[SMTP Custom] Loaded custom SMTP config for tenant ${tenantId}: User = ${mailUser}, Host = ${smtpHost}`);
-        }
-      }
-    } catch (err: any) {
-      console.warn(`[SMTP Custom] Non-fatal: Could not load custom SMTP settings from business_settings:`, err.message || err);
-    }
+  if (!mailPass) {
+    console.warn("[SMTP Security] Attenzione: MAIL_PASSWORD non è configurata in .env!");
   }
 
   const fromName = mailFromName;
@@ -182,8 +735,14 @@ async function sendEmailViaZoho(options: {
   );
 
   let lastError: any = null;
+  const isProdRealSmtp = process.env.NODE_ENV === "production" && Boolean(mailPass);
 
-  for (const attempt of uniqueAttempts) {
+  for (let i = 0; i < uniqueAttempts.length; i++) {
+    const attempt = uniqueAttempts[i];
+    if (i > 0) {
+      // Short backoff before trying the next port to absorb transient SMTP/network blips automatically
+      await new Promise((resolve) => setTimeout(resolve, i === 1 ? 1000 : 2500));
+    }
     try {
       console.log(`[SMTP Attempt] Trying connection via ${smtpHost}:${attempt.port} (SSL/TLS Secure: ${attempt.secure})...`);
       
@@ -196,8 +755,8 @@ async function sendEmailViaZoho(options: {
           pass: mailPass
         },
         tls: {
-          rejectUnauthorized: false,
-          ciphers: "SSLv3"
+          minVersion: "TLSv1.2",
+          rejectUnauthorized: true
         },
         connectionTimeout: 10000, // 10 seconds connection timeout
         greetingTimeout: 10000,   // 10 seconds greeting timeout
@@ -221,13 +780,23 @@ async function sendEmailViaZoho(options: {
     }
   }
 
-  // If all SMTP attempts fail, fallback to a robust logged simulation to prevent the SaaS application from crashing
-  console.error(`[SMTP FATAL] All SMTP delivery routes exhausted for ${options.to}. Error of last attempt:`, lastError.message || lastError);
+  console.error(`[SMTP FATAL] All SMTP delivery routes exhausted for ${options.to}. Error of last attempt:`, lastError?.message || lastError);
+
+  if (isProdRealSmtp) {
+    return {
+      success: false,
+      host: smtpHost,
+      port: 0,
+      simulated: false,
+      warning: lastError?.message || "Consegna SMTP temporaneamente non disponibile."
+    };
+  }
+
+  // Dev / unconfigured fallback simulation
   console.log("------------------- SIMULATED EMAIL CONTENT START -------------------");
   console.log(`To: ${options.to}`);
   console.log(`Subject: ${options.subject}`);
   console.log(`Headers: From: ${fromHeader}, Reply-To: ${replyToAddr}`);
-  console.log(`Text Body: ${options.text || "No text body provided"}`);
   console.log("-------------------- SIMULATED EMAIL CONTENT END --------------------");
   
   return { 
@@ -239,18 +808,33 @@ async function sendEmailViaZoho(options: {
   };
 }
 
-// Endpoint to test SMTP configuration in real-time
-app.post("/api/smtp/test", async (req, res) => {
-  const { smtpHost, smtpPort, smtpUsername, smtpPassword, smtpFromName, smtpFromAddr, toEmail } = req.body;
-  
-  if (!smtpHost || !smtpUsername || !smtpPassword) {
-    return res.status(400).json({ success: false, error: "Campi obbligatori mancanti: Host, Username e Password." });
+// Endpoint to test SMTP configuration in real-time (platform admin only via env var)
+app.post("/api/smtp/test", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const adminEmail = sanitizeEnv(process.env.PLATFORM_ADMIN_EMAIL).toLowerCase();
+  const callerEmail = (req.authUser?.email || "").trim().toLowerCase();
+  if (!adminEmail || !callerEmail || callerEmail !== adminEmail) {
+    return res.status(403).json({ success: false, error: "Operazione riservata esclusivamente all'amministratore della piattaforma." });
   }
 
-  const port = parseInt(smtpPort, 10) || 465;
-  const target = toEmail || smtpUsername;
+  const rl = checkRateLimit(`smtp_test:${req.authUser!.uid}`, 5, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: `Troppi test ravvicinati. Riprova tra ${rl.retryAfterSec} secondi.` });
+  }
 
-  console.log(`[SMTP TEST] Verification starting for Host: ${smtpHost}:${port}, User: ${smtpUsername}, Target: ${target}`);
+  const smtpHost = sanitizeEnv(process.env.MAIL_HOST) || "smtppro.zoho.eu";
+  const smtpPort = process.env.MAIL_PORT ? parseInt(sanitizeEnv(process.env.MAIL_PORT), 10) : 465;
+  const smtpUsername = sanitizeEnv(process.env.MAIL_USERNAME);
+  const smtpPassword = sanitizeEnv(process.env.MAIL_PASSWORD);
+  const smtpFromName = sanitizeEnv(process.env.MAIL_FROM_NAME) || "SforbiciaSmart Test";
+  const smtpFromAddr = sanitizeEnv(process.env.MAIL_FROM_ADDRESS) || sanitizeEnv(process.env.MAIL_FROM_ADDR) || smtpUsername;
+  const target = callerEmail;
+
+  if (!smtpHost || !smtpUsername || !smtpPassword) {
+    return res.status(400).json({ success: false, error: "Credenziali SMTP non configurate sul server." });
+  }
+
+  const port = smtpPort || 465;
+  console.log(`[SMTP TEST] Verification starting for admin ${target}`);
 
   try {
     const transporter = nodemailer.createTransport({
@@ -262,36 +846,27 @@ app.post("/api/smtp/test", async (req, res) => {
         pass: smtpPassword.trim()
       },
       tls: {
-        rejectUnauthorized: false,
-        ciphers: "SSLv3"
+        minVersion: "TLSv1.2",
+        rejectUnauthorized: true
       },
       connectionTimeout: 10000,
       greetingTimeout: 10000
     });
 
-    // Run connection verify check
     await transporter.verify();
 
-    // Send a test email
     const fromName = smtpFromName || "SforbiciaSmart Test";
     const fromHeader = `"${fromName}" <${smtpUsername.trim()}>`;
 
     const html = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 550px; margin: 0 auto; padding: 30px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.03);">
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 550px; margin: 0 auto; padding: 30px; border: 1px solid #e2e8f0; border-radius: 16px; background-color: #ffffff;">
         <div style="text-align: center; margin-bottom: 20px;">
           <h2 style="color: #10b981; margin: 0; font-size: 24px; font-weight: 700;">✓ Connessione SMTP Riuscita!</h2>
           <p style="color: #64748b; font-size: 14px; margin-top: 5px;">Il test di connessione per SforbiciaSmart è stato superato.</p>
         </div>
-        <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 18px; border-radius: 12px; margin-bottom: 20px; font-size: 13px; line-height: 1.6; color: #334155;">
-          <strong style="color: #0f172a; display: block; margin-bottom: 8px; font-size: 14px;">Parametri verificati:</strong>
-          <strong>Server SMTP Host:</strong> ${smtpHost}<br>
-          <strong>Porta SMTP:</strong> ${port}<br>
-          <strong>Username SMTP:</strong> ${smtpUsername}<br>
-          <strong>Mittente Visivo (From Header):</strong> ${fromHeader}
-        </div>
-        <p style="font-size: 13px; color: #475569; line-height: 1.5;">Ora tutte le notifiche automatiche (es. recupero password, benvenuto, cancellazione GDPR, promemoria appuntamenti) funzioneranno perfettamente senza interruzioni.</p>
+        <p style="font-size: 13px; color: #475569; line-height: 1.5;">Le notifiche automatiche (recupero password, benvenuto, conferma GDPR, promemoria e recensioni) sono operative tramite TLS sicuro.</p>
         <div style="font-size: 11px; color: #94a3b8; text-align: center; margin-top: 25px; border-top: 1px solid #f1f5f9; padding-top: 15px;">
-          Inviato dal server di test SforbiciaSmart il ${new Date().toLocaleString('it-IT')}
+          Inviato dal server SforbiciaSmart il ${new Date().toLocaleString("it-IT")}
         </div>
       </div>
     `;
@@ -299,70 +874,78 @@ app.post("/api/smtp/test", async (req, res) => {
     await transporter.sendMail({
       from: fromHeader,
       replyTo: (smtpFromAddr || smtpUsername).trim(),
-      to: target.trim(),
+      to: target,
       subject: "✓ SforbiciaSmart - Test di Connessione SMTP Riuscito!",
-      html: html,
-      text: `Test di connessione SMTP superato con successo su ${smtpHost}:${port} per l'utente ${smtpUsername}.`
+      html,
+      text: "Test di connessione SMTP SforbiciaSmart superato con successo."
     });
 
     console.log(`[SMTP TEST] Successfully verified and test email dispatched to ${target}`);
-    return res.json({ success: true, message: "Connessione SMTP verificata e email di test inviata con successo!" });
+    return res.json({ success: true, message: "Connessione SMTP verificata e email di test inviata all'amministratore!" });
   } catch (err: any) {
-    console.error("[SMTP TEST] Connection check or email dispatch failed:", err);
-    
-    let advice = "Controlla l'host, la porta, l'indirizzo email e la password dell'applicazione. Se usi Zoho, assicurati di aver abilitato l'accesso SMTP nelle impostazioni di Zoho Mail e di aver creato una 'Password dell'applicazione' specifica per SforbiciaSmart.";
-    if (err.message && err.message.includes("535 Authentication Failed")) {
-      advice = "Errore 535: Autenticazione Fallita. La password o l'username inseriti non sono corretti. Se usi l'autenticazione a due fattori (2FA), devi generare una Password per l'Applicazione dedicata da Zoho/Gmail.";
-    } else if (err.code === "ETIMEDOUT") {
-      advice = "Timeout di Connessione. Il server SMTP non ha risposto in tempo. Verifica che la porta (es. 465 o 587) sia aperta e non sia bloccata da firewall.";
-    } else if (err.code === "ENOTFOUND") {
-      advice = "Host non trovato. L'indirizzo del server SMTP (es. smtppro.zoho.eu) non è corretto o c'è un problema di risoluzione DNS.";
-    }
-
-    return res.json({ 
-      success: false, 
-      error: err.message || "Errore sconosciuto di autenticazione o connessione.",
-      advice: advice
+    console.error("[SMTP TEST] Connection check or email dispatch failed:", err?.message || err);
+    return res.status(502).json({
+      success: false,
+      error: "Verifica connessione SMTP non riuscita. Controlla le credenziali Zoho nelle variabili ambiente del server."
     });
   }
 });
 
-// Auth: Recupero Password (Forgot Password) via Zoho Mail SMTP
+// Auth: Recupero Password (Forgot Password) via Zoho Mail SMTP (rate-limited, anti-enumeration)
 app.post("/api/auth/forgot-password", async (req, res) => {
-  const { email } = req.body;
-  if (!email) {
+  const rawEmail = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  if (!rawEmail || !emailRegex.test(rawEmail)) {
     return res.status(400).json({ success: false, error: "Inserisci un indirizzo email valido." });
   }
+
+  const clientIp = getClientIp(req);
+  const ipLimit = checkRateLimit(`forgot_ip:${clientIp}`, 10, 15 * 60 * 1000);
+  const emailLimit = checkRateLimit(`forgot_email:${rawEmail}`, 3, 15 * 60 * 1000);
+  if (!ipLimit.allowed || !emailLimit.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: "Hai effettuato troppi tentativi ravvicinati. Attendi qualche minuto prima di riprovare."
+    });
+  }
+
+  const genericOkMessage = "Se l'indirizzo email è registrato su SforbiciaSmart, riceverai a breve il link per reimpostare la password.";
 
   try {
     let resetLink = "";
     try {
-      // Generate secure reset link via Firebase Admin SDK
-      resetLink = await getAuth().generatePasswordResetLink(email.trim());
+      resetLink = await getAuth().generatePasswordResetLink(rawEmail);
     } catch (adminError: any) {
-      console.warn("Could not generate password reset link with admin SDK, falling back to manual: ", adminError.message);
+      // Do NOT send any email or bogus fallback link if the account does not exist or link cannot be generated
+      console.warn("[Forgot Password] Skipping email dispatch (account not found or link unavailable):", adminError?.code || adminError?.message);
+      return res.json({ success: true, message: genericOkMessage });
     }
 
-    const actionLink = resetLink || `https://sforbiciasmart.app/reset-password?email=${encodeURIComponent(email)}`;
+    if (!resetLink) {
+      return res.json({ success: true, message: genericOkMessage });
+    }
+
+    const safeEmail = escapeHtmlStr(rawEmail);
+    const safeLink = escapeHtmlStr(resetLink);
 
     const emailHtml = `
-      <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
+      <div style="font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
         <div style="text-align: center; margin-bottom: 24px; padding-bottom: 24px; border-bottom: 1px solid #f1f5f9;">
-          <h2 style="color: #1a3a8f; margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.5px; font-family: 'Playfair Display', Georgia, serif;">SforbiciaSmart</h2>
-          <p style="color: #64748b; font-size: 13px; margin: 4px 0 0 0; font-weight: 600; uppercase tracking-wider;">IL GESTIONALE INTELLIGENTE PER IL TUO SALONE</p>
+          <h2 style="color: #1a3a8f; margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px;">SforbiciaSmart</h2>
+          <p style="color: #64748b; font-size: 13px; margin: 4px 0 0 0; font-weight: 600; text-transform: uppercase;">IL GESTIONALE INTELLIGENTE PER IL TUO SALONE</p>
         </div>
         <div style="color: #334155; line-height: 1.6; font-size: 15px;">
           <p style="font-weight: 700; font-size: 18px; color: #1e293b; margin-top: 0;">Ripristino della Password</p>
-          <p>Abbiamo ricevuto una richiesta di ripristino della password per il tuo account associato a <strong>${email}</strong>.</p>
+          <p>Abbiamo ricevuto una richiesta di ripristino della password per il tuo account associato a <strong>${safeEmail}</strong>.</p>
           <p>Clicca sul pulsante qui sotto per reimpostare la tua password in sicurezza. Se non sei stato tu a richiederlo, ignora pure questa email.</p>
           
           <div style="text-align: center; margin: 32px 0;">
-            <a href="${actionLink}" style="background-color: #1a3a8f; color: #ffffff; padding: 14px 32px; text-decoration: none; font-size: 14px; font-weight: 700; border-radius: 10px; display: inline-block; box-shadow: 0 4px 10px rgba(26, 58, 143, 0.2);">Ripristina Password</a>
+            <a href="${safeLink}" style="background-color: #1a3a8f; color: #ffffff; padding: 14px 32px; text-decoration: none; font-size: 14px; font-weight: 700; border-radius: 10px; display: inline-block; box-shadow: 0 4px 10px rgba(26, 58, 143, 0.2);">Ripristina Password</a>
           </div>
           
           <p style="font-size: 12px; color: #64748b; background-color: #f8fafc; padding: 12px; border-radius: 8px; border: 1px dashed #e2e8f0; word-break: break-all;">
             Se il pulsante sopra non funziona, copia e incolla questo indirizzo nel tuo browser:<br>
-            <a href="${actionLink}" style="color: #1a3a8f; text-decoration: underline; font-family: monospace; display: block; margin-top: 6px;">${actionLink}</a>
+            <a href="${safeLink}" style="color: #1a3a8f; text-decoration: underline; font-family: monospace; display: block; margin-top: 6px;">${safeLink}</a>
           </p>
         </div>
         <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 12px; line-height: 1.5;">
@@ -373,34 +956,43 @@ app.post("/api/auth/forgot-password", async (req, res) => {
     `;
 
     await sendEmailViaZoho({
-      to: email,
+      to: rawEmail,
       subject: "Ripristina la tua password - SforbiciaSmart",
       html: emailHtml,
-      text: `Ripristina la tua password di SforbiciaSmart copiando questo link nel browser: ${actionLink}`
+      text: `Ripristina la tua password di SforbiciaSmart copiando questo link nel browser: ${resetLink}`
     });
 
-    return res.json({ success: true, message: "Email di recupero inviata con successo!" });
+    return res.json({ success: true, message: genericOkMessage });
   } catch (error: any) {
     console.error("Error in forgot-password API:", error);
-    return res.status(500).json({ success: false, error: error.message || "Errore durante l'invio dell'email di recupero." });
+    return res.status(500).json({ success: false, error: "Errore durante l'invio dell'email di recupero." });
   }
 });
 
-// Auth: Completamento Registrazione (Welcome Email) via Zoho Mail SMTP
-app.post("/api/auth/send-welcome-email", async (req, res) => {
-  const { email, name } = req.body;
-  if (!email) {
-    return res.status(400).json({ success: false, error: "Email mancante." });
+// Auth: Completamento Registrazione (Welcome Email) via Zoho Mail SMTP (authenticated user's own email only)
+app.post("/api/auth/send-welcome-email", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const authEmail = (req.authUser?.email || "").trim().toLowerCase();
+  const authUid = req.authUser?.uid || "";
+  if (!authEmail || !authUid) {
+    return res.status(400).json({ success: false, error: "Email dell'account autenticato non disponibile." });
+  }
+
+  const rl = checkRateLimit(`welcome:${authUid}`, 2, 60 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Email di benvenuto già inviata di recente." });
   }
 
   try {
-    const firstName = name ? name.split(" ")[0] : "Professionista";
+    const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+    const firstName = escapeHtmlStr((rawName ? rawName.split(" ")[0] : "Professionista").slice(0, 60));
+    const targetUrl = resolvePublicAppUrl(req);
+    const safeTargetUrl = escapeHtmlStr(targetUrl);
 
     const emailHtml = `
-      <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
+      <div style="font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
         <div style="text-align: center; margin-bottom: 24px; padding-bottom: 24px; border-bottom: 1px solid #f1f5f9;">
-          <h2 style="color: #1a3a8f; margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.5px; font-family: 'Playfair Display', Georgia, serif;">SforbiciaSmart</h2>
-          <p style="color: #64748b; font-size: 13px; margin: 4px 0 0 0; font-weight: 600; uppercase tracking-wider;">IL GESTIONALE INTELLIGENTE PER IL TUO SALONE</p>
+          <h2 style="color: #1a3a8f; margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px;">SforbiciaSmart</h2>
+          <p style="color: #64748b; font-size: 13px; margin: 4px 0 0 0; font-weight: 600; text-transform: uppercase;">IL GESTIONALE INTELLIGENTE PER IL TUO SALONE</p>
         </div>
         <div style="color: #334155; line-height: 1.6; font-size: 15px;">
           <p style="font-weight: 700; font-size: 18px; color: #1e293b; margin-top: 0;">Benvenuto ${firstName}! 🎉</p>
@@ -413,14 +1005,14 @@ app.post("/api/auth/send-welcome-email", async (req, res) => {
               <li style="margin-bottom: 8px;">Configura la tua sede e i servizi nel menu <strong>Servizi</strong></li>
               <li style="margin-bottom: 8px;">Aggiungi i collaboratori del tuo team nella sezione <strong>Team</strong></li>
               <li style="margin-bottom: 8px;">Inizia a registrare gli appuntamenti nell'<strong>Agenda</strong></li>
-              <li style="margin-bottom: 0;">Sfrutta il nostro modulo di <strong>Marketing AI</strong> per lanciare promozioni mirate!</li>
+              <li style="margin-bottom: 0;">Gestisci sedi, team, report e il tuo piano di abbonamento in qualsiasi momento dalla tua area account web su <strong>${safeTargetUrl}</strong></li>
             </ul>
           </div>
           
-          <p>Siamo entusiasti di averti con noi. Se hai domande, l'Assistente AI è sempre pronto a risponderti in chat.</p>
+          <p>Il tuo account cloud si sincronizza automaticamente tra web e smartphone. Se hai domande, <strong>SforbiciaSmart AI Coach</strong> è sempre pronto a guidarti in chat gratuitamente.</p>
           
           <div style="text-align: center; margin: 32px 0;">
-            <a href="https://sforbiciasmart.app" style="background-color: #1a3a8f; color: #ffffff; padding: 14px 32px; text-decoration: none; font-size: 14px; font-weight: 700; border-radius: 10px; display: inline-block; box-shadow: 0 4px 10px rgba(26, 58, 143, 0.2);">Accedi al tuo Account</a>
+            <a href="${safeTargetUrl}" style="background-color: #1a3a8f; color: #ffffff; padding: 14px 32px; text-decoration: none; font-size: 14px; font-weight: 700; border-radius: 10px; display: inline-block; box-shadow: 0 4px 10px rgba(26, 58, 143, 0.2);">Accedi al tuo Account Web</a>
           </div>
         </div>
         <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 12px; line-height: 1.5;">
@@ -432,225 +1024,1249 @@ app.post("/api/auth/send-welcome-email", async (req, res) => {
 
     try {
       await sendEmailViaZoho({
-        to: email,
+        to: authEmail,
         subject: "Benvenuto su SforbiciaSmart! Completamento Registrazione 🎉",
         html: emailHtml,
         text: "Benvenuto su SforbiciaSmart! La tua registrazione è completata con successo."
       });
       return res.json({ success: true, message: "Email di benvenuto inviata con successo!" });
     } catch (emailErr: any) {
-      console.warn("[SMTP Warn] Impossibile inviare l'email di benvenuto (previsto in ambiente di sviluppo senza credenziali SMTP attive):", emailErr.message || emailErr);
+      console.warn("[SMTP Warn] Impossibile inviare l'email di benvenuto:", emailErr.message || emailErr);
       return res.json({ 
         success: true, 
         emailSent: false, 
-        warning: "L'account è stato creato con successo, ma non è stato possibile inviare l'email di benvenuto a causa di credenziali SMTP non configurate o scadute. Puoi comunque accedere normalmente." 
+        warning: "L'account è stato creato con successo, ma l'email di benvenuto non è stata recapitata al momento." 
       });
     }
   } catch (error: any) {
     console.error("Error sending welcome email API:", error);
-    return res.status(500).json({ success: false, error: error.message || "Errore generico durante la registrazione." });
+    return res.status(500).json({ success: false, error: "Errore generico durante l'invio dell'email di benvenuto." });
   }
 });
 
+// Auth: Invio Email di Verifica Account con Bottone di Conferma
+app.post("/api/auth/send-verification-email", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const { email, uid, name, appUrl } = req.body;
+  if (!email || !uid) {
+    return res.status(400).json({ success: false, error: "Email e UID utente sono obbligatori." });
+  }
+  if (req.authUser?.uid !== String(uid).trim()) {
+    return res.status(403).json({ success: false, error: "Non autorizzato a richiedere la verifica per un altro account." });
+  }
+
+  const rl = checkRateLimit(`verify_email:${req.authUser!.uid}`, 5, 60 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Hai già richiesto diverse email di verifica. Attendi qualche minuto prima di riprovare." });
+  }
+
+  try {
+    const cleanEmail = (req.authUser?.email || email).trim().toLowerCase();
+    const cleanUid = uid.trim();
+    const firstName = escapeHtmlStr((name ? String(name).split(" ")[0] : "Professionista").slice(0, 60));
+
+    // 1. Generate secure HMAC token valid for 14 days
+    const secret = getVerificationSecret();
+    const timestamp = Date.now();
+    const signature = crypto.createHmac("sha256", secret).update(`${cleanUid}:${cleanEmail}:${timestamp}`).digest("hex");
+    const token = Buffer.from(JSON.stringify({ uid: cleanUid, email: cleanEmail, ts: timestamp, sig: signature })).toString("base64url");
+
+    // 2. Resolve Public App URL / Verification Link safely
+    const baseOrigin = resolvePublicAppUrl(req, typeof appUrl === "string" ? appUrl : undefined);
+    const verifyUrl = `${baseOrigin}/?verify_token=${token}`;
+    const safeVerifyUrl = escapeHtmlStr(verifyUrl);
+    const safeCleanEmail = escapeHtmlStr(cleanEmail);
+
+    const emailHtml = `
+      <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 28px; border: 1px solid #e2e8f0; border-radius: 20px; background-color: #ffffff; box-shadow: 0 4px 14px rgba(0,0,0,0.03);">
+        <div style="text-align: center; margin-bottom: 26px; padding-bottom: 22px; border-bottom: 1px solid #f1f5f9;">
+          <h2 style="color: #1a3a8f; margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px;">SforbiciaSmart</h2>
+          <p style="color: #64748b; font-size: 12px; margin: 4px 0 0 0; font-weight: 600; text-transform: uppercase; letter-spacing: 1px;">Verifica Ufficiale dell'Account</p>
+        </div>
+        
+        <div style="color: #334155; line-height: 1.6; font-size: 15px;">
+          <p style="font-weight: 700; font-size: 18px; color: #0f172a; margin-top: 0;">Ciao ${firstName}! 👋</p>
+          <p>Abbiamo quasi finito di preparare tutto per il tuo salone. Per garantire la massima sicurezza del tuo account e dei dati dei tuoi clienti, conferma il tuo indirizzo email cliccando sul pulsante qui sotto:</p>
+          
+          <div style="text-align: center; margin: 34px 0;">
+            <a href="${safeVerifyUrl}" style="background-color: #1a3a8f; color: #ffffff; padding: 15px 36px; text-decoration: none; font-size: 15px; font-weight: 700; border-radius: 12px; display: inline-block; box-shadow: 0 4px 12px rgba(26, 58, 143, 0.25);">✓ Verifica il mio Account</a>
+          </div>
+          
+          <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 14px 16px; border-radius: 12px; margin: 24px 0; font-size: 12px; color: #64748b;">
+            <strong style="color: #0f172a; display: block; margin-bottom: 4px;">⏰ Ricorda:</strong>
+            Hai a disposizione <strong>3 giorni di tempo</strong> dalla registrazione per confermare il tuo account e continuare a utilizzare tutte le funzionalità del gestionale senza interruzioni.
+          </div>
+
+          <p style="font-size: 12px; color: #64748b; word-break: break-all; margin-top: 24px;">
+            Se il pulsante sopra non funziona, copia e incolla questo indirizzo direttamente nella barra del browser:<br>
+            <a href="${safeVerifyUrl}" style="color: #1a3a8f; text-decoration: underline; font-family: monospace; display: block; margin-top: 6px;">${safeVerifyUrl}</a>
+          </p>
+        </div>
+
+        <div style="margin-top: 36px; padding-top: 20px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 11.5px; line-height: 1.5;">
+          <p style="margin: 0;">Questa email è stata generata automaticamente per l'account ${safeCleanEmail}.</p>
+          <p style="margin: 4px 0 0 0;">&copy; ${new Date().getFullYear()} SforbiciaSmart. Tutti i diritti riservati.</p>
+        </div>
+      </div>
+    `;
+
+    // 3. Dispatch email via Zoho Mail SMTP
+    const mailResult = await sendEmailViaZoho({
+      to: cleanEmail,
+      subject: "Verifica il tuo Account - SforbiciaSmart",
+      html: emailHtml,
+      text: `Verifica il tuo account SforbiciaSmart cliccando su questo link: ${verifyUrl}`
+    });
+
+    return res.json({ 
+      success: true, 
+      simulated: mailResult?.simulated || false,
+      sentAt: new Date().toISOString(),
+      message: "Email di verifica inviata con successo! Controlla la tua casella di posta." 
+    });
+  } catch (err: any) {
+    console.error("[Verification Email Error]:", err);
+    return res.status(500).json({ success: false, error: err.message || "Impossibile inviare l'email di verifica." });
+  }
+});
+
+// Auth: Callback di Conferma Verifica Account (chiamata dal link email o dal client)
+app.post("/api/auth/verify-email", async (req, res) => {
+  const { token } = req.body;
+  if (!token || typeof token !== "string") {
+    return res.status(400).json({ success: false, error: "Token di verifica mancante." });
+  }
+
+  try {
+    const raw = Buffer.from(token, "base64url").toString("utf8");
+    const payload = JSON.parse(raw);
+    const { uid, email, ts, sig } = payload;
+
+    if (!uid || !email || !ts || !sig || typeof sig !== "string") {
+      return res.status(400).json({ success: false, error: "Formato del token non valido." });
+    }
+
+    // Verify HMAC signature using constant-time comparison
+    const secret = getVerificationSecret();
+    const expectedSig = crypto.createHmac("sha256", secret).update(`${uid}:${email}:${ts}`).digest("hex");
+    const sigBuf = Buffer.from(sig, "utf8");
+    const expBuf = Buffer.from(expectedSig, "utf8");
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return res.status(400).json({ success: false, error: "Firma di sicurezza del token non valida o manomessa." });
+    }
+
+    // Check expiration: valid for 14 days
+    const maxAge = 14 * 24 * 60 * 60 * 1000;
+    if (Date.now() - Number(ts) > maxAge) {
+      return res.status(400).json({ success: false, error: "Il link di verifica è scaduto. Richiedine uno nuovo dalle impostazioni del tuo account." });
+    }
+
+    const verifiedAt = new Date().toISOString();
+
+    try {
+      const db = getAdminDb();
+      await db.collection("users").doc(uid).set(
+        {
+          uid,
+          email,
+          emailVerified: true,
+          emailVerifiedAt: verifiedAt,
+        },
+        { merge: true }
+      );
+      await getAuth().updateUser(uid, { emailVerified: true }).catch(() => {});
+    } catch (adminErr: any) {
+      console.error("[Email Verify Admin Write Error]:", adminErr?.message || adminErr);
+      return res.status(500).json({ success: false, error: "Errore nel salvataggio della verifica sul database." });
+    }
+
+    return res.json({
+      success: true,
+      uid,
+      email,
+      verifiedAt,
+      message: "Account verificato con successo! Ora hai accesso completo a tutte le funzionalità di SforbiciaSmart."
+    });
+  } catch (err: any) {
+    console.error("[Email Verification Processing Error]:", err);
+    return res.status(500).json({ success: false, error: "Errore durante la verifica dell'account. Il token potrebbe essere danneggiato." });
+  }
+});
+
+// ==========================================
+// SECURE RECEPTIONIST ACCOUNT MANAGEMENT (ADMIN SDK — STRICT OWNER ONLY)
+// ==========================================
+
+async function verifyStrictOwnerCaller(callerUid: string, callerEmail?: string): Promise<boolean> {
+  if (!callerUid) return false;
+  try {
+    const db = getAdminDb();
+    const userSnap = await db.collection("users").doc(callerUid).get();
+    if (userSnap.exists) {
+      const u = userSnap.data() || {};
+      const uRole = String(u.role || "").trim().toLowerCase();
+      if (uRole === "receptionist" || uRole === "operator") return false;
+      if (u.tenant_id && u.tenant_id !== callerUid) return false;
+    }
+    const teamUidSnap = await db.collection("team").doc(callerUid).get();
+    if (teamUidSnap.exists) {
+      const t = teamUidSnap.data() || {};
+      if (t.ownerId && t.ownerId !== callerUid) return false;
+    }
+    if (callerEmail) {
+      const cleanCallerEmail = callerEmail.trim().toLowerCase();
+      const teamEmailSnap = await db.collection("team").doc(cleanCallerEmail).get();
+      if (teamEmailSnap.exists) {
+        const t = teamEmailSnap.data() || {};
+        if (t.ownerId && t.ownerId !== callerUid) return false;
+      }
+    }
+    return true;
+  } catch (err: any) {
+    console.error("[verifyStrictOwnerCaller] Error:", err?.message || err);
+    return false;
+  }
+}
+
+const handleStaffAccountUpsert = async (req: AuthenticatedRequest, res: any) => {
+  const ownerUid = req.authUser?.uid || "";
+  const ownerEmail = (req.authUser?.email || "").trim().toLowerCase();
+
+  try {
+    const isOwner = await verifyStrictOwnerCaller(ownerUid, ownerEmail);
+    if (!isOwner) {
+      return res.status(403).json({
+        success: false,
+        error: "Solo il Titolare può creare o modificare gli account del team.",
+      });
+    }
+
+    const db = getAdminDb();
+    const adminAuth = getAuth();
+
+    // Verify subscription plan allows Receptionist & Operator accounts (Pro, Elite AI, or VIP Unlimited)
+    const settingsSnap = await db.collection("business_settings").doc(ownerUid).get();
+    const userPlan = String(settingsSnap.data()?.userPlan || "free").toLowerCase();
+    if (!["pro", "elite_ai", "unlimited"].includes(userPlan)) {
+      return res.status(403).json({
+        success: false,
+        error: "Gli account dedicati Receptionist e Operatore sono riservati ai piani Pro ed Elite AI.",
+      });
+    }
+
+    const {
+      memberId,
+      existingUid,
+      oldEmail,
+      name,
+      role,
+      accountType,
+      email,
+      password,
+      phone,
+      salonIds,
+      permissions,
+    } = req.body || {};
+
+    const cleanAccountType: "receptionist" | "operator" =
+      accountType === "operator" ? "operator" : "receptionist";
+    const accountLabel = cleanAccountType === "operator" ? "Operatore" : "Receptionist";
+
+    const cleanName = typeof name === "string" ? name.trim().slice(0, 128) : "";
+    const rawRole = typeof role === "string" ? role.trim().slice(0, 128) : "";
+    const resolvedDisplayRole =
+      cleanAccountType === "receptionist"
+        ? "Receptionist"
+        : rawRole && rawRole.toLowerCase() !== "receptionist" && rawRole.toLowerCase() !== "amministratore"
+        ? rawRole
+        : "Operatore";
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase().slice(0, 128) : "";
+    const cleanPassword = typeof password === "string" ? password.trim() : "";
+    const cleanPhone = typeof phone === "string" ? phone.trim().slice(0, 32) : "";
+    const cleanMemberId = typeof memberId === "string" ? memberId.trim().slice(0, 128) : "";
+    const cleanExistingUid = typeof existingUid === "string" ? existingUid.trim().slice(0, 128) : "";
+    const cleanOldEmail = typeof oldEmail === "string" ? oldEmail.trim().toLowerCase().slice(0, 128) : "";
+
+    if (!cleanName) {
+      return res.status(400).json({ success: false, error: "Il nome del collaboratore è obbligatorio." });
+    }
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.status(400).json({ success: false, error: `Inserisci un indirizzo Email valido per l'account ${accountLabel}.` });
+    }
+    if (cleanEmail === ownerEmail) {
+      return res.status(400).json({
+        success: false,
+        error: `Non puoi usare la stessa email del Titolare per creare un account ${accountLabel}.`,
+      });
+    }
+    if (cleanPassword && (cleanPassword.length < 6 || cleanPassword.length > 128)) {
+      return res.status(400).json({
+        success: false,
+        error: "La password deve contenere tra 6 e 128 caratteri.",
+      });
+    }
+
+    const cleanSalonIds: string[] = Array.isArray(salonIds)
+      ? Array.from(
+          new Set(
+            salonIds
+              .filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0 && id.trim().length <= 128)
+              .map((id: string) => id.trim())
+          )
+        ).slice(0, 100)
+      : [];
+
+    if (cleanSalonIds.length === 0) {
+      return res.status(400).json({ success: false, error: "Seleziona almeno una sede operativa." });
+    }
+
+    // Operators strictly have zero elevated receptionist permissions (no Excel export, no inventory/services edits, no Look AI)
+    const cleanPermissions =
+      cleanAccountType === "receptionist"
+        ? {
+            canExportExcel: Boolean(permissions?.canExportExcel),
+            canManageInventory: Boolean(permissions?.canManageInventory),
+            canManageServices: Boolean(permissions?.canManageServices),
+            canUseLookStudio: Boolean(permissions?.canUseLookStudio),
+          }
+        : {
+            canExportExcel: false,
+            canManageInventory: false,
+            canManageServices: false,
+            canUseLookStudio: false,
+          };
+
+    // Helper to prove an existing Firebase Auth UID strictly belongs to this owner's team (prevents cross-tenant takeover)
+    const verifyStaffOwnership = async (candidateUid: string, candidateEmail: string): Promise<{ allowed: boolean; reason?: string }> => {
+      if (!candidateUid || candidateUid === ownerUid) {
+        return { allowed: false, reason: "Non puoi modificare l'account del Titolare da questa sezione." };
+      }
+      const [bizSnap, userSnap, teamUidSnap, teamEmailSnap] = await Promise.all([
+        db.collection("business_settings").doc(candidateUid).get(),
+        db.collection("users").doc(candidateUid).get(),
+        db.collection("team").doc(candidateUid).get(),
+        candidateEmail ? db.collection("team").doc(candidateEmail).get() : Promise.resolve(null),
+      ]);
+
+      if (bizSnap.exists) {
+        return { allowed: false, reason: "Questa email appartiene già a un Titolare SforbiciaSmart. Usa un indirizzo email dedicato." };
+      }
+
+      const userData = userSnap.exists ? userSnap.data() : null;
+      const teamUidData = teamUidSnap.exists ? teamUidSnap.data() : null;
+      const teamEmailData = teamEmailSnap && teamEmailSnap.exists ? teamEmailSnap.data() : null;
+
+      if (userData?.tenant_id && userData.tenant_id !== ownerUid) {
+        return { allowed: false, reason: "Questa email è già associata a un altro salone." };
+      }
+      if (teamUidData?.ownerId && teamUidData.ownerId !== ownerUid) {
+        return { allowed: false, reason: "Questa email è già associata a un altro salone." };
+      }
+      if (teamEmailData?.ownerId && teamEmailData.ownerId !== ownerUid) {
+        return { allowed: false, reason: "Questa email è già associata a un altro salone." };
+      }
+
+      const userRoleLower = String(userData?.role || "").toLowerCase();
+      const ownedByCaller =
+        (userData?.tenant_id === ownerUid && (userRoleLower === "receptionist" || userRoleLower === "operator")) ||
+        teamUidData?.ownerId === ownerUid ||
+        teamEmailData?.ownerId === ownerUid;
+
+      if (!ownedByCaller) {
+        return {
+          allowed: false,
+          reason: `Questa email è già registrata su un altro account SforbiciaSmart. Usa un indirizzo email dedicato per l'account ${accountLabel}.`,
+        };
+      }
+      return { allowed: true };
+    };
+
+    let foundAuthByEmail: any = null;
+    try {
+      foundAuthByEmail = await adminAuth.getUserByEmail(cleanEmail);
+    } catch (err: any) {
+      if (err?.code !== "auth/user-not-found") {
+        throw err;
+      }
+    }
+
+    let targetUid = "";
+    let createdNewAuth = false;
+    let passwordUpdated = false;
+
+    // Case 1: Editing an existing staff account whose email changed
+    if (cleanExistingUid && !foundAuthByEmail) {
+      const ownership = await verifyStaffOwnership(cleanExistingUid, cleanOldEmail || cleanEmail);
+      if (!ownership.allowed) {
+        return res.status(409).json({ success: false, error: ownership.reason });
+      }
+      try {
+        await adminAuth.getUser(cleanExistingUid);
+        const updatePayload: Record<string, any> = {
+          email: cleanEmail,
+          displayName: cleanName,
+          emailVerified: true,
+          disabled: false,
+        };
+        if (cleanPassword) {
+          updatePayload.password = cleanPassword;
+          passwordUpdated = true;
+        }
+        await adminAuth.updateUser(cleanExistingUid, updatePayload);
+        await adminAuth.revokeRefreshTokens(cleanExistingUid);
+        targetUid = cleanExistingUid;
+      } catch (err: any) {
+        if (err?.code !== "auth/user-not-found") {
+          throw err;
+        }
+      }
+    }
+
+    // Case 2: Auth account with this email already exists
+    if (!targetUid && foundAuthByEmail) {
+      const ownership = await verifyStaffOwnership(foundAuthByEmail.uid, cleanEmail);
+      if (!ownership.allowed) {
+        return res.status(409).json({ success: false, error: ownership.reason });
+      }
+      targetUid = foundAuthByEmail.uid;
+      const updatePayload: Record<string, any> = {
+        displayName: cleanName,
+        emailVerified: true,
+        disabled: false,
+      };
+      if (cleanPassword) {
+        updatePayload.password = cleanPassword;
+        passwordUpdated = true;
+      }
+      await adminAuth.updateUser(targetUid, updatePayload);
+      if (cleanPassword) {
+        await adminAuth.revokeRefreshTokens(targetUid);
+      }
+    }
+
+    // Case 3: Brand new Staff Auth account (new member or promoted collaborator)
+    if (!targetUid) {
+      if (!cleanPassword) {
+        return res.status(400).json({
+          success: false,
+          error: `La Password di Accesso (minimo 6 caratteri) è obbligatoria per creare l'account ${accountLabel}.`,
+        });
+      }
+      const created = await adminAuth.createUser({
+        email: cleanEmail,
+        password: cleanPassword,
+        displayName: cleanName,
+        emailVerified: true,
+      });
+      targetUid = created.uid;
+      createdNewAuth = true;
+      passwordUpdated = true;
+    }
+
+    const nowIso = new Date().toISOString();
+    const teamPayload = {
+      name: cleanName,
+      role: resolvedDisplayRole,
+      accountType: cleanAccountType,
+      portalAccess: true,
+      phone: cleanPhone,
+      email: cleanEmail,
+      salonIds: cleanSalonIds,
+      ownerId: ownerUid,
+      uid: targetUid,
+      permissions: cleanPermissions,
+      updatedAt: nowIso,
+    };
+
+    const existingUserSnap = await db.collection("users").doc(targetUid).get();
+    const userPayload: Record<string, any> = {
+      uid: targetUid,
+      name: cleanName,
+      email: cleanEmail,
+      role: cleanAccountType,
+      tenant_id: ownerUid,
+      emailVerified: true,
+      emailVerifiedAt: existingUserSnap.data()?.emailVerifiedAt || nowIso,
+      createdAt: existingUserSnap.data()?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    const batch = db.batch();
+    batch.set(db.collection("users").doc(targetUid), userPayload, { merge: true });
+    batch.set(db.collection("team").doc(cleanEmail), teamPayload);
+    batch.set(db.collection("team").doc(targetUid), teamPayload);
+
+    // Clean up obsolete team document IDs (e.g., if promoted from auto-ID or if email changed)
+    const staleIds = new Set<string>();
+    if (cleanMemberId && cleanMemberId !== cleanEmail && cleanMemberId !== targetUid) {
+      staleIds.add(cleanMemberId);
+    }
+    if (cleanOldEmail && cleanOldEmail !== cleanEmail && cleanOldEmail !== targetUid) {
+      staleIds.add(cleanOldEmail);
+    }
+    for (const staleId of staleIds) {
+      const staleSnap = await db.collection("team").doc(staleId).get();
+      if (staleSnap.exists && staleSnap.data()?.ownerId === ownerUid) {
+        batch.delete(db.collection("team").doc(staleId));
+      }
+    }
+
+    await batch.commit();
+
+    return res.json({
+      success: true,
+      uid: targetUid,
+      accountType: cleanAccountType,
+      created: createdNewAuth,
+      passwordUpdated,
+      message: createdNewAuth
+        ? `Account ${accountLabel} creato e pronto per l'accesso.`
+        : passwordUpdated
+        ? `Account ${accountLabel} aggiornato: nuova password attiva e sessioni precedenti disconnesse.`
+        : `Profilo ${accountLabel} aggiornato con successo.`,
+    });
+  } catch (err: any) {
+    console.error("[Staff Account Upsert Error]:", err?.code || "", err?.message || err);
+    if (err?.code === "auth/email-already-exists") {
+      return res.status(409).json({
+        success: false,
+        error: "Questo indirizzo email è già in uso su un altro account.",
+      });
+    }
+    if (err?.code === "auth/invalid-password") {
+      return res.status(400).json({
+        success: false,
+        error: "La password non rispetta i requisiti minimi (almeno 6 caratteri).",
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: "Errore durante il salvataggio dell'account collaboratore. Riprova tra poco.",
+    });
+  }
+};
+
+app.post("/api/team/receptionist/upsert", requireAuth, handleStaffAccountUpsert);
+app.post("/api/team/staff-account/upsert", requireAuth, handleStaffAccountUpsert);
+
+const handleStaffAccountDelete = async (req: AuthenticatedRequest, res: any) => {
+  const ownerUid = req.authUser?.uid || "";
+  const ownerEmail = (req.authUser?.email || "").trim().toLowerCase();
+
+  try {
+    const isOwner = await verifyStrictOwnerCaller(ownerUid, ownerEmail);
+    if (!isOwner) {
+      return res.status(403).json({
+        success: false,
+        error: "Solo il Titolare può rimuovere o revocare gli account del team.",
+      });
+    }
+
+    const db = getAdminDb();
+    const adminAuth = getAuth();
+
+    const { memberId, uid, email, revokeAuthOnly } = req.body || {};
+    const cleanMemberId = typeof memberId === "string" ? memberId.trim().slice(0, 128) : "";
+    const cleanUidParam = typeof uid === "string" ? uid.trim().slice(0, 128) : "";
+    const cleanEmail = typeof email === "string" ? email.trim().toLowerCase().slice(0, 128) : "";
+
+    if (!cleanMemberId && !cleanUidParam && !cleanEmail) {
+      return res.status(400).json({ success: false, error: "Identificativo collaboratore mancante." });
+    }
+
+    // Collect verified team documents strictly belonging to ownerUid
+    const candidateTeamIds = Array.from(new Set([cleanMemberId, cleanEmail, cleanUidParam].filter(Boolean)));
+    const verifiedTeamIdsToDelete = new Set<string>();
+    let resolvedUid = "";
+    let resolvedEmail = cleanEmail;
+
+    for (const docId of candidateTeamIds) {
+      const snap = await db.collection("team").doc(docId).get();
+      if (snap.exists && snap.data()?.ownerId === ownerUid) {
+        verifiedTeamIdsToDelete.add(docId);
+        const d = snap.data()!;
+        if (d.uid && typeof d.uid === "string" && !resolvedUid) {
+          resolvedUid = d.uid.trim();
+        }
+        if (d.email && typeof d.email === "string" && !resolvedEmail) {
+          resolvedEmail = d.email.trim().toLowerCase();
+        }
+      }
+    }
+
+    // Also query by email within this ownerId in case a doc had an auto-ID
+    if (resolvedEmail) {
+      const qSnap = await db
+        .collection("team")
+        .where("ownerId", "==", ownerUid)
+        .where("email", "==", resolvedEmail)
+        .get();
+      qSnap.forEach((docSnap) => {
+        verifiedTeamIdsToDelete.add(docSnap.id);
+        const d = docSnap.data();
+        if (d.uid && typeof d.uid === "string" && !resolvedUid) {
+          resolvedUid = d.uid.trim();
+        }
+      });
+    }
+
+    if (!resolvedUid && cleanUidParam) {
+      const uSnap = await db.collection("users").doc(cleanUidParam).get();
+      if (uSnap.exists && uSnap.data()?.tenant_id === ownerUid) {
+        resolvedUid = cleanUidParam;
+      }
+    }
+
+    if (!resolvedUid && resolvedEmail && verifiedTeamIdsToDelete.size > 0) {
+      try {
+        const authUser = await adminAuth.getUserByEmail(resolvedEmail);
+        if (authUser && authUser.uid !== ownerUid) {
+          const [bizSnap, uSnap, tSnap] = await Promise.all([
+            db.collection("business_settings").doc(authUser.uid).get(),
+            db.collection("users").doc(authUser.uid).get(),
+            db.collection("team").doc(authUser.uid).get(),
+          ]);
+          const belongsToOther =
+            bizSnap.exists ||
+            (uSnap.exists && uSnap.data()?.tenant_id && uSnap.data()?.tenant_id !== ownerUid) ||
+            (tSnap.exists && tSnap.data()?.ownerId && tSnap.data()?.ownerId !== ownerUid);
+          if (!belongsToOther) {
+            resolvedUid = authUser.uid;
+          }
+        }
+      } catch (err: any) {
+        if (err?.code !== "auth/user-not-found") {
+          console.warn("[Receptionist Delete] getUserByEmail warning:", err?.message || err);
+        }
+      }
+    }
+
+    if (verifiedTeamIdsToDelete.size === 0 && !resolvedUid) {
+      return res.status(404).json({
+        success: false,
+        error: "Collaboratore non trovato o non appartenente al tuo salone.",
+      });
+    }
+
+    // Safety check before touching Firebase Auth or /users/{resolvedUid}
+    let revokedAuth = false;
+    let canDeleteUserDoc = false;
+
+    if (resolvedUid && resolvedUid !== ownerUid) {
+      const [bizSnap, uSnap, tUidSnap] = await Promise.all([
+        db.collection("business_settings").doc(resolvedUid).get(),
+        db.collection("users").doc(resolvedUid).get(),
+        db.collection("team").doc(resolvedUid).get(),
+      ]);
+
+      const safeToRevoke =
+        !bizSnap.exists &&
+        (!uSnap.exists || uSnap.data()?.tenant_id === ownerUid) &&
+        (!tUidSnap.exists || tUidSnap.data()?.ownerId === ownerUid);
+
+      if (safeToRevoke) {
+        if (tUidSnap.exists && tUidSnap.data()?.ownerId === ownerUid) {
+          verifiedTeamIdsToDelete.add(resolvedUid);
+        }
+        if (uSnap.exists && uSnap.data()?.tenant_id === ownerUid) {
+          canDeleteUserDoc = true;
+        }
+        try {
+          await adminAuth.revokeRefreshTokens(resolvedUid);
+          await adminAuth.deleteUser(resolvedUid);
+          revokedAuth = true;
+        } catch (authErr: any) {
+          if (authErr?.code === "auth/user-not-found") {
+            revokedAuth = true;
+          } else {
+            console.error("[Receptionist Delete Auth Error]:", authErr?.message || authErr);
+            throw authErr;
+          }
+        }
+      }
+    }
+
+    // Delete verified Firestore documents atomically
+    const batch = db.batch();
+    if (canDeleteUserDoc && resolvedUid) {
+      batch.delete(db.collection("users").doc(resolvedUid));
+    }
+
+    if (revokeAuthOnly) {
+      // Only remove the /team/{uid} mirror doc when demoting a Receptionist to a non-login role
+      if (resolvedUid && verifiedTeamIdsToDelete.has(resolvedUid)) {
+        batch.delete(db.collection("team").doc(resolvedUid));
+      }
+    } else {
+      for (const docId of verifiedTeamIdsToDelete) {
+        batch.delete(db.collection("team").doc(docId));
+      }
+    }
+
+    await batch.commit();
+
+    return res.json({
+      success: true,
+      revokedAuth,
+      message: revokeAuthOnly
+        ? "Accesso al portale revocato immediatamente."
+        : "Collaboratore eliminato e accesso al portale revocato definitivamente.",
+    });
+  } catch (err: any) {
+    console.error("[Staff Account Delete Error]:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: "Errore durante la revoca o eliminazione dell'account collaboratore. Riprova.",
+    });
+  }
+};
+
+app.post("/api/team/receptionist/delete", requireAuth, handleStaffAccountDelete);
+app.post("/api/team/staff-account/delete", requireAuth, handleStaffAccountDelete);
+
+function normalizeApplePrivateKey(raw: string): string {
+  const cleaned = sanitizeEnv(raw);
+  if (!cleaned) return "";
+
+  const formatPemFromHeaders = (text: string): string | null => {
+    const match = text.match(/-----BEGIN PRIVATE KEY-----([\s\S]*?)-----END PRIVATE KEY-----/);
+    if (!match) return null;
+    const base64Body = match[1].replace(/\\n/g, "").replace(/\s+/g, "");
+    if (!base64Body) return null;
+    const chunks = base64Body.match(/.{1,64}/g) || [base64Body];
+    return `-----BEGIN PRIVATE KEY-----\n${chunks.join("\n")}\n-----END PRIVATE KEY-----`;
+  };
+
+  // 1. Direct PEM (multiline, escaped \n, or space-collapsed single line)
+  const directPem = formatPemFromHeaders(cleaned);
+  if (directPem) return directPem;
+
+  // 2. Base64-encoded full PEM
+  try {
+    const decoded = Buffer.from(cleaned.replace(/\s+/g, ""), "base64").toString("utf8").trim();
+    const decodedPem = formatPemFromHeaders(decoded);
+    if (decodedPem) return decodedPem;
+  } catch {
+    // Ignore invalid base64
+  }
+
+  // 3. Raw base64 PKCS#8 body pasted without BEGIN/END headers
+  const compact = cleaned.replace(/\\n/g, "").replace(/\s+/g, "");
+  if (/^[A-Za-z0-9+/=]{100,}$/.test(compact)) {
+    const chunks = compact.match(/.{1,64}/g) || [compact];
+    return `-----BEGIN PRIVATE KEY-----\n${chunks.join("\n")}\n-----END PRIVATE KEY-----`;
+  }
+
+  return cleaned.replace(/\\n/g, "\n");
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
+  return buf.toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+
+function buildAppleClientSecret(clientId: string): string | null {
+  const teamId = sanitizeEnv(process.env.APPLE_TEAM_ID);
+  const keyId = sanitizeEnv(process.env.APPLE_KEY_ID);
+  const privateKeyPem = normalizeApplePrivateKey(process.env.APPLE_PRIVATE_KEY || "");
+
+  if (!teamId || !keyId || !privateKeyPem || !clientId) {
+    return null;
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: "ES256", kid: keyId, typ: "JWT" }));
+  const payload = base64UrlEncode(
+    JSON.stringify({
+      iss: teamId,
+      iat: now,
+      exp: now + 300, // 5-minute short-lived JWT
+      aud: "https://appleid.apple.com",
+      sub: clientId,
+    })
+  );
+
+  const signingInput = `${header}.${payload}`;
+  const signature = crypto.sign("sha256", Buffer.from(signingInput, "utf8"), {
+    key: privateKeyPem,
+    dsaEncoding: "ieee-p1363",
+  });
+
+  return `${signingInput}.${base64UrlEncode(signature)}`;
+}
+
+const ALLOWED_APPLE_WEB_REDIRECT_URIS = new Set([
+  "https://sforbiciasmart.app/auth/apple/callback",
+  "https://www.sforbiciasmart.app/auth/apple/callback",
+  "https://fluted-cycling-tdzmz.firebaseapp.com/__/auth/handler",
+]);
+
 /**
- * Funzione asincrona atomica per la cancellazione dell'account utente (Compliance GDPR - Diritto all'Oblio).
- * Esegue in sequenza:
- * 1. Identificazione e cancellazione di abbonamenti e clienti Stripe (per evitare addebiti zombie).
- * 2. Pulizia ricorsiva e in sicurezza di tutti i dati di Firestore legati all'ownerId (in blocchi da 400 docs max).
- * 3. Eliminazione del profilo utente da Firebase Authentication.
- * 4. Invio di un'email di notifica/conferma via Zoho Mail.
- * 
- * Se uno dei passaggi critici fallisce, l'intero processo si interrompe per prevenire dati orfani.
+ * Revokes a user's Sign in with Apple authorization token via Apple's official
+ * /auth/token + /auth/revoke endpoints (required by App Store Guideline 5.1.1(v)).
  */
-export async function deleteUserAccount(userId: string, userEmailFromClient?: string, stripeCustomerIdFromClient?: string, stripeSubscriptionIdFromClient?: string): Promise<{ success: boolean; message: string }> {
-  console.log(`[GDPR Diritto all'Oblio] Avvio cancellazione completa per l'utente: ${userId}`);
+async function revokeAppleSignInToken(
+  authorizationCode: string,
+  clientType: "ios" | "web",
+  redirectUri?: string
+): Promise<{ attempted: boolean; revoked: boolean }> {
+  const cleanCode = authorizationCode.trim();
+  if (!cleanCode) return { attempted: false, revoked: false };
+
+  const clientId =
+    clientType === "ios"
+      ? sanitizeEnv(process.env.APPLE_BUNDLE_ID) || sanitizeEnv(process.env.APPLE_SERVICES_ID)
+      : sanitizeEnv(process.env.APPLE_SERVICES_ID) || sanitizeEnv(process.env.APPLE_BUNDLE_ID);
+
+  if (!clientId) {
+    console.warn("[Apple Revoke] APPLE_SERVICES_ID / APPLE_BUNDLE_ID non configurati. Revoca saltata.");
+    return { attempted: false, revoked: false };
+  }
+
+  let clientSecret: string | null = null;
+  try {
+    clientSecret = buildAppleClientSecret(clientId);
+  } catch (jwtErr: any) {
+    console.error("[Apple Revoke] Errore firma client_secret Apple:", jwtErr?.message || jwtErr);
+    return { attempted: true, revoked: false };
+  }
+
+  if (!clientSecret) {
+    console.warn("[Apple Revoke] Credenziali APPLE_TEAM_ID / APPLE_KEY_ID / APPLE_PRIVATE_KEY non configurate. Revoca saltata.");
+    return { attempted: false, revoked: false };
+  }
+
+  try {
+    // Step 1: Exchange authorization_code for refresh_token / access_token at official Apple endpoint
+    const tokenParams = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code: cleanCode,
+      grant_type: "authorization_code",
+    });
+
+    if (clientType === "web" && redirectUri && ALLOWED_APPLE_WEB_REDIRECT_URIS.has(redirectUri)) {
+      tokenParams.set("redirect_uri", redirectUri);
+    }
+
+    const tokenRes = await fetch("https://appleid.apple.com/auth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: tokenParams.toString(),
+    });
+
+    if (!tokenRes.ok) {
+      const errBody: any = await tokenRes.json().catch(() => ({}));
+      console.warn(
+        `[Apple Revoke] Scambio token Apple fallito con status ${tokenRes.status} (${errBody?.error || "unknown"}).`
+      );
+      return { attempted: true, revoked: false };
+    }
+
+    const tokenData: any = await tokenRes.json().catch(() => ({}));
+    const tokenToRevoke: string = tokenData.refresh_token || tokenData.access_token || "";
+    const tokenHint: string = tokenData.refresh_token ? "refresh_token" : "access_token";
+
+    if (!tokenToRevoke) {
+      console.warn("[Apple Revoke] Nessun refresh_token o access_token restituito da Apple.");
+      return { attempted: true, revoked: false };
+    }
+
+    // Step 2: Revoke the token at official Apple /auth/revoke endpoint
+    const revokeParams = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      token: tokenToRevoke,
+      token_type_hint: tokenHint,
+    });
+
+    const revokeRes = await fetch("https://appleid.apple.com/auth/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: revokeParams.toString(),
+    });
+
+    if (!revokeRes.ok) {
+      const revErrBody: any = await revokeRes.json().catch(() => ({}));
+      console.warn(
+        `[Apple Revoke] Chiamata /auth/revoke fallita con status ${revokeRes.status} (${revErrBody?.error || "unknown"}).`
+      );
+      return { attempted: true, revoked: false };
+    }
+
+    console.log("[Apple Revoke] Token Sign in with Apple revocato con successo (Apple 5.1.1).");
+    return { attempted: true, revoked: true };
+  } catch (err: any) {
+    console.error("[Apple Revoke] Errore durante la revoca token Apple:", err?.message || err);
+    return { attempted: true, revoked: false };
+  }
+}
+
+/**
+ * Funzione asincrona parallela per la cancellazione dell'account utente (Compliance GDPR - Diritto all'Oblio).
+ * Esegue in parallelo:
+ * - Revoca token Sign in with Apple (se applicabile, App Store Guideline 5.1.1).
+ * - Identificazione e cancellazione di abbonamenti e clienti Stripe (per evitare addebiti zombie).
+ * - Rimozione account Receptionist/staff da Firebase Authentication.
+ * - Pulizia parallela di tutte le 16 collezioni Firestore legate all'ownerId (in blocchi da 400 docs max).
+ * Quindi rimuove l'utente titolare da Firebase Authentication e invia l'email di conferma GDPR via Zoho Mail.
+ */
+export async function deleteUserAccount(
+  userId: string,
+  userEmailFromClient?: string,
+  stripeCustomerIdFromClient?: string,
+  stripeSubscriptionIdFromClient?: string,
+  appleRevocation?: { authorizationCode?: string; redirectUri?: string; clientType?: "ios" | "web" }
+): Promise<{ success: boolean; message: string; backendFirestoreCleaned: boolean; appleTokenRevoked: boolean }> {
+  console.log(`[GDPR Diritto all'Oblio] Avvio cancellazione parallela completa per l'utente: ${userId}`);
   const db = getAdminDb();
 
-  // PASSAGGIO 0: Recupero delle info dell'utente da Firebase Auth prima della cancellazione
-  let email = userEmailFromClient || "";
-  if (!email) {
-    try {
-      const userRecord = await getAuth().getUser(userId);
-      email = userRecord.email || "";
-    } catch (authErr: any) {
-      console.warn(`[Account Delete] Impossibile recuperare l'utente da Firebase Auth (previsto in ambiente container):`, authErr.message || authErr);
-    }
-  }
+  // PASSAGGIO 0: Lettura parallela di email Auth, business_settings, users (staff) e team
+  const [authEmailResolved, settingsSnapResult, tenantUsersSnapResult, teamSnapResult] = await Promise.all([
+    userEmailFromClient
+      ? Promise.resolve(userEmailFromClient)
+      : getAuth()
+          .getUser(userId)
+          .then((r) => r.email || "")
+          .catch((authErr: any) => {
+            console.warn(`[Account Delete] Impossibile recuperare l'utente da Firebase Auth:`, authErr.message || authErr);
+            return "";
+          }),
+    db
+      .collection("business_settings")
+      .doc(userId)
+      .get()
+      .catch((dbErr: any) => {
+        console.warn(`[Account Delete] Impossibile leggere business_settings dal database backend:`, dbErr.message || dbErr);
+        return null;
+      }),
+    db
+      .collection("users")
+      .where("tenant_id", "==", userId)
+      .get()
+      .catch(() => null),
+    db
+      .collection("team")
+      .where("ownerId", "==", userId)
+      .get()
+      .catch(() => null),
+  ]);
+
+  const email = authEmailResolved || "";
   console.log(`[Account Delete] Utente identificato con email: ${email}`);
 
-  // PASSAGGIO 1: Integrazione Stripe - Cancellazione Abbonamenti
   let stripeSubscriptionId = stripeSubscriptionIdFromClient;
   let stripeCustomerId = stripeCustomerIdFromClient;
-
-  try {
-    const settingsDoc = await db.collection("business_settings").doc(userId).get();
-    if (settingsDoc.exists) {
-      const data = settingsDoc.data();
-      if (data) {
-        if (!stripeSubscriptionId && data.stripeSubscriptionId) {
-          stripeSubscriptionId = data.stripeSubscriptionId;
-        }
-        if (!stripeCustomerId && data.stripeCustomerId) {
-          stripeCustomerId = data.stripeCustomerId;
-        }
+  if (settingsSnapResult && settingsSnapResult.exists) {
+    const settingsData = settingsSnapResult.data();
+    if (settingsData) {
+      if (!stripeSubscriptionId && settingsData.stripeSubscriptionId) {
+        stripeSubscriptionId = settingsData.stripeSubscriptionId;
+      }
+      if (!stripeCustomerId && settingsData.stripeCustomerId) {
+        stripeCustomerId = settingsData.stripeCustomerId;
       }
     }
-  } catch (dbErr: any) {
-    console.warn(`[Account Delete] Impossibile leggere business_settings dal database backend:`, dbErr.message || dbErr);
   }
 
-  if (stripeSubscriptionId && !stripeSubscriptionId.startsWith("sub_mock_")) {
+  // PASSAGGIO 1 + 2: Esecuzione PARALLELA di Revoca Apple, Cancellazione Stripe, Rimozione Staff Auth e Pulizia 16 Collezioni Firestore
+  const appleRevokeTask = async (): Promise<boolean> => {
+    if (!appleRevocation?.authorizationCode) return false;
+    const revResult = await revokeAppleSignInToken(
+      appleRevocation.authorizationCode,
+      appleRevocation.clientType === "ios" ? "ios" : "web",
+      appleRevocation.redirectUri
+    );
+    return revResult.revoked;
+  };
+
+  const stripeCleanupTask = async (): Promise<void> => {
     try {
-      console.log(`[Account Delete] Rilevato abbonamento Stripe attivo: ${stripeSubscriptionId}. Avvio annullamento...`);
       const keys = await getStripeKeys(userId);
-      if (keys.useReal) {
-        const stripe = getStripeInstance(keys.apiKey);
-        await stripe.subscriptions.cancel(stripeSubscriptionId);
-        console.log(`[Account Delete] Abbonamento Stripe ${stripeSubscriptionId} annullato con successo.`);
-      } else {
-        console.log(`[Account Delete] Stripe reale non configurato. Abbonamento simulato annullato localmente.`);
+      if (!keys.useReal) {
+        console.log(`[Account Delete] Stripe reale non configurato. Nessuna sottoscrizione live da annullare.`);
+        return;
+      }
+      const stripe = getStripeInstance(keys.apiKey);
+      const resolvedCustomerId = await resolveStripeCustomerIdForOwner(
+        stripe,
+        userId,
+        stripeCustomerId,
+        email || undefined
+      );
+      const cancelledSubIds = new Set<string>();
+
+      if (resolvedCustomerId) {
+        const allSubs = await stripe.subscriptions.list({
+          customer: resolvedCustomerId,
+          status: "all",
+          limit: 100,
+        });
+        await Promise.all(
+          allSubs.data
+            .filter((sub) => sub.status !== "canceled" && sub.status !== "incomplete_expired")
+            .map(async (sub) => {
+              try {
+                await stripe.subscriptions.cancel(sub.id);
+                cancelledSubIds.add(sub.id);
+                console.log(`[Account Delete] Abbonamento Stripe ${sub.id} annullato con successo.`);
+              } catch (subErr: any) {
+                console.error(`[Account Delete] Errore annullamento sub ${sub.id}:`, subErr?.message || subErr);
+              }
+            })
+        );
+      }
+
+      if (
+        stripeSubscriptionId &&
+        !stripeSubscriptionId.startsWith("sub_mock_") &&
+        !cancelledSubIds.has(stripeSubscriptionId)
+      ) {
+        try {
+          const existingSub = await stripe.subscriptions.retrieve(stripeSubscriptionId);
+          if (existingSub.status !== "canceled" && existingSub.status !== "incomplete_expired") {
+            await stripe.subscriptions.cancel(stripeSubscriptionId);
+            console.log(`[Account Delete] Abbonamento Stripe ${stripeSubscriptionId} annullato con successo.`);
+          }
+        } catch (subErr: any) {
+          console.warn(`[Account Delete] Sub fallback ${stripeSubscriptionId}:`, subErr?.message || subErr);
+        }
       }
     } catch (stripeErr: any) {
-      console.error(`[Account Delete] Errore critico durante la cancellazione Stripe per ${userId}:`, stripeErr.message || stripeErr);
+      console.error(`[Account Delete] Errore durante la pulizia Stripe per ${userId}:`, stripeErr.message || stripeErr);
     }
-  } else {
-    console.log(`[Account Delete] Nessun abbonamento Stripe attivo trovato o fornito per l'utente ${userId}. Procedo con l'eliminazione dei dati.`);
-  }
+  };
 
-  // PASSAGGIO 2: Pulizia dei dati in Firestore per tutte le collezioni associate all'ownerId
-  const collectionsToDelete = [
-    "salons",
-    "team",
-    "customers",
-    "services",
-    "inventory",
-    "appointments",
-    "custom_prices",
-    "reports_history",
-    "campaigns",
-    "product_sales",
-    "categories",
-    "business_settings"
-  ];
+  const firestoreAndStaffTask = async (): Promise<boolean> => {
+    const collectionsToDelete = [
+      "salons",
+      "team",
+      "customers",
+      "services",
+      "inventory",
+      "appointments",
+      "custom_prices",
+      "reports_history",
+      "campaigns",
+      "product_sales",
+      "categories",
+      "reserved_slots",
+      "salon_expenses",
+      "waitlist",
+      "winback_promos",
+      "technical_sheets",
+      "online_booking_configs",
+      "online_booking_requests",
+      "business_settings"
+    ];
 
-  try {
-    for (const colName of collectionsToDelete) {
-      const colRef = db.collection(colName);
-      const snapshot = await colRef.where("ownerId", "==", userId).get();
-      
-      if (!snapshot.empty) {
-        const docs = snapshot.docs;
-        let deletedInCol = 0;
-        const batchSize = 400; // Sotto il limite di 500 di Firestore per garantire l'atomicità di ogni batch
+    try {
+      const secondaryAuthUids = new Set<string>();
+      const secondaryAuthEmails = new Set<string>();
 
+      if (tenantUsersSnapResult) {
+        tenantUsersSnapResult.docs.forEach((docSnap) => {
+          const d = docSnap.data() || {};
+          const uidCandidate = String(d.uid || docSnap.id || "").trim();
+          if (uidCandidate && uidCandidate !== userId) {
+            secondaryAuthUids.add(uidCandidate);
+          }
+        });
+      }
+
+      if (teamSnapResult) {
+        teamSnapResult.docs.forEach((docSnap) => {
+          const d = docSnap.data() || {};
+          const uidCandidate = String(d.uid || "").trim();
+          if (uidCandidate && uidCandidate !== userId) {
+            secondaryAuthUids.add(uidCandidate);
+          }
+          const hasPortalAccount =
+            String(d.role || "").toLowerCase() === "receptionist" ||
+            d.accountType === "operator" ||
+            d.portalAccess === true ||
+            Boolean(uidCandidate);
+          if (hasPortalAccount && typeof d.email === "string" && d.email.includes("@")) {
+            secondaryAuthEmails.add(d.email.trim().toLowerCase());
+          }
+        });
+      }
+
+      const batchSize = 400;
+      const deleteSnapshotInBatches = async (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
         for (let i = 0; i < docs.length; i += batchSize) {
           const batch = db.batch();
-          const chunk = docs.slice(i, i + batchSize);
-          chunk.forEach((doc) => {
-            batch.delete(doc.ref);
-          });
+          docs.slice(i, i + batchSize).forEach((d) => batch.delete(d.ref));
           await batch.commit();
-          deletedInCol += chunk.length;
         }
-        console.log(`[Account Delete] Eliminati con successo ${deletedInCol} documenti dalla collezione '${colName}'`);
-      }
+      };
+
+      const staffAuthCleanup = async () => {
+        await Promise.all(
+          Array.from(secondaryAuthEmails).map(async (recEmail) => {
+            try {
+              const recUser = await getAuth().getUserByEmail(recEmail);
+              if (recUser.uid && recUser.uid !== userId) {
+                secondaryAuthUids.add(recUser.uid);
+              }
+            } catch {
+              // Utente Auth non trovato o già rimosso
+            }
+          })
+        );
+
+        await Promise.all(
+          Array.from(secondaryAuthUids).map(async (recUid) => {
+            try {
+              await getAuth().deleteUser(recUid);
+              console.log(`[Account Delete] Account Receptionist/staff ${recUid} rimosso da Firebase Auth.`);
+            } catch (recAuthErr: any) {
+              console.warn(`[Account Delete] Impossibile rimuovere utente secondario ${recUid} da Auth:`, recAuthErr?.message || recAuthErr);
+            }
+          })
+        );
+      };
+
+      // Esegue in PARALLELO la rimozione staff Auth + tutte le 16 collezioni + i doc diretti
+      await Promise.all([
+        staffAuthCleanup(),
+        ...collectionsToDelete.map(async (colName) => {
+          const snapshot =
+            colName === "team" && teamSnapResult
+              ? teamSnapResult
+              : await db.collection(colName).where("ownerId", "==", userId).get();
+          if (!snapshot.empty) {
+            await deleteSnapshotInBatches(snapshot.docs);
+            console.log(`[Account Delete] Eliminati con successo ${snapshot.docs.length} documenti dalla collezione '${colName}'`);
+          }
+        }),
+        db.collection("business_settings").doc(userId).delete(),
+        tenantUsersSnapResult && !tenantUsersSnapResult.empty
+          ? deleteSnapshotInBatches(tenantUsersSnapResult.docs)
+          : Promise.resolve(),
+        db.collection("users").doc(userId).delete(),
+      ]);
+
+      console.log(`[Account Delete] Pulizia Firestore completa in parallelo conclusa per l'ID: ${userId}`);
+      return true;
+    } catch (firestoreErr: any) {
+      console.warn(`[Account Delete] Impossibile rimuovere tutti i documenti Firestore dal backend:`, firestoreErr.message || firestoreErr);
+      console.log(`[Account Delete] Il client completerà la pulizia finale.`);
+      return false;
     }
+  };
 
-    // Eliminazione specifica del documento business_settings con ID = userId
-    await db.collection("business_settings").doc(userId).delete();
-    console.log(`[Account Delete] Rimossa configurazione business_settings diretta per l'ID: ${userId}`);
+  const [appleTokenRevoked, , backendFirestoreCleaned] = await Promise.all([
+    appleRevokeTask(),
+    stripeCleanupTask(),
+    firestoreAndStaffTask(),
+  ]);
 
-    // Eliminazione specifica dei collaboratori/staff nella collezione "users" associati a tenant_id == userId
-    const usersColRef = db.collection("users");
-    const tenantUsersSnapshot = await usersColRef.where("tenant_id", "==", userId).get();
-    if (!tenantUsersSnapshot.empty) {
-      const batch = db.batch();
-      tenantUsersSnapshot.docs.forEach((doc) => {
-        batch.delete(doc.ref);
-      });
-      await batch.commit();
-      console.log(`[Account Delete] Eliminati con successo ${tenantUsersSnapshot.docs.length} collaboratori/staff dalla collezione 'users'`);
-    }
-
-    // Eliminazione specifica del documento utente diretto del proprietario in "users"
-    await db.collection("users").doc(userId).delete();
-    console.log(`[Account Delete] Rimosso utente proprietario diretto in 'users' per l'ID: ${userId}`);
-
-  } catch (firestoreErr: any) {
-    console.warn(`[Account Delete] Impossibile rimuovere i documenti Firestore dal backend (previsto per mancanza di permessi IAM diretti della console):`, firestoreErr.message || firestoreErr);
-    console.log(`[Account Delete] Si confida nell'operazione di pulizia client-side (Zero-Trust ABAC) già completata con successo dall'utente.`);
-  }
-
-  // PASSAGGIO 3: Cancellazione definitiva dell'identità da Firebase Authentication (se possibile)
-  try {
-    await getAuth().deleteUser(userId);
-    console.log(`[Account Delete] Identità utente ${userId} rimossa con successo da Firebase Authentication (backend).`);
-  } catch (authDeleteErr: any) {
-    console.warn(`[Account Delete] Impossibile rimuovere l'identità utente dal backend (previsto in ambiente container):`, authDeleteErr.message || authDeleteErr);
-    // Non blocchiamo l'esecuzione poiché la rimozione dell'autenticazione verrà completata dal client-side SDK.
-  }
-
-  // PASSAGGIO 4: Invio email di conferma via Zoho Mail (Nodemailer)
-  // Utilizziamo un try-catch isolato per l'invio dell'email di notifica finale,
-  // in modo che eventuali problemi temporanei del server SMTP non provochino il rollback
-  // di un'eliminazione account che è già stata completata con successo nel DB e in Auth.
-  if (email) {
+  // PASSAGGIO 3: Cancellazione definitiva dell'identità titolare da Firebase Authentication
+  if (backendFirestoreCleaned) {
     try {
-      const emailHtml = `
-        <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 30px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
-          <div style="text-align: center; margin-bottom: 24px;">
-            <span style="font-size: 26px; font-weight: 800; color: #1a3a8f; font-family: sans-serif;">SforbiciaSmart</span>
-          </div>
-          <h2 style="color: #0f172a; font-size: 20px; font-weight: 700; margin-bottom: 16px; border-bottom: 2px solid #f1f5f9; padding-bottom: 12px;">Conferma di Eliminazione Account</h2>
-          <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">Gentile Utente,</p>
-          <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">Ti confermiamo che la procedura di rimozione definitiva del tuo account associato a <strong>SforbiciaSmart</strong> è stata completata con successo.</p>
-          <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">In adempimento alle normative vigenti in materia di privacy e protezione dei dati personali (<strong>Regolamento UE 2016/679 - GDPR / Diritto all'Oblio</strong>), tutti i tuoi dati aziendali, configurazioni dei saloni, storico appuntamenti, dati del team e inventario di magazzino associati all'identificativo <code>${userId}</code> sono stati permanentemente e irreversibilmente cancellati dai nostri server.</p>
-          <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">Qualsiasi abbonamento ricorrente o profilo cliente Stripe ad esso collegato è stato interrotto per evitare ogni futuro addebito.</p>
-          <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 24px;">Ti ringraziamo per la fiducia accordataci in passato e ti auguriamo il meglio per i tuoi futuri progetti professionali.</p>
-          <div style="padding-top: 16px; border-top: 1px solid #f1f5f9; color: #64748b; font-size: 11px; text-align: center; line-height: 1.4;">
-            <p>Questa è una notifica automatica di avvenuto adempimento normativo. Non è richiesta risposta a questo messaggio.</p>
-            <p style="margin-top: 4px; font-weight: bold; color: #475569;">© 2026 SforbiciaSmart SaaS Multitenant</p>
-          </div>
-        </div>
-      `;
-
-      await sendEmailViaZoho({
-        to: email,
-        subject: "Conferma eliminazione definitiva dell'account - SforbiciaSmart",
-        html: emailHtml,
-        text: `La cancellazione del tuo account SforbiciaSmart (${email}) è stata completata in conformità con il GDPR (Diritto all'oblio). Tutti i tuoi dati e gli abbonamenti Stripe attivi associati all'utente con ID ${userId} sono stati rimossi in modo irreversibile.`
-      });
-      console.log(`[Account Delete] Email di conferma inviata con successo a: ${email}`);
-    } catch (mailErr: any) {
-      console.error(`[Account Delete] Errore non bloccante durante l'invio dell'email di conferma:`, mailErr.message || mailErr);
+      await getAuth().deleteUser(userId);
+      console.log(`[Account Delete] Identità utente ${userId} rimossa con successo da Firebase Authentication (backend).`);
+    } catch (authDeleteErr: any) {
+      console.warn(`[Account Delete] Impossibile rimuovere l'identità utente dal backend:`, authDeleteErr.message || authDeleteErr);
     }
+  }
+
+  // PASSAGGIO 4: Invio email di conferma via Zoho Mail (con attesa massima 2.5s così il client risponde subito senza blocchi SMTP)
+  if (email) {
+    const safeUserId = escapeHtmlStr(userId);
+    const emailHtml = `
+      <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 30px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
+        <div style="text-align: center; margin-bottom: 24px;">
+          <span style="font-size: 26px; font-weight: 800; color: #1a3a8f; font-family: sans-serif;">SforbiciaSmart</span>
+        </div>
+        <h2 style="color: #0f172a; font-size: 20px; font-weight: 700; margin-bottom: 16px; border-bottom: 2px solid #f1f5f9; padding-bottom: 12px;">Conferma di Eliminazione Account</h2>
+        <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">Gentile Utente,</p>
+        <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">Ti confermiamo che la procedura di rimozione definitiva del tuo account associato a <strong>SforbiciaSmart</strong> è stata completata con successo.</p>
+        <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">In adempimento alle normative vigenti in materia di privacy e protezione dei dati personali (<strong>Regolamento UE 2016/679 - GDPR / Diritto all'Oblio</strong>), tutti i tuoi dati aziendali, sedi, spese, schede tecniche, prenotazioni online e configurazioni, lista d'attesa, promozioni, storico appuntamenti, dati del team, account receptionist/operatore e inventario associati all'identificativo <code>${safeUserId}</code> sono stati permanentemente e irreversibilmente cancellati dai nostri server.</p>
+        <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 12px;">Qualsiasi abbonamento ricorrente o profilo cliente Stripe ad esso collegato è stato interrotto per evitare ogni futuro addebito.</p>
+        <p style="color: #334155; font-size: 14px; line-height: 1.6; margin-bottom: 24px;">Ti ringraziamo per la fiducia accordataci in passato e ti auguriamo il meglio per i tuoi futuri progetti professionali.</p>
+        <div style="padding-top: 16px; border-top: 1px solid #f1f5f9; color: #64748b; font-size: 11px; text-align: center; line-height: 1.4;">
+          <p>Questa è una notifica automatica di avvenuto adempimento normativo. Non è richiesta risposta a questo messaggio.</p>
+          <p style="margin-top: 4px; font-weight: bold; color: #475569;">© 2026 SforbiciaSmart SaaS Multitenant</p>
+        </div>
+      </div>
+    `;
+
+    const mailPromise = sendEmailViaZoho({
+      to: email,
+      subject: "Conferma eliminazione definitiva dell'account - SforbiciaSmart",
+      html: emailHtml,
+      text: `La cancellazione del tuo account SforbiciaSmart (${email}) è stata completata in conformità con il GDPR (Diritto all'oblio). Tutti i tuoi dati, gli account receptionist e gli abbonamenti Stripe attivi associati all'utente con ID ${userId} sono stati rimossi in modo irreversibile.`
+    })
+      .then(() => {
+        console.log(`[Account Delete] Email di conferma inviata con successo a: ${email}`);
+      })
+      .catch((mailErr: any) => {
+        console.error(`[Account Delete] Errore non bloccante durante l'invio dell'email di conferma:`, mailErr.message || mailErr);
+      });
+
+    await Promise.race([
+      mailPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
   }
 
   return {
     success: true,
+    backendFirestoreCleaned,
+    appleTokenRevoked,
     message: `Account ${userId} e tutti i dati ad esso collegati sono stati eliminati definitivamente in conformità con il GDPR.`
   };
 }
 
-// API Route for GDPR Account Deletion
-app.post("/api/account/delete", async (req, res) => {
-  const { userId, email, stripeCustomerId, stripeSubscriptionId } = req.body;
+// API Route for GDPR Account Deletion (Owner authenticated only)
+app.post("/api/account/delete", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const {
+    userId,
+    email,
+    stripeCustomerId,
+    stripeSubscriptionId,
+    appleAuthorizationCode,
+    appleRedirectUri,
+    appleClientType,
+  } = req.body || {};
 
   if (!userId) {
     return res.status(400).json({ success: false, error: "L'identificativo utente (userId) è obbligatorio." });
   }
 
+  if (req.authUser?.uid !== String(userId)) {
+    return res.status(403).json({ success: false, error: "Operazione non consentita: puoi eliminare solo il tuo account." });
+  }
+
+  const sanitizedAppleCode =
+    typeof appleAuthorizationCode === "string" && appleAuthorizationCode.trim().length > 0 && appleAuthorizationCode.trim().length <= 2048
+      ? appleAuthorizationCode.trim()
+      : undefined;
+  const sanitizedAppleRedirectUri =
+    typeof appleRedirectUri === "string" && ALLOWED_APPLE_WEB_REDIRECT_URIS.has(appleRedirectUri.trim())
+      ? appleRedirectUri.trim()
+      : undefined;
+  const sanitizedAppleClientType: "ios" | "web" = appleClientType === "ios" ? "ios" : "web";
+
   try {
     const result = await deleteUserAccount(
-      userId, 
-      email, 
-      stripeCustomerId, 
-      stripeSubscriptionId
+      String(userId),
+      typeof email === "string" ? email : undefined,
+      typeof stripeCustomerId === "string" ? stripeCustomerId : undefined,
+      typeof stripeSubscriptionId === "string" ? stripeSubscriptionId : undefined,
+      sanitizedAppleCode
+        ? {
+            authorizationCode: sanitizedAppleCode,
+            redirectUri: sanitizedAppleRedirectUri,
+            clientType: sanitizedAppleClientType,
+          }
+        : undefined
     );
     return res.json(result);
   } catch (error: any) {
     console.error(`[API Account Delete] Errore critico durante la cancellazione dell'utente ${userId}:`, error);
-    return res.status(500).json({ success: false, error: error.message || "Errore sconosciuto durante l'eliminazione dell'account." });
+    return res.status(500).json({ success: false, error: "Errore interno durante l'eliminazione dell'account. Riprova tra qualche istante." });
   }
 });
 
@@ -662,35 +2278,11 @@ const STRIPE_SECRET_KEY = rawStripeApiKey;
 
 const STRIPE_WEBHOOK_SECRET = (process.env.STRIPE_WEBHOOK_SECRET || "").trim().replace(/^['"`]+|['"`]+$/g, "");
 
-// Helper to dynamicize Stripe credentials, checking business_settings in Firestore
-async function getStripeKeys(ownerId?: string) {
-  let apiKey = STRIPE_SECRET_KEY;
-  let publishableKey = process.env.VITE_STRIPE_PUBLISHABLE_KEY || "";
-  let environment = "sandbox";
-
-  if (ownerId) {
-    try {
-      const db = getAdminDb();
-      const snap = await db.collection("business_settings").doc(ownerId).get();
-      if (snap.exists) {
-        const data = snap.data();
-        if (data) {
-          if (data.stripeApiKey) {
-            apiKey = data.stripeApiKey.trim();
-          }
-          if (data.stripePublishableKey) {
-            publishableKey = data.stripePublishableKey.trim();
-          }
-          if (data.stripeEnvironment) {
-            environment = data.stripeEnvironment.trim().toLowerCase();
-          }
-        }
-      }
-    } catch (err: any) {
-      console.warn(`[Firebase Admin Info] Non-fatal: Impossibile leggere le chiavi Stripe personalizzate da Firestore per l'owner ${ownerId}:`, err.message || err);
-    }
-  }
-
+// Helper to resolve Stripe credentials strictly from environment Secrets
+async function getStripeKeys(_ownerId?: string) {
+  const apiKey = STRIPE_SECRET_KEY;
+  const publishableKey = (process.env.VITE_STRIPE_PUBLISHABLE_KEY || "").trim().replace(/^['"`]+|['"`]+$/g, "");
+  const environment = apiKey.startsWith("sk_live_") ? "production" : "sandbox";
   const useReal = !!apiKey && !apiKey.startsWith("sk_mock_") && apiKey.length > 5;
 
   return {
@@ -707,13 +2299,62 @@ const sanitizeEnvVal = (val: string | undefined, fallback: string): string => {
   return val.trim().replace(/^['"`]+|['"`]+$/g, "");
 };
 
-// Product Price IDs
-const STRIPE_PRICE_SOLO_PRO_MONTHLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_SOLO_M || process.env.STRIPE_PRICE_SOLO_PRO_MONTHLY, "price_mock_solo_pro_monthly");
-const STRIPE_PRICE_SOLO_PRO_YEARLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_SOLO_Y || process.env.STRIPE_PRICE_SOLO_PRO_YEARLY, "price_mock_solo_pro_yearly");
-const STRIPE_PRICE_NETWORK_MONTHLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_NET_M || process.env.STRIPE_PRICE_NETWORK_MONTHLY, "price_mock_network_monthly");
-const STRIPE_PRICE_NETWORK_YEARLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_NET_Y || process.env.STRIPE_PRICE_NETWORK_YEARLY, "price_mock_network_yearly");
+// Product Price IDs (Pro €20 & Elite AI €40)
+const STRIPE_PRICE_PRO_MONTHLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_PRO_M || process.env.STRIPE_PRICE_PRO_MONTHLY || process.env.VITE_STRIPE_PRICE_SOLO_M, "price_mock_pro_monthly");
+const STRIPE_PRICE_PRO_YEARLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_PRO_Y || process.env.STRIPE_PRICE_PRO_YEARLY || process.env.VITE_STRIPE_PRICE_SOLO_Y, "price_mock_pro_yearly");
 const STRIPE_PRICE_ELITE_AI_MONTHLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_ELITE_M || process.env.STRIPE_PRICE_ELITE_AI_MONTHLY, "price_mock_elite_ai_monthly");
 const STRIPE_PRICE_ELITE_AI_YEARLY = sanitizeEnvVal(process.env.VITE_STRIPE_PRICE_ELITE_Y || process.env.STRIPE_PRICE_ELITE_AI_YEARLY, "price_mock_elite_ai_yearly");
+
+function resolvePlanKeyFromPriceId(priceId?: string | null): "pro" | "elite_ai" | null {
+  if (!priceId) return null;
+  if (priceId === STRIPE_PRICE_PRO_MONTHLY || priceId === STRIPE_PRICE_PRO_YEARLY) return "pro";
+  if (priceId === STRIPE_PRICE_ELITE_AI_MONTHLY || priceId === STRIPE_PRICE_ELITE_AI_YEARLY) return "elite_ai";
+  return null;
+}
+
+function resolvePlanFromSubscription(sub: Stripe.Subscription): {
+  planKey: "pro" | "elite_ai";
+  billingCycle: "monthly" | "yearly";
+} {
+  const firstItem = sub.items?.data?.[0];
+  const price = firstItem?.price;
+  const priceId = price?.id;
+  const billingCycle: "monthly" | "yearly" =
+    price?.recurring?.interval === "year" ? "yearly" : "monthly";
+
+  // 1. Exact configured Price ID ALWAYS takes precedence (crucial after Stripe Customer Portal switches)
+  const fromPriceId = resolvePlanKeyFromPriceId(priceId);
+  if (fromPriceId) {
+    return { planKey: fromPriceId, billingCycle };
+  }
+
+  // 2. Product name / price nickname inspection
+  const productObj =
+    price?.product && typeof price.product === "object" && !("deleted" in price.product)
+      ? (price.product as Stripe.Product)
+      : null;
+  const descriptor = `${productObj?.name || ""} ${price?.nickname || ""}`.toLowerCase();
+  if (descriptor.includes("elite")) {
+    return { planKey: "elite_ai", billingCycle };
+  }
+  if (descriptor.includes("pro")) {
+    return { planKey: "pro", billingCycle };
+  }
+
+  // 3. Unit amount heuristic (€40/m or €420/y = Elite AI vs €20/m or €216/y = Pro)
+  if (typeof price?.unit_amount === "number" && price.unit_amount > 0) {
+    if (billingCycle === "yearly" ? price.unit_amount >= 30000 : price.unit_amount >= 3000) {
+      return { planKey: "elite_ai", billingCycle };
+    }
+    return { planKey: "pro", billingCycle };
+  }
+
+  // 4. Fallback to metadata
+  if (sub.metadata?.planKey === "elite_ai") {
+    return { planKey: "elite_ai", billingCycle };
+  }
+  return { planKey: "pro", billingCycle };
+}
 
 function getStripeInstance(apiKey: string): Stripe {
   return new Stripe(apiKey, {
@@ -721,23 +2362,306 @@ function getStripeInstance(apiKey: string): Stripe {
   });
 }
 
-// 1. Endpoint to generate a checkout session / URL (handles real checkout vs high-fidelity mock fallback)
-app.post("/api/stripe/create-checkout-session", async (req, res) => {
+async function resolveOwnerIdForStripeCustomer(
+  customerId?: string | null,
+  metadataOwnerId?: string | null
+): Promise<string | null> {
+  if (metadataOwnerId && typeof metadataOwnerId === "string" && metadataOwnerId.trim()) {
+    return metadataOwnerId.trim();
+  }
+  if (!customerId || !customerId.startsWith("cus_")) return null;
+  try {
+    const db = getAdminDb();
+    const snap = await db
+      .collection("business_settings")
+      .where("stripeCustomerId", "==", customerId)
+      .limit(1)
+      .get();
+    if (!snap.empty) {
+      return snap.docs[0].id;
+    }
+  } catch (err) {
+    console.warn("[Stripe] Impossibile risalire a ownerId da stripeCustomerId:", err);
+  }
+  return null;
+}
+
+async function resolveStripeCustomerIdForOwner(
+  stripe: Stripe,
+  ownerId: string,
+  candidateCustomerId?: string,
+  ownerEmail?: string
+): Promise<string | null> {
+  const db = getAdminDb();
+  let storedCustomerId = "";
+  try {
+    const snap = await db.collection("business_settings").doc(ownerId).get();
+    if (snap.exists) {
+      const d = snap.data() || {};
+      if (typeof d.stripeCustomerId === "string") {
+        storedCustomerId = d.stripeCustomerId.trim();
+      }
+    }
+  } catch (err) {
+    console.warn("[Stripe] Lettura business_settings fallita in resolveStripeCustomerIdForOwner:", err);
+  }
+
+  const verifyCustomer = async (cusId: string, requireOwnershipMatch: boolean): Promise<string | null> => {
+    if (!cusId || !cusId.startsWith("cus_") || cusId.startsWith("cus_mock_")) return null;
+    try {
+      const cus = await stripe.customers.retrieve(cusId);
+      if ("deleted" in cus && cus.deleted) return null;
+      const activeCus = cus as Stripe.Customer;
+      if (requireOwnershipMatch) {
+        const metaOwner = (activeCus.metadata?.ownerId || "").trim();
+        const emailMatch =
+          ownerEmail &&
+          activeCus.email &&
+          activeCus.email.toLowerCase().trim() === ownerEmail.toLowerCase().trim();
+        if (metaOwner && metaOwner !== ownerId) return null;
+        if (!metaOwner && !emailMatch) return null;
+      }
+      return activeCus.id;
+    } catch {
+      return null;
+    }
+  };
+
+  if (storedCustomerId) {
+    const verified = await verifyCustomer(storedCustomerId, false);
+    if (verified) return verified;
+  }
+
+  if (candidateCustomerId && candidateCustomerId !== storedCustomerId) {
+    const verified = await verifyCustomer(candidateCustomerId.trim(), true);
+    if (verified) return verified;
+  }
+
+  if (ownerEmail && ownerEmail.trim()) {
+    try {
+      const customers = await stripe.customers.list({
+        email: ownerEmail.trim(),
+        limit: 10,
+      });
+      const validCustomers = customers.data.filter((c) => !(c as any).deleted);
+      if (validCustomers.length === 1) {
+        return validCustomers[0].id;
+      }
+      if (validCustomers.length > 1) {
+        // Prefer the customer that currently holds an active subscription
+        for (const c of validCustomers) {
+          const subs = await stripe.subscriptions.list({ customer: c.id, status: "active", limit: 1 });
+          if (subs.data.length > 0) return c.id;
+        }
+        return validCustomers[0].id;
+      }
+    } catch (err) {
+      console.warn("[Stripe] Ricerca customer per email fallita:", err);
+    }
+  }
+
+  return null;
+}
+
+const ACTIVE_LIKE_SUB_STATUSES = new Set<string>(["active", "trialing", "past_due"]);
+
+async function reconcileCustomerSubscriptions(
+  stripe: Stripe,
+  ownerId: string,
+  customerId: string,
+  preferredSubId?: string
+): Promise<{
+  userPlan: string;
+  billingCycle: "monthly" | "yearly" | "";
+  subscriptionStatus: string;
+  stripeCustomerId: string;
+  stripeSubscriptionId: string;
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd: string;
+  cancelledDuplicatesCount: number;
+}> {
+  const db = getAdminDb();
+  const settingsRef = db.collection("business_settings").doc(ownerId);
+  const existingSnap = await settingsRef.get();
+  const existingData = existingSnap.exists ? (existingSnap.data() || {}) : {};
+  const isUnlimitedVip = existingData.userPlan === "unlimited";
+
+  const subsList = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "all",
+    limit: 20,
+  });
+
+  const activeLike = subsList.data.filter((s) => ACTIVE_LIKE_SUB_STATUSES.has(s.status));
+
+  if (activeLike.length === 0) {
+    const finalPlan = isUnlimitedVip ? "unlimited" : "free";
+    const updatePayload: Record<string, any> = {
+      ownerId,
+      stripeCustomerId: customerId,
+      stripeSubscriptionId: "",
+      billingCycle: "",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: "",
+      updatedAt: new Date().toISOString(),
+    };
+    if (!isUnlimitedVip) {
+      updatePayload.userPlan = "free";
+      updatePayload.subscriptionStatus = "cancelled";
+    }
+    await settingsRef.set(updatePayload, { merge: true });
+
+    return {
+      userPlan: finalPlan,
+      billingCycle: "",
+      subscriptionStatus: isUnlimitedVip ? "active" : "cancelled",
+      stripeCustomerId: customerId,
+      stripeSubscriptionId: "",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: "",
+      cancelledDuplicatesCount: 0,
+    };
+  }
+
+  // Pick single authoritative winner
+  const planRank = (sub: Stripe.Subscription) =>
+    resolvePlanFromSubscription(sub).planKey === "elite_ai" ? 2 : 1;
+
+  let winner: Stripe.Subscription | undefined;
+  if (preferredSubId) {
+    const pref = activeLike.find((s) => s.id === preferredSubId);
+    if (pref) {
+      const hasNonCancelingOther = activeLike.some(
+        (s) => s.id !== pref.id && !s.cancel_at_period_end
+      );
+      // Preferred subscription wins unless it is scheduled to cancel while another active subscription is not
+      if (!pref.cancel_at_period_end || !hasNonCancelingOther) {
+        winner = pref;
+      }
+    }
+  }
+
+  if (!winner) {
+    const sorted = [...activeLike].sort((a, b) => {
+      // 1. Non-canceling subscriptions always beat canceling ones
+      if (Boolean(a.cancel_at_period_end) !== Boolean(b.cancel_at_period_end)) {
+        return a.cancel_at_period_end ? 1 : -1;
+      }
+      // 2. Higher plan tier (elite_ai > pro)
+      const rankDiff = planRank(b) - planRank(a);
+      if (rankDiff !== 0) return rankDiff;
+      // 3. Most recently created subscription
+      return (b.created || 0) - (a.created || 0);
+    });
+    winner = sorted[0];
+  }
+
+  // Auto-cancel any duplicate active-like subscriptions so double-billing can never happen
+  let cancelledDuplicatesCount = 0;
+  for (const sub of activeLike) {
+    if (sub.id !== winner.id) {
+      try {
+        await stripe.subscriptions.cancel(sub.id);
+        cancelledDuplicatesCount++;
+        console.log(
+          `[Stripe Reconcile] Abbonamento duplicato ${sub.id} cancellato automaticamente per customer ${customerId} (mantenuto ${winner.id}).`
+        );
+      } catch (dupErr: any) {
+        console.error(
+          `[Stripe Reconcile] Impossibile cancellare abbonamento duplicato ${sub.id}:`,
+          dupErr?.message || dupErr
+        );
+      }
+    }
+  }
+
+  const { planKey: winnerPlan, billingCycle: winnerCycle } = resolvePlanFromSubscription(winner);
+  const cancelAtPeriodEnd = Boolean(winner.cancel_at_period_end);
+  const winnerPeriodEndUnix: number | undefined =
+    (winner as any).current_period_end || (winner.items?.data?.[0] as any)?.current_period_end;
+  const currentPeriodEnd = winnerPeriodEndUnix
+    ? new Date(winnerPeriodEndUnix * 1000).toISOString()
+    : "";
+
+  // Keep Stripe subscription metadata aligned with resolved plan/owner
+  if (
+    winner.metadata?.ownerId !== ownerId ||
+    winner.metadata?.planKey !== winnerPlan ||
+    winner.metadata?.billingCycle !== winnerCycle
+  ) {
+    try {
+      await stripe.subscriptions.update(winner.id, {
+        metadata: {
+          ownerId,
+          planKey: winnerPlan,
+          billingCycle: winnerCycle,
+        },
+      });
+    } catch (metaErr: any) {
+      console.warn(`[Stripe Reconcile] Aggiornamento metadata non bloccante per ${winner.id}:`, metaErr?.message || metaErr);
+    }
+  }
+
+  const finalPlan = isUnlimitedVip ? "unlimited" : winnerPlan;
+  const currentMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
+  const resetCredits = existingData.userPlan !== finalPlan && finalPlan === "elite_ai";
+
+  await settingsRef.set(
+    {
+      ownerId,
+      userPlan: finalPlan,
+      billingCycle: winnerCycle,
+      subscriptionStatus: winner.status,
+      stripeCustomerId: customerId,
+      stripeSubscriptionId: winner.id,
+      cancelAtPeriodEnd,
+      currentPeriodEnd,
+      ...(resetCredits ? { aiCreditsUsed: 0, aiCreditsMonth: currentMonth } : {}),
+      updatedAt: new Date().toISOString(),
+    },
+    { merge: true }
+  );
+
+  return {
+    userPlan: finalPlan,
+    billingCycle: winnerCycle,
+    subscriptionStatus: winner.status,
+    stripeCustomerId: customerId,
+    stripeSubscriptionId: winner.id,
+    cancelAtPeriodEnd,
+    currentPeriodEnd,
+    cancelledDuplicatesCount,
+  };
+}
+
+// 1. Endpoint to generate a checkout session OR switch an existing active subscription in-place (Opzione A with proration)
+app.post("/api/stripe/create-checkout-session", requireAuth, async (req: AuthenticatedRequest, res) => {
   const { planKey, billingCycle, ownerId, customerEmail, priceId: frontendPriceId, stripeCustomerId } = req.body;
 
   if (!planKey || !billingCycle || !ownerId) {
     return res.status(400).json({ success: false, error: "Dati di checkout mancanti o non validi." });
   }
 
-  if (planKey === "unlimited") {
-    return res.status(403).json({ success: false, error: "Operazione non consentita. Il piano 'unlimited' può essere assegnato solo manualmente." });
+  if (req.authUser?.uid !== String(ownerId)) {
+    return res.status(403).json({ success: false, error: "Non autorizzato a sottoscrivere un abbonamento per un altro account." });
   }
 
+  if (planKey === "unlimited" || (planKey !== "pro" && planKey !== "elite_ai")) {
+    return res.status(403).json({ success: false, error: "Operazione non consentita per questo piano." });
+  }
+
+  const normalizedCycle: "monthly" | "yearly" = billingCycle === "yearly" ? "yearly" : "monthly";
   const keys = await getStripeKeys(ownerId);
   const useRealStripe = keys.useReal;
 
   if (!useRealStripe) {
-    const mockUrl = `/api/stripe/mock-checkout?planKey=${planKey}&billingCycle=${billingCycle === "yearly" ? "yearly" : "monthly"}&ownerId=${ownerId}&customerEmail=${encodeURIComponent(customerEmail || "")}`;
+    if (process.env.NODE_ENV === "production") {
+      return res.status(503).json({
+        success: false,
+        error: "Servizio pagamenti temporaneamente non disponibile. Riprova più tardi."
+      });
+    }
+    const mockUrl = `/api/stripe/mock-checkout?planKey=${planKey}&billingCycle=${normalizedCycle}&ownerId=${ownerId}&customerEmail=${encodeURIComponent(customerEmail || "")}`;
     return res.json({
       success: true,
       url: mockUrl,
@@ -747,28 +2671,168 @@ app.post("/api/stripe/create-checkout-session", async (req, res) => {
 
   let priceId = frontendPriceId;
   if (!priceId) {
-    if (planKey === "solo_pro") {
-      priceId = billingCycle === "yearly" ? STRIPE_PRICE_SOLO_PRO_YEARLY : STRIPE_PRICE_SOLO_PRO_MONTHLY;
-    } else if (planKey === "network") {
-      priceId = billingCycle === "yearly" ? STRIPE_PRICE_NETWORK_YEARLY : STRIPE_PRICE_NETWORK_MONTHLY;
+    if (planKey === "pro") {
+      priceId = normalizedCycle === "yearly" ? STRIPE_PRICE_PRO_YEARLY : STRIPE_PRICE_PRO_MONTHLY;
     } else if (planKey === "elite_ai") {
-      priceId = billingCycle === "yearly" ? STRIPE_PRICE_ELITE_AI_YEARLY : STRIPE_PRICE_ELITE_AI_MONTHLY;
+      priceId = normalizedCycle === "yearly" ? STRIPE_PRICE_ELITE_AI_YEARLY : STRIPE_PRICE_ELITE_AI_MONTHLY;
     }
   }
 
   if (!priceId || priceId.startsWith("price_mock_")) {
-    const mockUrl = `/api/stripe/mock-checkout?planKey=${planKey}&billingCycle=${billingCycle === "yearly" ? "yearly" : "monthly"}&ownerId=${ownerId}&customerEmail=${encodeURIComponent(customerEmail || "")}`;
+    if (process.env.NODE_ENV === "production") {
+      return res.status(503).json({
+        success: false,
+        error: "Configurazione listino Stripe non disponibile in questo momento. Riprova più tardi."
+      });
+    }
+    const mockUrl = `/api/stripe/mock-checkout?planKey=${planKey}&billingCycle=${normalizedCycle}&ownerId=${ownerId}&customerEmail=${encodeURIComponent(customerEmail || "")}`;
     return res.json({ success: true, url: mockUrl, mock: true });
   }
 
   try {
+    const stripe = getStripeInstance(keys.apiKey);
+    const effectiveEmail = req.authUser?.email || customerEmail || undefined;
+
+    // Resolve existing Stripe Customer ID safely (prevents duplicate customers & duplicate subscriptions)
+    const resolvedCustomerId = await resolveStripeCustomerIdForOwner(
+      stripe,
+      String(ownerId),
+      typeof stripeCustomerId === "string" ? stripeCustomerId : undefined,
+      effectiveEmail
+    );
+
+    // SINGLE-SUBSCRIPTION GUARD (Opzione A):
+    // If the customer already has an active/trialing/past_due subscription, update it IN-PLACE with automatic proration
+    if (resolvedCustomerId) {
+      const existingSubs = await stripe.subscriptions.list({
+        customer: resolvedCustomerId,
+        status: "all",
+        limit: 20,
+      });
+
+      const activeSubs = existingSubs.data.filter((s) => ACTIVE_LIKE_SUB_STATUSES.has(s.status));
+
+      if (activeSubs.length > 0) {
+        // Choose primary subscription (prefer non-canceling, then most recently created)
+        const sortedActive = [...activeSubs].sort((a, b) => {
+          if (Boolean(a.cancel_at_period_end) !== Boolean(b.cancel_at_period_end)) {
+            return a.cancel_at_period_end ? 1 : -1;
+          }
+          return (b.created || 0) - (a.created || 0);
+        });
+        const primarySub = sortedActive[0];
+        const primaryItem = primarySub.items?.data?.[0];
+
+        if (!primaryItem) {
+          throw new Error("Struttura abbonamento Stripe non valida: nessun elemento associato.");
+        }
+
+        // Cancel any extra duplicate active subscriptions immediately before switching
+        for (const dup of sortedActive.slice(1)) {
+          try {
+            await stripe.subscriptions.cancel(dup.id);
+            console.log(`[Stripe Switch] Duplicato ${dup.id} rimosso prima del cambio piano per ownerId ${ownerId}.`);
+          } catch (dupErr: any) {
+            console.error(`[Stripe Switch] Errore rimozione duplicato ${dup.id}:`, dupErr?.message || dupErr);
+          }
+        }
+
+        const alreadySamePriceAndActive =
+          primaryItem.price?.id === priceId && !primarySub.cancel_at_period_end;
+
+        if (alreadySamePriceAndActive) {
+          const synced = await reconcileCustomerSubscriptions(
+            stripe,
+            String(ownerId),
+            resolvedCustomerId,
+            primarySub.id
+          );
+          return res.json({
+            success: true,
+            switchedInPlace: true,
+            alreadyActive: true,
+            realStripe: true,
+            ...synced,
+            message: "Questo piano con la stessa frequenza di fatturazione è già attivo sul tuo account.",
+          });
+        }
+
+        // Update the single subscription in-place immediately with Stripe automatic proration
+        const updatedSub = await stripe.subscriptions.update(primarySub.id, {
+          items: [
+            {
+              id: primaryItem.id,
+              price: priceId,
+            },
+          ],
+          cancel_at_period_end: false,
+          proration_behavior: "create_prorations",
+          metadata: {
+            ownerId: String(ownerId),
+            planKey,
+            billingCycle: normalizedCycle,
+          },
+        });
+
+        const synced = await reconcileCustomerSubscriptions(
+          stripe,
+          String(ownerId),
+          resolvedCustomerId,
+          updatedSub.id
+        );
+
+        const planLabel = synced.userPlan === "elite_ai" ? "Elite AI" : "Pro";
+        const cycleLabel = synced.billingCycle === "yearly" ? "Annuale" : "Mensile";
+        const wasReactivation = primaryItem.price?.id === priceId && Boolean(primarySub.cancel_at_period_end);
+
+        console.log(
+          `[Stripe Switch In-Place] Abbonamento ${updatedSub.id} aggiornato per ownerId ${ownerId} -> ${synced.userPlan} (${synced.billingCycle})`
+        );
+
+        return res.json({
+          success: true,
+          switchedInPlace: true,
+          realStripe: true,
+          ...synced,
+          message: wasReactivation
+            ? `Piano ${planLabel} (${cycleLabel}) riattivato con successo sul tuo abbonamento esistente.`
+            : `Piano aggiornato subito a ${planLabel} (${cycleLabel}) sul tuo unico abbonamento attivo. Stripe ha calcolato automaticamente la compensazione dei giorni rimanenti.`,
+        });
+      }
+    }
+
+    // No active subscription exists -> start a fresh Stripe Checkout Session
     const origin = req.headers.origin || req.headers.referer || "https://sforbiciasmart.app";
     const baseOrigin = origin.split("?")[0].replace(/\/$/, "");
-    const successUrl = `${baseOrigin}/?checkout_success=true&plan_key=${planKey}&ownerId=${ownerId}&subscription_id={CHECKOUT_SESSION_ID}`;
-    const cancelUrl = `${baseOrigin}/account`;
+    const successUrl = `${baseOrigin}/?checkout_success=true&plan_key=${planKey}&ownerId=${ownerId}&session_id={CHECKOUT_SESSION_ID}`;
+    const cancelUrl = `${baseOrigin}/?tab=account_info`;
 
-    const stripe = getStripeInstance(keys.apiKey);
-    
+    // Pre-fetch Italian fiscal details from business_settings/{ownerId} for SDI electronic invoicing
+    const fiscalMeta: Record<string, string> = {};
+    if (adminCredentialsConfigured && ownerId) {
+      try {
+        const bSnap = await getAdminDb().collection("business_settings").doc(String(ownerId)).get();
+        if (bSnap.exists) {
+          const bData = bSnap.data() || {};
+          if (bData.ragioneSociale) fiscalMeta.ragioneSociale = String(bData.ragioneSociale).slice(0, 120);
+          if (bData.partitaIvaPrincipale) fiscalMeta.partitaIva = String(bData.partitaIvaPrincipale).slice(0, 20);
+          if (bData.codiceFiscale) fiscalMeta.codiceFiscale = String(bData.codiceFiscale).slice(0, 20);
+          if (bData.sdi) fiscalMeta.sdi = String(bData.sdi).slice(0, 10);
+          if (bData.pec) fiscalMeta.pec = String(bData.pec).slice(0, 120);
+          if (bData.sedeLegale) fiscalMeta.sedeLegale = String(bData.sedeLegale).slice(0, 180);
+        }
+      } catch (fErr) {
+        console.warn("[Stripe Checkout] Impossibile leggere metadati fiscali:", fErr);
+      }
+    }
+
+    const combinedMetadata: Record<string, string> = {
+      ownerId: String(ownerId),
+      planKey,
+      billingCycle: normalizedCycle,
+      ...fiscalMeta,
+    };
+
     const sessionConfig: any = {
       payment_method_types: ["card"],
       line_items: [
@@ -778,19 +2842,21 @@ app.post("/api/stripe/create-checkout-session", async (req, res) => {
         },
       ],
       mode: "subscription",
-      metadata: {
-        ownerId,
-        planKey,
-        billingCycle,
+      metadata: combinedMetadata,
+      subscription_data: {
+        metadata: combinedMetadata,
       },
       success_url: successUrl,
       cancel_url: cancelUrl,
     };
 
-    if (stripeCustomerId && stripeCustomerId.startsWith("cus_")) {
-      sessionConfig.customer = stripeCustomerId;
+    if (resolvedCustomerId) {
+      sessionConfig.customer = resolvedCustomerId;
+      if (Object.keys(fiscalMeta).length > 0) {
+        stripe.customers.update(resolvedCustomerId, { metadata: combinedMetadata }).catch(() => {});
+      }
     } else {
-      sessionConfig.customer_email = customerEmail || undefined;
+      sessionConfig.customer_email = effectiveEmail;
     }
 
     const session = await stripe.checkout.sessions.create(sessionConfig);
@@ -802,31 +2868,39 @@ app.post("/api/stripe/create-checkout-session", async (req, res) => {
       realStripe: true
     });
   } catch (err: any) {
-    console.error("[Stripe Backend API Exception] Impossibile creare il checkout reale su Stripe:", err);
-    return res.status(500).json({ success: false, error: err.message || "Errore del server durante la creazione del checkout reale." });
+    console.error("[Stripe Backend API Exception] Impossibile creare/aggiornare abbonamento su Stripe:", err);
+    return res.status(500).json({ success: false, error: err.message || "Errore del server durante l'operazione Stripe." });
   }
 });
 
-// 2. High-fidelity checkout UI for Sandbox / Simulation Mode
-app.get("/api/stripe/mock-checkout", (req, res) => {
+// 2. High-fidelity checkout UI for Sandbox / Simulation Mode (disabled when real Stripe or production is active)
+app.get("/api/stripe/mock-checkout", async (req, res) => {
+  const keys = await getStripeKeys();
+  if (keys.useReal || process.env.NODE_ENV === "production") {
+    return res.status(403).send("<h1>Modalità sandbox non disponibile in questo ambiente</h1>");
+  }
   const { planKey, billingCycle, ownerId, customerEmail } = req.query;
 
   if (planKey === "unlimited") {
     return res.status(403).send("<h1>Operazione non consentita</h1>");
   }
   const planNames: Record<string, string> = {
-    solo_pro: "Solo Pro",
-    network: "Premium Network",
+    free: "Gratis",
+    solo_pro: "Gratis",
+    network: "Gratis",
+    pro: "Pro",
     elite_ai: "Elite AI"
   };
   const planPrices: Record<string, string> = {
-    solo_pro: billingCycle === "yearly" ? "€19,90/mese (Fatturati €238,80/anno)" : "€24,90/mese",
-    network: billingCycle === "yearly" ? "€39,90/mese (Fatturati €478,80/anno)" : "€49,90/mese",
-    elite_ai: billingCycle === "yearly" ? "€69,90/mese (Fatturati €838,80/anno)" : "€89,90/mese"
+    free: "€0,00/mese",
+    solo_pro: "€0,00/mese",
+    network: "€0,00/mese",
+    pro: billingCycle === "yearly" ? "€18,00/mese (Fatturato in unica soluzione €216,00/anno)" : "€20,00/mese",
+    elite_ai: billingCycle === "yearly" ? "€35,00/mese (Fatturato in unica soluzione €420,00/anno)" : "€40,00/mese"
   };
 
-  const planName = planNames[planKey as string] || "Premium Plan";
-  const planPrice = planPrices[planKey as string] || "€49,90/mese";
+  const planName = planNames[planKey as string] || "Pro";
+  const planPrice = planPrices[planKey as string] || "€20,00/mese";
   const email = (customerEmail as string) || "utente@sforbiciasmart.app";
 
   const mockSubId = `sub_mock_${ownerId}_${Math.floor(Math.random() * 1000000)}`;
@@ -930,15 +3004,43 @@ app.get("/api/stripe/mock-checkout", (req, res) => {
 
 // 3. Handles success callback redirects, updating the Firestore DB securely
 app.get("/api/stripe/payment-success", async (req, res) => {
-  const { plan_key, ownerId, subscription_id } = req.query;
+  const { plan_key, ownerId, subscription_id, session_id } = req.query;
 
   const finalOwnerId = ownerId as string;
-  const finalPlanKey = plan_key as string;
-  const customerId = `ctm_mock_${finalOwnerId}`;
-  const subId = (subscription_id as string) || `sub_mock_${finalOwnerId}_${Date.now()}`;
-
-  if (!finalOwnerId || !finalPlanKey) {
+  const rawPlanKey = String(plan_key || "");
+  if (!finalOwnerId || !["free", "pro", "elite_ai"].includes(rawPlanKey)) {
     return res.status(400).send("<h1>Dati di pagamento non validi o incompleti</h1>");
+  }
+
+  let finalPlanKey = rawPlanKey;
+  let customerId = `ctm_mock_${finalOwnerId}`;
+  let subId = (subscription_id as string) || `sub_mock_${finalOwnerId}_${Date.now()}`;
+
+  const keys = await getStripeKeys(finalOwnerId);
+  if (keys.useReal || process.env.NODE_ENV === "production") {
+    if (!keys.useReal || !session_id || !String(session_id).startsWith("cs_")) {
+      return res.status(403).send("<h1>Sessione di pagamento Stripe mancante o non autorizzata</h1>");
+    }
+    try {
+      const stripe = getStripeInstance(keys.apiKey);
+      const session = await stripe.checkout.sessions.retrieve(String(session_id));
+      if (session.payment_status !== "paid" && session.status !== "complete") {
+        return res.status(402).send("<h1>Pagamento non ancora confermato da Stripe</h1>");
+      }
+      if (!session.metadata?.ownerId || session.metadata.ownerId !== finalOwnerId) {
+        return res.status(403).send("<h1>Account di pagamento non corrispondente</h1>");
+      }
+      if (session.metadata?.planKey && ["pro", "elite_ai"].includes(session.metadata.planKey)) {
+        finalPlanKey = session.metadata.planKey;
+      } else {
+        return res.status(400).send("<h1>Piano associato alla sessione non valido</h1>");
+      }
+      if (typeof session.customer === "string") customerId = session.customer;
+      if (typeof session.subscription === "string") subId = session.subscription;
+    } catch (verifyErr: any) {
+      console.error("[Stripe Payment Verify Error]:", verifyErr?.message || verifyErr);
+      return res.status(400).send("<h1>Impossibile verificare la sessione Stripe</h1>");
+    }
   }
 
   try {
@@ -964,41 +3066,179 @@ app.get("/api/stripe/payment-success", async (req, res) => {
   }
 
   // Redirect back to SforbiciaSmart Frontend
-  const referer = req.headers.referer || req.headers.origin || "http://localhost:3000";
-  const baseReferer = referer.split("?")[0].replace(/\/$/, "");
+  const baseReferer = resolvePublicAppUrl(req);
   
-  const redirectUrl = `${baseReferer}/?checkout_success=true&plan_key=${finalPlanKey}&ownerId=${finalOwnerId}&subscription_id=${subId}`;
+  const redirectUrl = `${baseReferer}/?checkout_success=true&plan_key=${finalPlanKey}&ownerId=${finalOwnerId}&subscription_id=${subId}${session_id ? `&session_id=${encodeURIComponent(String(session_id))}` : ""}`;
   return res.redirect(redirectUrl);
 });
 
+// 3.4 Authenticated endpoint to cryptographically verify Stripe Checkout Session on frontend return
+app.post("/api/stripe/confirm-session", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const { sessionId } = req.body || {};
+  const uid = req.authUser?.uid;
+
+  if (!uid) {
+    return res.status(401).json({ success: false, error: "Utente non autenticato." });
+  }
+  if (!sessionId || typeof sessionId !== "string" || !sessionId.startsWith("cs_")) {
+    return res.status(400).json({ success: false, error: "Session ID Stripe mancante o non valido." });
+  }
+
+  try {
+    const keys = await getStripeKeys(uid);
+    if (!keys.useReal) {
+      return res.status(400).json({ success: false, error: "Modalità Stripe reale non attiva." });
+    }
+
+    const stripe = getStripeInstance(keys.apiKey);
+    const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+    if (session.payment_status !== "paid" && session.status !== "complete") {
+      return res.status(402).json({ success: false, error: "Pagamento non ancora confermato da Stripe." });
+    }
+
+    if (session.metadata?.ownerId && session.metadata.ownerId !== uid) {
+      return res.status(403).json({ success: false, error: "Questa sessione appartiene a un altro account." });
+    }
+
+    const customerId = typeof session.customer === "string" ? session.customer : undefined;
+    const subId = typeof session.subscription === "string" ? session.subscription : undefined;
+
+    if (customerId) {
+      const synced = await reconcileCustomerSubscriptions(stripe, uid, customerId, subId);
+      return res.json({
+        success: true,
+        ...synced,
+      });
+    }
+
+    // Fallback if session somehow has no customer ID
+    let resolvedPlan = session.metadata?.planKey || "";
+    if (resolvedPlan !== "pro" && resolvedPlan !== "elite_ai") {
+      const lineItems = await stripe.checkout.sessions.listLineItems(sessionId, { limit: 1 });
+      const priceId = lineItems.data[0]?.price?.id;
+      resolvedPlan = resolvePlanKeyFromPriceId(priceId) || "pro";
+    }
+
+    const db = getAdminDb();
+    await db.collection("business_settings").doc(uid).set(
+      {
+        ownerId: uid,
+        userPlan: resolvedPlan,
+        subscriptionStatus: "active",
+        ...(subId ? { stripeSubscriptionId: subId } : {}),
+        cancelAtPeriodEnd: false,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    return res.json({
+      success: true,
+      userPlan: resolvedPlan,
+      subscriptionStatus: "active",
+      stripeCustomerId: "",
+      stripeSubscriptionId: subId || "",
+    });
+  } catch (err: any) {
+    console.error("[Stripe Confirm Session Error]:", err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || "Errore durante la conferma del pagamento Stripe." });
+  }
+});
+
+// 3.45 Authenticated endpoint to live-reconcile Stripe subscription state & clean any legacy duplicates
+app.post("/api/stripe/sync-subscription", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const uid = req.authUser?.uid;
+  if (!uid) {
+    return res.status(401).json({ success: false, error: "Utente non autenticato." });
+  }
+
+  try {
+    const keys = await getStripeKeys(uid);
+    if (!keys.useReal) {
+      return res.json({ success: true, synced: false, message: "Stripe reale non configurato in questo ambiente." });
+    }
+
+    const stripe = getStripeInstance(keys.apiKey);
+    const customerId = await resolveStripeCustomerIdForOwner(
+      stripe,
+      uid,
+      undefined,
+      req.authUser?.email || undefined
+    );
+
+    if (!customerId) {
+      return res.json({
+        success: true,
+        synced: false,
+        message: "Nessun profilo di fatturazione Stripe associato a questo account.",
+      });
+    }
+
+    const synced = await reconcileCustomerSubscriptions(stripe, uid, customerId);
+    return res.json({
+      success: true,
+      synced: true,
+      ...synced,
+    });
+  } catch (err: any) {
+    console.error("[Stripe Sync Subscription Error]:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: err?.message || "Errore durante la sincronizzazione con Stripe.",
+    });
+  }
+});
+
 // 3.5 API endpoint to generate a Stripe Customer Portal session
-app.post("/api/stripe/create-portal-session", async (req, res) => {
+app.post("/api/stripe/create-portal-session", requireAuth, async (req: AuthenticatedRequest, res) => {
   const { ownerId, customerId } = req.body;
 
   if (!ownerId) {
     return res.status(400).json({ success: false, error: "Identificativo ownerId mancante." });
   }
+  if (req.authUser?.uid !== String(ownerId)) {
+    return res.status(403).json({ success: false, error: "Non autorizzato ad aprire il portale per questo account." });
+  }
 
   try {
     const keys = await getStripeKeys(ownerId);
-    
-    // Check if we use real Stripe and have a valid Stripe Customer ID
-    if (keys.useReal && customerId && customerId.startsWith("cus_")) {
+
+    if (keys.useReal) {
       const stripe = getStripeInstance(keys.apiKey);
-      const referer = req.headers.referer || req.headers.origin || `http://localhost:3000`;
-      const baseReferer = referer.split("?")[0].replace(/\/$/, "");
-      const returnUrl = `${baseReferer}/?tab=account_info`;
+      const effectiveCustomerId = await resolveStripeCustomerIdForOwner(
+        stripe,
+        String(ownerId),
+        typeof customerId === "string" ? customerId : undefined,
+        req.authUser?.email || undefined
+      );
 
-      const session = await stripe.billingPortal.sessions.create({
-        customer: customerId,
-        return_url: returnUrl,
+      if (effectiveCustomerId) {
+        const baseReferer = resolvePublicAppUrl(req);
+        const returnUrl = `${baseReferer}/?tab=account_info&portal_return=true`;
+
+        const session = await stripe.billingPortal.sessions.create({
+          customer: effectiveCustomerId,
+          return_url: returnUrl,
+        });
+
+        console.log(`[Stripe Portal] Creata sessione portale di fatturazione per customer ${effectiveCustomerId}`);
+        return res.json({ success: true, url: session.url, realStripe: true });
+      }
+
+      return res.status(404).json({
+        success: false,
+        error: "Non hai ancora un profilo di fatturazione Stripe attivo. Attiva prima un piano Pro o Elite AI."
       });
-
-      console.log(`[Stripe Portal] Creata sessione portale di fatturazione per customer ${customerId}`);
-      return res.json({ success: true, url: session.url, realStripe: true });
     }
 
-    // In case of simulation / fallback
+    // In case of simulation / fallback (disabled in production)
+    if (process.env.NODE_ENV === "production") {
+      return res.status(503).json({
+        success: false,
+        error: "Portale di fatturazione temporaneamente non disponibile. Riprova più tardi."
+      });
+    }
     const mockUrl = `/api/stripe/mock-portal?ownerId=${ownerId}`;
     return res.json({ success: true, url: mockUrl, mock: true });
   } catch (err: any) {
@@ -1007,8 +3247,12 @@ app.post("/api/stripe/create-portal-session", async (req, res) => {
   }
 });
 
-// 3.6 HTML endpoint for simulated sandbox portal
+// 3.6 HTML endpoint for simulated sandbox portal (disabled when real Stripe or production is active)
 app.get("/api/stripe/mock-portal", async (req, res) => {
+  const keys = await getStripeKeys();
+  if (keys.useReal || process.env.NODE_ENV === "production") {
+    return res.status(403).send("<h1>Portale sandbox disabilitato in produzione</h1>");
+  }
   const { ownerId } = req.query;
 
   if (!ownerId) {
@@ -1032,8 +3276,7 @@ app.get("/api/stripe/mock-portal", async (req, res) => {
     console.warn("Failed to get settings for mock portal:", err);
   }
 
-  const referer = req.headers.referer || req.headers.origin || `http://localhost:3000`;
-  const baseReferer = referer.split("?")[0].replace(/\/$/, "");
+  const baseReferer = resolvePublicAppUrl(req);
   const returnUrl = `${baseReferer}/?tab=account_info`;
 
   const html = `
@@ -1103,27 +3346,10 @@ app.get("/api/stripe/mock-portal", async (req, res) => {
         const returnUrl = "\${returnUrl}";
 
         async function cancelSub() {
-          if (!confirm("Sei sicuro di voler cancellare il tuo abbonamento ricorrente?")) return;
-          try {
-            const response = await fetch("/api/stripe/cancel-subscription", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ ownerId, subscriptionId: "\${subscriptionId || "mock_sub"}" })
-            });
-            const resData = await response.json();
-            if (resData.success) {
-              alert("Abbonamento disattivato correttamente nel database sandbox!");
-              window.location.href = returnUrl;
-            } else {
-              alert("Errore durante la disattivazione: " + resData.error);
-            }
-          } catch(err) {
-            alert("Errore di rete: " + err.message);
-          }
+          window.location.href = returnUrl;
         }
 
         function changePlan() {
-          alert("Per cambiare o effettuare l'upgrade del piano nel database Sandbox, puoi selezionare direttamente uno dei piani disponibili nella schermata del tuo account sul SaaS.");
           window.location.href = returnUrl;
         }
       </script>
@@ -1133,94 +3359,348 @@ app.get("/api/stripe/mock-portal", async (req, res) => {
   return res.send(html);
 });
 
-// 4. API endpoint to cancel/terminate recurring subscriptions manually
-app.post("/api/stripe/cancel-subscription", async (req, res) => {
+// 4. API endpoint to cancel/terminate recurring subscriptions manually and downgrade safely to Free tier
+app.post("/api/stripe/cancel-subscription", requireAuth, async (req: AuthenticatedRequest, res) => {
   const { ownerId, subscriptionId } = req.body;
 
-  if (!ownerId || !subscriptionId) {
-    return res.status(400).json({ success: false, error: "Identificativi ownerId o subscriptionId mancanti." });
+  if (!ownerId) {
+    return res.status(400).json({ success: false, error: "Identificativo ownerId mancante." });
+  }
+  if (req.authUser?.uid !== String(ownerId)) {
+    return res.status(403).json({ success: false, error: "Non autorizzato a disattivare questo abbonamento." });
   }
 
   try {
-    const keys = await getStripeKeys(ownerId);
-    if (keys.useReal && !subscriptionId.startsWith("sub_mock_") && !subscriptionId.startsWith("mock_")) {
-      try {
-        const stripe = getStripeInstance(keys.apiKey);
-        await stripe.subscriptions.cancel(subscriptionId);
-        console.log(`[Stripe Admin] Abbonamento Stripe reale ${subscriptionId} cancellato.`);
-      } catch (stripeErr: any) {
-        console.warn(`[Stripe Admin Warning] Errore non-fatale durante l'annullamento dell'abbonamento reale:`, stripeErr.message);
+    const db = getAdminDb();
+    const settingsDocRef = db.collection("business_settings").doc(String(ownerId));
+    const docSnap = await settingsDocRef.get();
+    const settingsData = docSnap.exists ? (docSnap.data() || {}) : {};
+
+    const storedSubId = typeof settingsData.stripeSubscriptionId === "string" ? settingsData.stripeSubscriptionId.trim() : "";
+    const storedCustomerId = typeof settingsData.stripeCustomerId === "string" ? settingsData.stripeCustomerId.trim() : "";
+    const requestedSubId = typeof subscriptionId === "string" ? subscriptionId.trim() : "";
+    const effectiveSubId = storedSubId || requestedSubId;
+
+    const keys = await getStripeKeys(String(ownerId));
+    if (keys.useReal) {
+      const stripe = getStripeInstance(keys.apiKey);
+      const cancelledSubIds = new Set<string>();
+
+      // 1. Cancel the primary stored/requested subscription if real
+      if (effectiveSubId && effectiveSubId.startsWith("sub_") && !effectiveSubId.startsWith("sub_mock_")) {
+        try {
+          const sub = await stripe.subscriptions.retrieve(effectiveSubId);
+          const subCustomerId = typeof sub.customer === "string" ? sub.customer : sub.customer?.id;
+          const matchesOwner =
+            sub.metadata?.ownerId === String(ownerId) ||
+            (storedCustomerId && subCustomerId === storedCustomerId);
+
+          if (!matchesOwner && sub.metadata?.ownerId) {
+            return res.status(403).json({
+              success: false,
+              error: "L'abbonamento selezionato non appartiene a questo account."
+            });
+          }
+
+          if (sub.status !== "canceled" && sub.status !== "incomplete_expired") {
+            await stripe.subscriptions.cancel(effectiveSubId);
+            console.log(`[Stripe Admin] Abbonamento Stripe reale ${effectiveSubId} cancellato per ownerId: ${ownerId}.`);
+          }
+          cancelledSubIds.add(effectiveSubId);
+        } catch (stripeErr: any) {
+          const isMissingOrCanceled =
+            stripeErr?.code === "resource_missing" ||
+            stripeErr?.statusCode === 404 ||
+            String(stripeErr?.message || "").toLowerCase().includes("no such subscription") ||
+            String(stripeErr?.message || "").toLowerCase().includes("already canceled");
+
+          if (!isMissingOrCanceled) {
+            console.error(`[Stripe Admin Error] Impossibile cancellare l'abbonamento ${effectiveSubId} su Stripe:`, stripeErr);
+            return res.status(502).json({
+              success: false,
+              error: "Impossibile annullare l'addebito ricorrente su Stripe in questo momento. Riprova tra qualche istante per evitare doppi addebiti."
+            });
+          }
+        }
+      }
+
+      // 2. Also check by stripeCustomerId for any other active/trialing/past_due subscriptions to prevent orphan billing
+      if (storedCustomerId && storedCustomerId.startsWith("cus_") && !storedCustomerId.startsWith("cus_mock_")) {
+        try {
+          const customerSubs = await stripe.subscriptions.list({
+            customer: storedCustomerId,
+            status: "all",
+            limit: 15
+          });
+          for (const sub of customerSubs.data) {
+            if (
+              !cancelledSubIds.has(sub.id) &&
+              (sub.status === "active" || sub.status === "trialing" || sub.status === "past_due" || sub.status === "unpaid")
+            ) {
+              await stripe.subscriptions.cancel(sub.id);
+              cancelledSubIds.add(sub.id);
+              console.log(`[Stripe Admin] Abbonamento attivo aggiuntivo ${sub.id} cancellato per customer ${storedCustomerId}.`);
+            }
+          }
+        } catch (listErr: any) {
+          const isMissingCustomer =
+            listErr?.code === "resource_missing" ||
+            listErr?.statusCode === 404 ||
+            String(listErr?.message || "").toLowerCase().includes("no such customer");
+          if (!isMissingCustomer) {
+            console.error(`[Stripe Admin Error] Errore durante la verifica degli abbonamenti attivi per customer ${storedCustomerId}:`, listErr);
+            return res.status(502).json({
+              success: false,
+              error: "Impossibile verificare e disattivare tutti gli abbonamenti su Stripe. Riprova tra qualche istante."
+            });
+          }
+        }
       }
     }
 
-    // Sync state locally in Firestore
-    const db = getAdminDb();
-    const settingsDocRef = db.collection("business_settings").doc(ownerId);
-    const docSnap = await settingsDocRef.get();
-    
-    if (docSnap.exists) {
-      await settingsDocRef.update({
+    // 3. Sync state in Firestore (gracefully downgrade to Free tier)
+    await settingsDocRef.set(
+      {
+        ownerId: String(ownerId),
         subscriptionStatus: "cancelled",
-        userPlan: "none",
+        userPlan: "free",
+        stripeSubscriptionId: "",
+        billingCycle: "",
+        cancelAtPeriodEnd: false,
+        currentPeriodEnd: "",
         updatedAt: new Date().toISOString()
-      });
-    }
+      },
+      { merge: true }
+    );
 
-    console.log(`[Stripe Backend Cancel] Abbonamento ${subscriptionId} disattivato con successo per ownerId: ${ownerId}`);
-    return res.json({ success: true, message: "Abbonamento disattivato con successo sia su Stripe che sul database." });
+    console.log(`[Stripe Backend Cancel] Piano Gratis attivato e abbonamento disattivato per ownerId: ${ownerId}`);
+    return res.json({
+      success: true,
+      message: "Abbonamento ricorrente annullato e Piano Gratis attivato con successo."
+    });
   } catch (err: any) {
     console.error(`[Stripe Backend Cancel Error] Errore durante la disattivazione dell'abbonamento:`, err);
-    return res.status(500).json({ success: false, error: err.message || "Errore del server durante la disattivazione dell'abbonamento." });
+    return res.status(500).json({
+      success: false,
+      error: err.message || "Errore del server durante il passaggio al Piano Gratis."
+    });
   }
 });
 
-// 5. Secure Stripe webhook ingestion endpoint
-app.post("/api/stripe/webhook", async (req: any, res) => {
-  const sig = req.headers["stripe-signature"];
+// 5. Secure Stripe webhook ingestion endpoint with real cryptographic signature verification
+app.post("/api/stripe/webhook", async (req: AuthenticatedRequest, res) => {
+  const sig = req.headers["stripe-signature"] as string | undefined;
   const rawBody = req.rawBody || JSON.stringify(req.body);
+  const keys = await getStripeKeys();
+
+  let event: Stripe.Event;
+
+  if (keys.useReal) {
+    if (STRIPE_WEBHOOK_SECRET) {
+      if (!sig) {
+        return res.status(400).json({ success: false, error: "Intestazione stripe-signature mancante." });
+      }
+      try {
+        const stripe = getStripeInstance(keys.apiKey);
+        event = stripe.webhooks.constructEvent(rawBody, sig, STRIPE_WEBHOOK_SECRET);
+      } catch (sigErr: any) {
+        console.error("[Stripe Webhook Signature Error]:", sigErr?.message || sigErr);
+        return res.status(400).json({ success: false, error: `Firma Webhook non valida: ${sigErr?.message}` });
+      }
+    } else if (keys.environment === "production") {
+      console.error("[Stripe Webhook Security Error] STRIPE_WEBHOOK_SECRET mancante in ambiente live.");
+      return res.status(500).json({ success: false, error: "STRIPE_WEBHOOK_SECRET non configurato sul server." });
+    } else {
+      console.warn("[Stripe Webhook Sandbox] STRIPE_WEBHOOK_SECRET non impostato: elaborazione payload senza verifica firma.");
+      event = req.body;
+    }
+  } else {
+    event = req.body;
+  }
 
   try {
-    console.log("[Stripe Webhook] Ricevuto evento Stripe webhook.");
-    const event = req.body;
     const eventType = event.type;
-
-    console.log(`[Stripe Webhook] EventType rilevato: ${eventType}`);
+    console.log(`[Stripe Webhook] EventType verificato: ${eventType}`);
+    const db = getAdminDb();
+    const stripe = keys.useReal ? getStripeInstance(keys.apiKey) : null;
 
     if (eventType === "checkout.session.completed") {
-      const session = event.data.object;
-      const ownerId = session.metadata?.ownerId;
-      const planKey = session.metadata?.planKey;
-      const subscriptionId = session.subscription || session.id;
+      const session = event.data.object as Stripe.Checkout.Session;
+      const customerId = typeof session.customer === "string" ? session.customer : "";
+      const subscriptionId = typeof session.subscription === "string" ? session.subscription : "";
+      const ownerId = await resolveOwnerIdForStripeCustomer(customerId, session.metadata?.ownerId);
 
-      if (ownerId && planKey) {
-        const db = getAdminDb();
-        const docRef = db.collection("business_settings").doc(ownerId);
-        const updatedPayload = {
-          userPlan: planKey,
+      if (ownerId && stripe && customerId) {
+        const synced = await reconcileCustomerSubscriptions(stripe, ownerId, customerId, subscriptionId || undefined);
+        console.log(`[Stripe Webhook] Checkout riconciliato per ownerId: ${ownerId} -> ${synced.userPlan} (${synced.billingCycle})`);
+      } else if (ownerId && (session.metadata?.planKey === "pro" || session.metadata?.planKey === "elite_ai")) {
+        const currentMonth = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
+        await db.collection("business_settings").doc(ownerId).set({
+          userPlan: session.metadata.planKey,
           subscriptionStatus: "active",
-          stripeCustomerId: session.customer || `ctm_mock_${ownerId}`,
-          stripeSubscriptionId: subscriptionId,
+          stripeCustomerId: customerId || `ctm_mock_${ownerId}`,
+          stripeSubscriptionId: subscriptionId || session.id,
+          cancelAtPeriodEnd: false,
+          aiCreditsUsed: 0,
+          aiCreditsMonth: currentMonth,
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+        console.log(`[Stripe Webhook] Abbonamento sbloccato per ownerId: ${ownerId}, piano: ${session.metadata.planKey}`);
+      }
+    } else if (eventType === "customer.subscription.updated") {
+      const subscription = event.data.object as Stripe.Subscription;
+      const customerId = typeof subscription.customer === "string" ? subscription.customer : "";
+      const ownerId = await resolveOwnerIdForStripeCustomer(customerId, subscription.metadata?.ownerId);
+
+      if (ownerId && stripe && customerId) {
+        // Authoritative reconciliation: handles plan switches in Portal, cancel_at_period_end,
+        // reactivations (auto-canceling any legacy duplicate), and expirations cleanly.
+        const synced = await reconcileCustomerSubscriptions(stripe, ownerId, customerId, subscription.id);
+        console.log(
+          `[Stripe Webhook] Subscription riconciliata per ownerId: ${ownerId} -> ${synced.userPlan} (${synced.subscriptionStatus}, cancelAtPeriodEnd=${synced.cancelAtPeriodEnd})`
+        );
+      } else if (ownerId) {
+        const { planKey: resolvedPlan, billingCycle } = resolvePlanFromSubscription(subscription);
+        const isActive = ACTIVE_LIKE_SUB_STATUSES.has(subscription.status);
+        const subPeriodEndUnix: number | undefined =
+          (subscription as any).current_period_end || (subscription.items?.data?.[0] as any)?.current_period_end;
+        const updateData: Record<string, any> = {
+          subscriptionStatus: subscription.status,
+          stripeSubscriptionId: subscription.id,
+          billingCycle,
+          cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
+          currentPeriodEnd: subPeriodEndUnix
+            ? new Date(subPeriodEndUnix * 1000).toISOString()
+            : "",
           updatedAt: new Date().toISOString()
         };
-
-        await docRef.set(updatedPayload, { merge: true });
-        console.log(`[Stripe Webhook] Abbonamento sbloccato per ownerId: ${ownerId}, piano: ${planKey}`);
+        if (subscription.status === "canceled" || subscription.status === "unpaid") {
+          updateData.userPlan = "free";
+        } else if (isActive) {
+          updateData.userPlan = resolvedPlan;
+        }
+        await db.collection("business_settings").doc(ownerId).set(updateData, { merge: true });
       }
     } else if (eventType === "customer.subscription.deleted") {
-      const subscription = event.data.object;
-      const ownerId = subscription.metadata?.ownerId;
+      const subscription = event.data.object as Stripe.Subscription;
+      const customerId = typeof subscription.customer === "string" ? subscription.customer : "";
+      const ownerId = await resolveOwnerIdForStripeCustomer(customerId, subscription.metadata?.ownerId);
+
+      if (ownerId && stripe && customerId) {
+        // Reconcile across ALL subscriptions: downgrades to Free ONLY if zero active subscriptions remain!
+        const synced = await reconcileCustomerSubscriptions(stripe, ownerId, customerId);
+        console.log(
+          `[Stripe Webhook] Subscription deleted riconciliata per ownerId: ${ownerId} -> piano risultante: ${synced.userPlan}`
+        );
+      } else if (ownerId) {
+        await db.collection("business_settings").doc(ownerId).set({
+          subscriptionStatus: "cancelled",
+          userPlan: "free",
+          stripeSubscriptionId: "",
+          billingCycle: "",
+          cancelAtPeriodEnd: false,
+          currentPeriodEnd: "",
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+      }
+    } else if (eventType === "invoice.paid") {
+      const invoice = event.data.object as Stripe.Invoice;
+      const customerId = typeof invoice.customer === "string" ? invoice.customer : "";
+      const ownerId = await resolveOwnerIdForStripeCustomer(
+        customerId,
+        (invoice.metadata?.ownerId as string) || (invoice.parent as any)?.subscription_details?.metadata?.ownerId || null
+      );
+      const amountPaidEur = Number(((invoice.amount_paid || 0) / 100).toFixed(2));
+      // Imposta di bollo virtuale da €2,00 obbligatoria in regime forfettario/esente per importi > €77,47
+      const bolloVirtualeEur = amountPaidEur > 77.47 ? 2.0 : 0.0;
 
       if (ownerId) {
-        const db = getAdminDb();
-        const docRef = db.collection("business_settings").doc(ownerId);
-        const updatedPayload = {
-          subscriptionStatus: "cancelled",
-          userPlan: "none",
-          updatedAt: new Date().toISOString()
-        };
+        const bRef = db.collection("business_settings").doc(ownerId);
+        const bSnap = await bRef.get();
+        const bData = bSnap.exists ? bSnap.data() || {} : {};
 
-        await docRef.set(updatedPayload, { merge: true });
-        console.log(`[Stripe Webhook] Abbonamento cancellato per ownerId: ${ownerId}`);
+        await bRef.set(
+          {
+            subscriptionStatus: "active",
+            lastInvoiceId: invoice.id,
+            lastInvoicePaidAt: new Date().toISOString(),
+            lastInvoiceAmountEur: amountPaidEur,
+            lastInvoiceBolloVirtualeEur: bolloVirtualeEur,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+
+        const ficToken = sanitizeEnv(process.env.FATTURE_IN_CLOUD_API_TOKEN);
+        const ficCompanyId = sanitizeEnv(process.env.FATTURE_IN_CLOUD_COMPANY_ID);
+        if (ficToken && ficCompanyId && amountPaidEur > 0) {
+          try {
+            const ficPayload = {
+              data: {
+                type: "invoice",
+                e_invoice: true,
+                ei_data: {
+                  payment_method: "MP08", // Carta di pagamento
+                },
+                entity: {
+                  name: bData.ragioneSociale || bData.ownerNome || invoice.customer_name || "Cliente SforbiciaSmart",
+                  vat_number: bData.partitaIvaPrincipale || "",
+                  tax_code: bData.codiceFiscale || bData.partitaIvaPrincipale || "",
+                  address_street: bData.via || bData.sedeLegale || "",
+                  address_postal_code: bData.cap || "",
+                  address_city: bData.citta || "",
+                  address_province: bData.provincia || "",
+                  country: "Italia",
+                  ei_code: bData.sdi || "0000000",
+                  certified_email: bData.pec || "",
+                },
+                date: new Date().toISOString().slice(0, 10),
+                currency: { id: "EUR", exchange_rate: "1.00000" },
+                stamp_duty: bolloVirtualeEur,
+                items_list: [
+                  {
+                    name: `Canone Abbonamento Cloud SforbiciaSmart (${invoice.number || invoice.id})`,
+                    net_price: amountPaidEur,
+                    qty: 1,
+                    vat: { id: 66 }, // N2.2 Regime forfettario art. 1 c. 54-89 L. 190/2014
+                  },
+                ],
+                payments_list: [
+                  {
+                    amount: amountPaidEur,
+                    due_date: new Date().toISOString().slice(0, 10),
+                    paid_date: new Date().toISOString().slice(0, 10),
+                    status: "paid",
+                  },
+                ],
+              },
+            };
+
+            await fetch(`https://api-v2.fattureincloud.it/c/${encodeURIComponent(ficCompanyId)}/issued_documents`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${ficToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(ficPayload),
+            });
+            console.log(`[SDI Webhook] Bozza fattura elettronica inviata a Fatture in Cloud per ownerId ${ownerId} (€${amountPaidEur}, bollo €${bolloVirtualeEur}).`);
+          } catch (ficErr: any) {
+            console.error("[SDI Webhook] Errore invio a Fatture in Cloud:", ficErr?.message || ficErr);
+          }
+        }
+      }
+    } else if (eventType === "invoice.payment_failed") {
+      const invoice = event.data.object as Stripe.Invoice;
+      const customerId = typeof invoice.customer === "string" ? invoice.customer : "";
+      const ownerId = await resolveOwnerIdForStripeCustomer(customerId, null);
+      if (ownerId && stripe && customerId) {
+        await reconcileCustomerSubscriptions(stripe, ownerId, customerId);
+      } else if (ownerId) {
+        await db.collection("business_settings").doc(ownerId).set({
+          subscriptionStatus: "past_due",
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
       }
     }
 
@@ -1272,7 +3752,24 @@ function getLocalFallbackText(
   return `OGGETTO: ${subject}\n\n${body}`;
 }
 
-app.post("/api/marketing/generate", async (req, res) => {
+app.post("/api/marketing/generate", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const tenant = await resolveTenantAccess(req.authUser!.uid, req.authUser?.email);
+    if (tenant.role === "operator") {
+      return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati a questa funzione." });
+    }
+    if (tenant.resolvedFromDb && !isServerEliteAI(tenant.plan)) {
+      return res.status(403).json({ success: false, error: "La generazione testi AI Marketing è inclusa esclusivamente nel piano Elite AI." });
+    }
+    const rl = checkRateLimit(`mkt_gen:${tenant.ownerId}`, 20, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ success: false, error: `Troppe richieste AI ravvicinate. Riprova tra ${rl.retryAfterSec} secondi.` });
+    }
+  } catch (err) {
+    console.error("[Marketing Generate Access Check Error]:", err);
+    return res.status(503).json({ success: false, error: "Impossibile verificare lo stato del piano in questo momento." });
+  }
+
   const { promoType, tone, channel, salonName, discountValue, customBrief } = req.body;
 
   const systemInstruction = `Sei un copywriter professionista italiano d'elite specializzato nel marketing per saloni di bellezza, parrucchieri e centri benessere.
@@ -1293,44 +3790,18 @@ Non aggiungere introduzioni del tipo "Ecco il testo:", rispondi ESCLUSIVAMENTE c
 
 Restituisci esclusivamente la proposta di testo dell'e-mail da inviare, inserendo il segnaposto "[Nome]" per il cliente.`;
 
-  // Try the primary model gemini-3.5-flash
+  // Try self-healing multi-model waterfall (gemini-3.8-flash -> gemini-flash-latest -> gemini-3.1-flash-lite)
   try {
-    const ai = getGeminiClient();
-    const response = await ai.models.generateContent({
-      model: "gemini-3.5-flash",
+    const { text: generatedText, modelUsed } = await generateTextWithWaterfall({
       contents: userPrompt,
-      config: {
-        systemInstruction,
-        temperature: 0.75,
-      },
+      systemInstruction,
+      timeoutMs: 7000,
     });
-
-    const generatedText = response.text || "";
-    if (generatedText.trim()) {
-      return res.json({ success: true, text: generatedText.trim(), source: "gemini-3.5-flash" });
+    if (generatedText) {
+      return res.json({ success: true, text: generatedText, source: modelUsed });
     }
-  } catch (primaryError: any) {
-    console.log("[SforbiciaSmart] Primary marketing model busy, trying secondary option...");
-    
-    // Fallback 1: Try gemini-3.1-flash-lite (very stable, lightweight and high limits)
-    try {
-      const ai = getGeminiClient();
-      const response = await ai.models.generateContent({
-        model: "gemini-3.1-flash-lite",
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          temperature: 0.75,
-        },
-      });
-
-      const generatedText = response.text || "";
-      if (generatedText.trim()) {
-        return res.json({ success: true, text: generatedText.trim(), source: "gemini-3.1-flash-lite-fallback" });
-      }
-    } catch (fallbackError: any) {
-      console.log("[SforbiciaSmart] All external models occupied, activating local copywriter fallback...");
-    }
+  } catch (err: any) {
+    console.log("[SforbiciaSmart] Marketing text waterfall fallback activated:", err?.message || err);
   }
 
   // Final absolute Fallback: Dynamic high-quality Italian copywriter engine
@@ -1340,7 +3811,7 @@ Restituisci esclusivamente la proposta di testo dell'e-mail da inviare, inserend
       success: true,
       text: fallbackText,
       source: "local-copywriter-engine-fallback",
-      note: "Il servizio di intelligenza artificiale di Google è momentaneamente sovraccarico. È stato attivato l'assistente copia di emergenza SforbiciaSmart."
+      note: "Servizio elaborato dal motore locale ad alta disponibilità SforbiciaSmart."
     });
   } catch (finalErr: any) {
     res.status(500).json({
@@ -1350,68 +3821,98 @@ Restituisci esclusivamente la proposta di testo dell'e-mail da inviare, inserend
   }
 });
 
-app.post("/api/marketing/send", async (req, res) => {
+app.post("/api/marketing/send", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const tenant = await resolveTenantAccess(req.authUser!.uid, req.authUser?.email);
+    if (tenant.role === "operator") {
+      return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati a questa funzione." });
+    }
+    if (tenant.resolvedFromDb && !isServerEliteAI(tenant.plan)) {
+      return res.status(403).json({ success: false, error: "L'invio di campagne email è incluso esclusivamente nel piano Elite AI." });
+    }
+    const rl = checkRateLimit(`mkt_send:${tenant.ownerId}`, 10, 60 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ success: false, error: "Limite orario invii marketing raggiunto. Riprova più tardi." });
+    }
+  } catch (err) {
+    console.error("[Marketing Send Access Check Error]:", err);
+    return res.status(503).json({ success: false, error: "Impossibile verificare lo stato del piano in questo momento." });
+  }
+
   const { text, recipients, salonName } = req.body;
-  if (!text || !recipients || !Array.isArray(recipients)) {
+  if (!text || typeof text !== "string" || !recipients || !Array.isArray(recipients) || recipients.length === 0) {
     return res.status(400).json({ success: false, error: "Dati non validi per l'invio della campagna." });
   }
 
-  console.log(`[Marketing Dispatch] Initializing dispatch for ${recipients.length} recipients via EMAIL`);
+  const MAX_RECIPIENTS = 50;
+  const boundedRecipients = recipients.slice(0, MAX_RECIPIENTS);
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  const cleanSalonName = String(salonName || "SforbiciaSmart").trim().slice(0, 128);
+  const safeSalonName = escapeHtmlStr(cleanSalonName);
+  const cleanText = text.slice(0, 5000);
+
+  console.log(`[Marketing Dispatch] Initializing dispatch for ${boundedRecipients.length} recipients via EMAIL`);
 
   const processedDeliveries = [];
 
-  for (const recipient of recipients) {
-    const firstName = recipient.name ? recipient.name.split(" ")[0] : "Cliente";
-    const personalizedText = text.replace(/\[Nome\]/g, firstName);
-    
-    const contact = recipient.email || "";
-    
-    // Log transmission
-    console.log(`[EMAIL SENDING] To: ${recipient.name} (${contact}) | Text: "${personalizedText.substring(0, 60)}..."`);
-    
+  for (const recipient of boundedRecipients) {
+    const firstName = recipient?.name ? String(recipient.name).trim().split(" ")[0] : "Cliente";
+    const personalizedText = cleanText.replace(/\[Nome\]/g, firstName);
+    const contact = typeof recipient?.email === "string" ? recipient.email.trim() : "";
+
+    if (!contact || !emailRegex.test(contact)) {
+      processedDeliveries.push({
+        recipientName: recipient?.name || "Cliente",
+        contact: "N/A",
+        status: "Saltato (email non valida)",
+        realSent: false,
+        sentAt: new Date().toISOString()
+      });
+      continue;
+    }
+
     let realSent = false;
     try {
-      let subject = `Novità da ${salonName || "SforbiciaSmart"}`;
+      let subject = `Novità da ${cleanSalonName}`;
       let body = personalizedText;
       if (personalizedText.includes("OGGETTO:")) {
         const parts = personalizedText.split("\n\n");
-        subject = parts[0].replace("OGGETTO:", "").trim();
+        subject = parts[0].replace("OGGETTO:", "").trim().slice(0, 200);
         body = parts.slice(1).join("\n\n");
       }
+
+      const safeBody = escapeHtmlStr(body);
 
       const emailHtml = `
         <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
           <div style="text-align: center; margin-bottom: 24px; padding-bottom: 24px; border-bottom: 1px solid #f1f5f9;">
-            <h2 style="color: #1a3a8f; margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.5px;">${salonName || "SforbiciaSmart"}</h2>
+            <h2 style="color: #1a3a8f; margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.5px;">${safeSalonName}</h2>
           </div>
           <div style="color: #334155; line-height: 1.6; font-size: 15px; white-space: pre-line;">
-            ${body}
+            ${safeBody}
           </div>
           <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 11px;">
-            <p style="margin: 0;">Ricevi questo messaggio promozionale come cliente di ${salonName || "SforbiciaSmart"}.</p>
-            <p style="margin: 4px 0 0 0;">&copy; ${new Date().getFullYear()} ${salonName || "SforbiciaSmart"}. Tutti i diritti riservati.</p>
+            <p style="margin: 0;">Ricevi questo messaggio promozionale come cliente di ${safeSalonName}.</p>
+            <p style="margin: 4px 0 0 0;">&copy; ${new Date().getFullYear()} ${safeSalonName}. Tutti i diritti riservati.</p>
           </div>
         </div>
       `;
 
-      if (contact) {
-        const result = await sendEmailViaZoho({
-          to: contact,
-          subject,
-          html: emailHtml,
-          text: body,
-          fromName: salonName || "SforbiciaSmart"
-        });
-        realSent = !result.simulated;
-        console.log(`[EMAIL DISPATCH] To ${contact} | Real: ${realSent} | Simulated: ${!!result.simulated}`);
-      }
+      const result = await sendEmailViaZoho({
+        to: contact,
+        subject,
+        html: emailHtml,
+        text: body,
+        fromName: cleanSalonName
+      });
+      realSent = !result.simulated;
     } catch (err: any) {
-      console.log(`[EMAIL DISPATCH FAILSAFE] Direct SMTP route for ${contact} handled via secondary simulator:`, err.message || err);
+      console.log(`[EMAIL DISPATCH FAILSAFE] Direct SMTP route for ${contact} failed:`, err.message || err);
     }
 
     processedDeliveries.push({
-      recipientName: recipient.name,
-      contact: contact || "N/A",
+      recipientName: recipient?.name || "Cliente",
+      contact,
       status: "Consegnato",
       realSent,
       sentAt: new Date().toISOString()
@@ -1420,247 +3921,288 @@ app.post("/api/marketing/send", async (req, res) => {
 
   return res.json({
     success: true,
-    message: `Campagna inviata con successo a ${recipients.length} destinatari.`,
+    message: `Campagna elaborata per ${boundedRecipients.length} destinatari.`,
     deliveries: processedDeliveries
   });
 });
 
 // 3. Real SaaS AI Guide Coach Chatbot with reliable fallback mechanisms
-function getLocalAssistantFallbackText(messageText: string): string {
+function getLocalAssistantFallbackText(messageText: string, hideBillingDetails = false): string {
   const query = messageText.toLowerCase();
 
-  if (query.includes("appuntamento") || query.includes("prenota") || query.includes("agenda") || query.includes("calendar")) {
-    return `**Come gestire gli Appuntamenti in SforbiciaSmart:**
+  if (query.includes("pian") || query.includes("abbonament") || query.includes("prezzo del") || query.includes("costa") || query.includes("pro") || query.includes("elite") || query.includes("gratis") || query.includes("upgrade") || query.includes("stripe") || query.includes("fattur") || query.includes("app store") || query.includes("play store")) {
+    if (hideBillingDetails) {
+      return `**Livelli di Servizio Cloud di SforbiciaSmart:**
 
-1. Vai alla scheda **Agenda** nel menu a sinistra.
-2. Clicca su una fascia oraria libera o sul pulsante **Nuova Prenotazione** in alto a destra.
-3. Seleziona il Salone di riferimento, il Cliente, la data/ora, lo stylist (Collaboratore) e i Servizi richiesti.
-4. Clicca su **Salva Prenotazione**. L'appuntamento comparirà istantaneamente nel calendario!
-5. Puoi fare clic su un appuntamento esistente per cambiarne lo stato (es. da *In Attesa* a *Confermato* o *Completato*).`;
+1. **Gratis:** 1 sede, **Clienti, Appuntamenti, Servizi e Magazzino illimitati**, fino a **2 collaboratori**, Agenda, Note Tecniche Cliente, Cassa, Magazzino (Rivendita + Uso Interno), Performance del **mese corrente**, **SforbiciaSmart AI Coach** e **1 report Excel al mese per ogni singola sezione**.
+2. **Pro:** Zero annunci, fino a **3 sedi**, **Collaboratori illimitati + Account Receptionist e Account Operatore dedicati**, **Prenotazioni Online 24/7 con link e QR Code per sede**, **Cronologia Schede Tecniche Cliente**, **Prenotazione Vocale AI**, **Provvigioni collaboratori**, **Storico Performance completo**, **Rendicontazione Utile Netto & Voci di Spesa**, Export e Import Excel illimitati, **Listini VIP**, **Email Promemoria 24h** e **Lista d'Attesa WhatsApp (Magic Link)**.
+3. **Elite AI:** Tutto ciò che è incluso in Pro più **Sedi Illimitate**, **Cruscotto Analista del Salone**, **Email Recensioni Google Post Check-out**, **Email Compleanni con Omaggio**, **Recupero Clienti Inattivi & Promo Flash WhatsApp**, **AI Up-selling in Cassa** e **AI Consulenza Look (150 crediti/mese)**.
+
+*Nota:* Il piano del tuo account è sincronizzato automaticamente in cloud dal tuo account aziendale SforbiciaSmart.`;
+    }
+    return `**Piani e Abbonamenti di SforbiciaSmart:**
+
+1. **Gratis (€0/mese):** 1 sede, **Clienti, Appuntamenti, Servizi e Magazzino illimitati**, fino a **2 collaboratori**, Agenda, Note Tecniche Cliente, Cassa, Magazzino (Rivendita + Uso Interno), Performance del **mese corrente**, **SforbiciaSmart AI Coach (incluso gratis)** e **1 report Excel al mese per ogni singola sezione** (Clienti, Magazzino, Team, Performance), con annunci pubblicitari.
+2. **Pro (€20/mese o €18/mese con piano annuale):** Zero pubblicità, fino a **3 sedi**, **Collaboratori illimitati + Account Receptionist e Account Operatore dedicati**, **Prenotazioni Online 24/7 con link e QR Code per sede**, **Cronologia Schede Tecniche Cliente**, **Prenotazione Vocale AI**, **Provvigioni collaboratori**, **Storico Performance completo**, **Rendicontazione Utile Netto & Voci di Spesa personalizzabili dal Titolare** (con stima tasse libera), Export Excel illimitati + **Importazione Excel massiva**, **Listini VIP**, **Email Promemoria 24h** e **Lista d'Attesa WhatsApp (Magic Link)**.
+3. **Elite AI (€40/mese o €35/mese con piano annuale — Più Scelto):** Tutto quello del piano Pro più **Sedi Illimitate**, **Cruscotto Analista del Salone** (Mappa Poltrone Vuote, Rivendita & Scontrino Staff, Impatto Disdette/No-Show), **Email Recensioni Google Post Check-out** (per sede), **Email Compleanni con Omaggio**, **Recupero Clienti Inattivi & Promo Flash WhatsApp**, **AI Up-selling in Cassa** e **AI Consulenza Look (150 crediti/mese)**.
+
+*Nota:* Gli abbonamenti e le fatture Stripe si gestiscono dalla versione **Web** del proprio account (in Profilo → Abbonamento & Piani) e si sincronizzano in automatico anche sull'app mobile.`;
   }
 
-  if (query.includes("pagament") || query.includes("incass") || query.includes("cassa") || query.includes("ricevut") || query.includes("pagare") || query.includes("fiches") || query.includes("prestazion") || query.includes("checkout")) {
-    return `**Come registrare un Pagamento o una Prestazione:**
+  if (query.includes("analist") || query.includes("poltron") || query.includes("mappa") || query.includes("calore") || query.includes("scontrino") || query.includes("no-show") || query.includes("sfumat")) {
+    return `**Cruscotto "Analista del Salone" (Piano Elite AI — esclusivo Titolare):**
 
-1. Spostati sulla sezione **Registro Prestazioni**.
-2. Qui vedrai l'elenco degli appuntamenti della giornata. Clicca su **Finalizza Checkout** accanto all'appuntamento che desideri saldare.
-3. Se si tratta di un servizio non prenotato in anticipo, puoi inserire una prestazione manuale al volo cliccando su **Nuova Vendita/Prestazione**.
-4. Verifica i dettagli dei servizi, aggiungi eventuali prodotti dall'inventario acquistati dal cliente, seleziona il metodo di pagamento (Contanti, POS, Carta) e clicca su **Finalizza e Registra Incasso**.`;
+Lo trovi dentro la sezione **Performance** e usa calcoli matematici istantanei sui dati reali del salone, suddivisi in **3 blocchi visivi a colpo d'occhio**:
+1. **Mappa di Calore Poltrone Vuote:** Mostra i giorni e le fasce orarie con meno appuntamenti per organizzare turni o promo mirate.
+2. **Indice di Rivendita & Scontrino Medio per Collaboratore:** Confronta quanti prodotti rivendita vende ogni collaboratore e il suo scontrino medio.
+3. **Impatto Disdette & No-Show:** Calcola i ricavi sfumati dalle cancellazioni e quanti euro sono stati recuperati tramite la Lista d'Attesa WhatsApp.`;
   }
 
-  if (query.includes("client") || query.includes("anagrafic") || query.includes("customer")) {
-    return `**Come gestire l'Anagrafica Clienti:**
+  if (query.includes("utile") || query.includes("spes") || query.includes("tass") || query.includes("costi") || query.includes("margine") || query.includes("guadagno netto")) {
+    return `**Rendicontazione Utile Netto & Voci di Spesa (Piano Pro ed Elite AI — esclusivo Titolare):**
 
-1. Vai alla scheda **Clienti** nel menu laterale.
-2. Troverai la lista completa di tutti i clienti con la loro spesa totale e il numero di visite.
-3. Clicca su **Nuovo Cliente** per aggiungere un contatto (Nome, Telefono, Email e Note Tecniche o preferenze importanti, come allergie o preferenze per la piega).
-4. Cliccando sul nome di un cliente, puoi visualizzare la sua scheda dettagliata con lo storico di tutte le visite effettuate e le formule preferite.`;
+Nella sezione **Performance**, trovi il modulo **Utile Netto & Spese** (visibile solo al Titolare):
+1. Inserisci le tue **voci di spesa personalizzate** del mese (es. Affitto, Bollette, Fornitori, Prodotti, Altro) con nome e importo libero.
+2. Imposta liberamente la **% di stima tasse/IVA** (da 0% in su) in base al tuo regime fiscale.
+3. SforbiciaSmart sottrae automaticamente spese e stima fiscale dall'incasso del mese per mostrarti l'**Utile Netto stimato** in tempo reale.`;
   }
 
-  if (query.includes("serviz") || query.includes("prezz") || query.includes("durat") || query.includes("trattament")) {
-    return `**Come configurare i Servizi offerti dal salone:**
+  if (query.includes("email") || query.includes("mail") || query.includes("promemori") || query.includes("compleann") || query.includes("recension") || query.includes("google") || query.includes("automazion")) {
+    return `**Come funzionano le Automazioni Email in SforbiciaSmart:**
 
-1. Seleziona **Servizi** nel menu laterale.
-2. Qui puoi vedere e organizzare l'intero listino prezzi.
-3. Clicca su **Aggiungi Servizio** per creare una nuova prestazione.
-4. Imposta il Nome (es. *Taglio Donna*), la Categoria (es. *Capelli*, *Estetica*, *Barba*), il prezzo al pubblico, la durata stimata in minuti e una descrizione.
-5. Clicca su **Salva**. Il servizio sarà subito disponibile per essere prenotato in Agenda o registrato alla cassa.`;
+Vai in **Profilo / Account → Automazioni Email** per gestirle:
+
+1. **Promemoria Appuntamenti 24h prima (Piano Pro ed Elite AI):** Invia automaticamente un'email al cliente il giorno prima dell'appuntamento (non esiste un'email immediata alla creazione).
+2. **Auguri di Compleanno con Omaggio (Piano Elite AI):** Invia un'email personalizzata ai clienti che compiono gli anni (assicurati di inserire la data di nascita nella scheda del cliente).
+3. **Richiesta Recensione Google Post Check-out (Piano Elite AI):** Subito dopo aver confermato il check-out in cassa, invia un'email con il link diretto alle recensioni Google del salone.
+   - Configura il **Link Recensioni Google** specifico di ogni sede andando in **I miei Saloni → Modifica Salone**.
+   - Puoi impostare i giorni minimi anti-spam tra un invito e il successivo direttamente nella scheda Automazioni Email.`;
   }
 
-  if (query.includes("team") || query.includes("collaborator") || query.includes("dipendent") || query.includes("stylist") || query.includes("parrucchier") || query.includes("barbier")) {
-    return `**Come gestire il Team e i Collaboratori:**
+  if (query.includes("attesa") || query.includes("waitlist") || query.includes("buchi") || query.includes("magic link") || query.includes("disdett") || query.includes("cascata")) {
+    return `**Come funziona la Lista d'Attesa WhatsApp & Recupero Buchi (Piano Pro ed Elite AI):**
 
-1. Accedi alla scheda **Team** (disponibile per i profili con ruolo *Proprietario*).
-2. Clicca su **Aggiungi Collaboratore**.
-3. Inserisci il Nome, il ruolo (es. Stylist, Barber, Receptionist), l'email per consentirgli di accedere, il numero di telefono, le specializzazioni e assegna il salone in cui lavora solitamente.
-4. Una volta creato, il collaboratore apparirà in Agenda e potrai assegnargli gli appuntamenti della giornata.`;
+1. In **Agenda**, puoi aggiungere i clienti che cercano un posto libero nella sezione **Lista d'Attesa**.
+2. Quando un appuntamento viene annullato o spostato, SforbiciaSmart individua il buco libero e ti permette di avvisare subito i clienti in attesa o proporre un anticipo a cascata.
+3. Invia il **Magic Link** con un clic su WhatsApp: il cliente ha **15 minuti** di prenotazione prioritaria per confermare lo slot direttamente dal proprio telefono!`;
   }
 
-  if (query.includes("marketing") || query.includes("sms") || query.includes("newsletter") || query.includes("campagn") || query.includes("promozion") || query.includes("fidelizz")) {
-    return `**Come creare Campagne di Marketing con l'AI:**
+  if (query.includes("appuntamento") || query.includes("prenota") || query.includes("agenda") || query.includes("calendar") || query.includes("modale") || query.includes("annulla")) {
+    return `**Come gestire l'Agenda e le Prenotazioni:**
 
-1. Vai alla scheda **AI Marketing** dal menu laterale.
-2. Seleziona il tipo di promozione (es. *Benvenuto nuovi clienti*, *Auguri di Compleanno*, *Recupero Clienti Inattivi*, *Promozione Stagionale*).
-3. Scegli il canale di invio desiderato: **SMS** (testi corti ed d'impatto) o **Email** (newsletter formattata).
-4. Imposta lo sconto dedicato, il tono di voce (elegante, urgente, giocoso) e aggiungi eventuali istruzioni speciali nel box brief.
-5. Clicca su **Genera con AI**: l'algoritmo basato su Google Gemini scriverà per te un testo persuasivo ad altissimo tasso di conversione che potrai copiare e inviare ai tuoi clienti selezionati.`;
+1. Vai nella sezione **Agenda** dal menu laterale e scegli tra **Vista Giorno** (griglia oraria per collaboratore) e **Vista Mese**.
+2. Per creare una prenotazione, clicca su una fascia oraria libera o su **Nuova Prenotazione**, poi seleziona Salone, Cliente, Data/Ora, Collaboratore e Servizi.
+3. **Gestione rapida a centro schermo:** Cliccando su qualsiasi prenotazione esistente si apre la **modale centrale** da cui puoi:
+   - Cliccare **Incassa e Completa** per aprire subito la Cassa;
+   - Cambiare stato con un clic (**Conferma**, **In Attesa**, **Annulla**);
+   - Aprire subito la **Scheda Tecnica** del cliente o **Eliminare** la prenotazione.`;
   }
 
-  if (query.includes("prodott") || query.includes("inventari") || query.includes("magazzin") || query.includes("scorta") || query.includes("fornitore")) {
-    return `**Come gestire l'Inventario Prodotti:**
+  if (query.includes("pagament") || query.includes("incass") || query.includes("cassa") || query.includes("ricevut") || query.includes("pagare") || query.includes("prestazion") || query.includes("checkout") || query.includes("upsell") || query.includes("up-sell")) {
+    return `**Come registrare un Check-out, Incasso e AI Up-selling:**
 
-1. Seleziona la voce **Inventario** nel menu a sinistra.
-2. Troverai l'elenco dei prodotti sia per uso interno del salone (shampoo, tinte, lozioni) sia per la rivendita.
-3. Clicca su **Nuovo Prodotto** per inserire un articolo compilando nome, marca, prezzo di acquisto, prezzo di vendita, quantità in magazzino e la soglia minima di scorta.
-4. Quando la quantità scende sotto la soglia minima, SforbiciaSmart mostrerà automaticamente un avviso per ricordarti di effettuare il riordino presso il fornitore.`;
+1. Clicca su una prenotazione in **Agenda** e seleziona **Incassa e Completa**, oppure vai in **Registro Prestazioni** per registrare anche una vendita al volo senza prenotazione.
+2. Verifica o modifica i servizi svolti (anche con più operatori sullo stesso appuntamento) e aggiungi eventuali prodotti **Rivendita** acquistati dal cliente: il **magazzino si scaricherà in automatico** (i prodotti ad Uso Interno/Cabina non compaiono in cassa).
+3. Con il piano **Elite AI**, durante il check-out vedrai i suggerimenti di **AI Up-selling** per proporre il prodotto rivendita più adatto al cliente.
+4. Scegli il metodo di pagamento (Contanti, POS/Carta) e clicca **Conferma Check-out**. Se hai attivo l'invito Recensioni Google (Elite AI), l'email al cliente partirà subito dopo la conferma!`;
   }
 
-  if (query.includes("percentual") || query.includes("provvigion") || query.includes("guadagn") || query.includes("commission")) {
-    return `**Come gestire le Provvigioni e le Percentuali dei Collaboratori:**
+  if (query.includes("excel") || query.includes("import") || query.includes("esport") || query.includes("xlsx") || query.includes("csv")) {
+    return `**Importazione ed Esportazione Excel (.xlsx):**
 
-1. Vai alla scheda **Percentuali Collab.** nel menu.
-2. In questa sezione puoi configurare le percentuali di provvigione che spettano a ogni collaboratore per i servizi svolti.
-3. SforbiciaSmart calcolerà automaticamente le commissioni accumulate in base alle prestazioni registrate ed effettivamente incassate nel registro, semplificando la contabilità di fine mese!`;
+1. **Esportazione Excel:** Disponibile su **Clienti**, **Inventario**, **Team** e **Registro Prestazioni**. Nel piano **Gratis** hai **1 export Excel al mese per ogni singola sezione**; nei piani **Pro** ed **Elite AI** gli export sono **illimitati**.
+2. **Importazione massiva Excel (Piano Pro ed Elite AI):** Nelle sezioni **Clienti**, **Inventario** e **Team** trovi il pulsante **Importa Excel** per caricare decine o centinaia di righe in pochi secondi partendo dal tuo foglio Excel.`;
   }
 
-  if (query.includes("salone") || query.includes("saloni") || query.includes("negozio") || query.includes("sede")) {
-    return `**Come configurare e gestire i tuoi Saloni fisici:**
+  if (query.includes("vip") || query.includes("listino personalizz") || query.includes("prezzi personalizz") || query.includes("scheda tecnica") || query.includes("schede tecniche") || query.includes("colore") || query.includes("client") || query.includes("anagrafic") || query.includes("customer")) {
+    return `**Come gestire Clienti, Cronologia Schede Tecniche e Listini VIP:**
 
-1. Clicca sulla scheda **I miei Saloni** nel menu laterale.
-2. Qui puoi vedere i saloni attivi e configurarne di nuovi cliccando su **Aggiungi Salone**.
-3. Inserisci il nome del salone, l'indirizzo stradale e il numero di telefono.
-4. Clicca su **Imposta come Attivo** sul salone in cui stai lavorando in questo momento per filtrare automaticamente l'agenda e le prestazioni relative a quella specifica sede.`;
+1. Vai nella scheda **Clienti** dal menu laterale (Clienti illimitati anche sul Piano Gratis!) e clicca **Nuovo Cliente** per salvare nome, telefono, email, **data di nascita** (utile per le email di compleanno) e note tecniche di base.
+2. **Cronologia Schede Tecniche Cliente (Piano Pro ed Elite AI):** Dalla scheda di qualsiasi cliente puoi creare e consultare una **cronologia completa di schede tecniche datate** (data + note libere su formule colore, ossigeni, tempi di posa e lavorazioni), indipendente dalle prenotazioni e dal check-out, accessibile da **Titolare, Receptionist e Operatore**.
+3. **Listini VIP / Prezzi Personalizzati (Piano Pro ed Elite AI):** Dalla scheda del cliente puoi impostare prezzi su misura per singoli servizi; verranno applicati in automatico in Agenda e in Cassa.`;
   }
 
-  if (query.includes("problema") || query.includes("errore") || query.includes("non funziona") || query.includes("bug") || query.includes("conflitto") || query.includes("permess") || query.includes("risolv") || query.includes("sicurezza")) {
-    return `**Guida alla Risoluzione dei Problemi di SforbiciaSmart (basata sui nostri 5 Principi Fondamentali):**
+  if (query.includes("marketing") || query.includes("look") || query.includes("foto") || query.includes("fotocamer") || query.includes("camera") || query.includes("specchio") || query.includes("inattiv") || query.includes("promozion") || query.includes("fidelizz") || query.includes("whatsapp")) {
+    return `**Come usare AI Marketing, Recupero Clienti Inattivi e AI Consulenza Look (Piano Elite AI):**
 
-Ogni azione e risoluzione problemi all'interno della piattaforma è governata in totale sicurezza da **5 Principi Fondamentali** che garantiscono l'affidabilità del sistema senza alcun rischio di bug:
-
-1. 🔐 **Inviolabilità dei Dati ed Isolamento (Privacy & Security First):** 
-   - *Problema:* Ricevi un messaggio di "Permission Denied" o di mancanza permessi.
-   - *Soluzione:* I tuoi dati sono protetti in modo rigoroso. Se riscontri questa situazione, è dovuto a una sessione scaduta o a un tentativo di accedere a risorse non associate al tuo account proprietario. Esegui semplicemente un **Logout** dalla scheda *Account* e rieffettua l'accesso per ripristinare i token di autenticazione sicura. Non è mai necessario e non devi mai tentare di modificare regole di sistema o database.
-
-2. 💰 **Integrità Contabile (Zero Errori di Cassa):**
-   - *Problema:* Un totale contabile non torna o un prezzo è errato nel Registro Prestazioni.
-   - *Soluzione:* Per evitare errori, la piattaforma impedisce importi negativi o transazioni fittizie. Vai alla scheda **Servizi** e verifica che i prezzi di listino siano corretti. Eventualmente modifica l'appuntamento in **Agenda** prima di finalizzare il checkout. 
-
-3. 📅 **Consistenza dell'Agenda (No Overbooking o Conflitti):**
-   - *Problema:* Un collaboratore non compare in Agenda o non riesci a prenotare un orario.
-   - *Soluzione:* Assicurati che (a) il salone corretto sia selezionato come "Attivo" nella scheda **I miei Saloni** e (b) il collaboratore sia assegnato a quella specifica sede nella scheda **Team**. La consistenza previene conflitti e garantisce che l'agenda sia sempre sincronizzata.
-
-4. 📦 **Tracciabilità delle Scorte (Controllo Inventario Attivo):**
-   - *Problema:* Un prodotto non risulta disponibile per l'aggiunta al checkout o le scorte sono errate.
-   - *Soluzione:* Accedi alla scheda **Inventario** e incrementa la quantità reale del prodotto inserendo il carico. Imposta sempre la soglia minima per ricevere avvisi automatici quando le scorte stanno per esaurirsi.
-
-5. 🛡️ **Autonomia Operativa Semplificata (Zero Modifiche al Codice):**
-   - *Problema:* Ti stai chiedendo come effettuare modifiche al database o al codice dell'applicazione.
-   - *Soluzione:* Tutte le operazioni di SforbiciaSmart sono completamente gestibili in sicurezza dall'interfaccia grafica (UI). Non è mai consentito né necessario modificare file di configurazione, codice o tabelle di database. Questo garantisce che l'applicazione rimanga immune da bug e sempre performante al 100%!
-
-Hai riscontrato un problema specifico in una di queste aree? Scrivimi i dettagli e ti guiderò verso la soluzione grafica corretta!`;
+1. Vai nella sezione **AI Marketing** dal menu laterale.
+2. **Clienti Inattivi & Promo Flash WhatsApp:** Scegli dopo quanti giorni un cliente è considerato inattivo (es. 60 giorni), imposta una promozione a tempo limitato con countdown e contatta i clienti con 1 clic su WhatsApp.
+3. **AI Consulenza Look (150 crediti/mese):** Scatta una foto in poltrona o caricala dalla galleria, scegli taglio, colore o stile desiderato e mostra l'anteprima al cliente in modalità Singola, 2-in-1 o 4-in-1 con regolazione riflessi.
+   - *Nota sulla fotocamera:* Il permesso della fotocamera viene richiesto dal browser solo quando apri davvero la fotocamera nello Studio Look AI (non più a ogni avvio dell'app).`;
   }
 
-  return `Ciao! Sono **SforbiciaSmart AI Coach**, il tuo assistente virtuale dedicato. Sono qui per guidarti passo dopo passo nell'uso di SforbiciaSmart per far crescere il tuo salone e risolvere qualsiasi dubbio in totale sicurezza.
+  if (query.includes("serviz") || query.includes("prezz") || query.includes("durat") || query.includes("trattament") || query.includes("listino")) {
+    return `**Come configurare Servizi e Listino:**
 
-Posso aiutarti a capire come svolgere qualsiasi operazione all'interno della piattaforma o risolvere problemi seguendo i nostri **5 Principi Fondamentali** (Inviolabilità dei Dati, Integrità Contabile, Consistenza dell'Agenda, Tracciabilità delle Scorte e Autonomia Operativa via UI).
+1. Seleziona **Servizi** nel menu laterale per visualizzare e organizzare il tuo listino (illimitato su tutti i piani).
+2. Clicca su **Aggiungi Servizio**, inserisci Nome (es. *Taglio Donna*, *Balayage*, *Barba*), Categoria, prezzo al pubblico e durata stimata in minuti.
+3. Salva: il servizio sarà subito prenotabile in Agenda e pronto per la Cassa.`;
+  }
 
-Ad esempio, chiedimi pure:
-* *"Come faccio a registrare un nuovo appuntamento?"*
-* *"Come posso incassare un servizio nel registro prestazioni?"*
-* *"Cosa devo fare se ricevo un errore di permessi?"*
-* *"Come posso risolvere un conflitto di orario in agenda?"*
-* *"Come si gestiscono i prodotti e il magazzino?"*
+  if (query.includes("team") || query.includes("collaborator") || query.includes("dipendent") || query.includes("stylist") || query.includes("receptionist") || query.includes("operator") || query.includes("ruol") || query.includes("barbier") || query.includes("deleg") || query.includes("permess")) {
+    return `**Come gestire Team, Collaboratori, Account Receptionist e Account Operatore:**
 
-Dimmi pure cosa desideri fare o quale problematica stai riscntrando in questo momento e ti guiderò con la procedura esatta!`;
+1. Accedi alla scheda **Team** (visibile solo al *Titolare*). Sul piano **Gratis** puoi registrare fino a **2 collaboratori**; dai piani **Pro** ed **Elite AI** i collaboratori sono **illimitati** e puoi attivare **Account Receptionist** e **Account Operatore** dedicati.
+2. **Differenza tra Titolare, Receptionist e Operatore (Pro ed Elite AI):**
+   - **Titolare:** Accesso completo a tutte le sedi, Performance, Utile Netto & Spese, Analista del Salone, Provvigioni, Team, Fatturazione, Automazioni Email, Abbonamento & Piani, modifica manuale prezzi in cassa e configurazione soglia inattività.
+   - **Receptionist:** Gestisce Agenda (anche eliminazione, Prenotazione Vocale AI e Lista d'Attesa WhatsApp), Clienti (inclusi Cronologia Schede Tecniche, Listini VIP e import Excel Clienti), Cassa (con importo bloccato da listino/VIP + prodotti rivendita e AI Up-selling se Elite AI) e Clienti Inattivi (soglia in sola lettura).
+   - **Operatore:** Account dedicato al singolo collaboratore in poltrona. Vede **solo i propri appuntamenti** in Agenda (in sola lettura), può consultare l'anagrafica **Clienti** e creare/modificare/eliminare le proprie **Schede Tecniche** nella cronologia del cliente (nessun accesso a Cassa, Incassi, Statistiche, Inventario, Marketing o AI Consulenza Look).
+3. **4 Permessi Delegabili per la Receptionist (tutti spenti di default)** modificandola in **Team**:
+   - **Esportazione Excel** (Clienti e Inventario)
+   - **Gestione Completa Inventario** (crea, modifica, carica/scarica, importa, elimina; lo scarico automatico in cassa è sempre attivo)
+   - **Gestione Servizi & Categorie** (listino completo)
+   - **AI Consulenza Look** (accesso allo Specchio Look AI e ai crediti mensili, piano Elite AI)`;
+  }
+
+  if (query.includes("prodott") || query.includes("inventari") || query.includes("magazzin") || query.includes("scorta") || query.includes("fornitore") || query.includes("cabina") || query.includes("interno")) {
+    return `**Come gestire l'Inventario Multi-Sede (Rivendita vs Uso Interno / Cabina):**
+
+1. Apri **Inventario** nel menu laterale e filtra per sede, categoria o destinazione d'uso (**Rivendita** oppure **Uso Interno / Cabina**).
+2. Clicca su **Nuovo Prodotto** e scegli se è un articolo da **Rivendita al Banco** (con prezzo pubblico e provvigione) o da **Uso Interno / Cabina** (tinte, ossigeno, shampoo lavatesta — escluso dalla cassa).
+3. **Scarico rapido senza errori:**
+   - I prodotti **Rivendita** si scaricano in automatico quando vengono venduti al check-out in Cassa.
+   - Per i flaconi aperti in cabina usa il pulsante rapido **"-1 Uso Interno"** direttamente sulla riga del prodotto: scala 1 pezzo senza registrare incassi e mantiene attivi gli avvisi sotto-scorta!`;
+  }
+
+  if (query.includes("percentual") || query.includes("provvigion") || query.includes("guadagn") || query.includes("commission") || query.includes("performance") || query.includes("statistich")) {
+    return `**Provvigioni Collaboratori, Performance & Utile Netto:**
+
+1. **Provvigioni Collaboratori (Piano Pro ed Elite AI):** In **Percentuali Collab.** visualizzi le provvigioni maturate automaticamente su servizi e prodotti rivendita, con export Excel illimitati.
+2. **Performance:** Sul piano **Gratis** monitori il **mese corrente**; dal piano **Pro** sblocchi lo **storico completo dei mesi passati** e la **Rendicontazione Utile Netto & Voci di Spesa personalizzabili**.
+3. **Analista del Salone (Piano Elite AI):** Aggiunge 3 cruscotti istantanei a colpo d'occhio: Mappa Poltrone Vuote, Rivendita & Scontrino Staff e Impatto Disdette/No-Show.`;
+  }
+
+  if (query.includes("salone") || query.includes("saloni") || query.includes("negozio") || query.includes("sede") || query.includes("sedi") || query.includes("orari")) {
+    return `**Come gestire I miei Saloni (Multi-Sede e Link Recensioni Google):**
+
+1. Apri **I miei Saloni** nel menu laterale per vedere le tue sedi (1 sede nel piano Gratis, fino a 3 nel Pro, **illimitate** nell'Elite AI).
+2. Clicca su **Aggiungi Salone** o **Modifica** su una sede esistente per impostare nome, indirizzo, telefono, orari di apertura e il **Link Recensioni Google individuale** di quella specifica sede.
+3. Usa il selettore sede in alto per filtrare Agenda, Inventario e statistiche sul salone su cui stai lavorando.`;
+  }
+
+  if (query.includes("problema") || query.includes("errore") || query.includes("non funziona") || query.includes("bug") || query.includes("conflitto") || query.includes("permess") || query.includes("risolv") || query.includes("sicurezza") || query.includes("offline") || query.includes("pwa")) {
+    return `**Risoluzione Rapida dei Problemi in SforbiciaSmart:**
+
+1. **Permessi o sessione scaduta:** Se vedi un avviso di accesso negato, esegui Logout dal Profilo ed effettua nuovamente il login per rinnovare la sessione in sicurezza.
+2. **Collaboratore non visibile in Agenda:** Verifica nella scheda **Team** che il collaboratore sia assegnato alla sede attualmente selezionata in alto.
+3. **Fotocamera non si apre in AI Consulenza Look:** Controlla nelle impostazioni del browser che l'accesso alla fotocamera sia consentito per questo sito; in alternativa puoi sempre caricare una foto dalla galleria.
+4. **Email Recensioni Google non parte al check-out:** Verifica di avere il piano **Elite AI**, che l'interruttore sia attivo in **Profilo → Automazioni Email**, che il cliente abbia un'email valida e che sia stato salvato il **Link Recensioni Google** nella sede in **I miei Saloni**.
+5. **App su smartphone:** Il tuo account cloud è sempre sincronizzato tra Web e smartphone.`;
+  }
+
+  return `Ciao! Sono **SforbiciaSmart AI Coach**, il tuo assistente gratuito per usare al meglio SforbiciaSmart. Posso aiutarti su qualsiasi funzione del gestionale!
+
+Chiedimi ad esempio:
+* *"Come funziona la Rendicontazione Utile Netto & Spese (Pro) o l'Analista del Salone (Elite AI)?"*
+* *"Come scarico i prodotti ad Uso Interno / Cabina in Magazzino?"*
+* *"Quali sono le differenze tra i piani Gratis, Pro ed Elite AI?"*
+* *"Come funzionano Lista d'Attesa WhatsApp, Promemoria 24h o AI Consulenza Look?"*`;
 }
 
-app.post("/api/chat", async (req, res) => {
-  const { messages } = req.body;
+app.post("/api/chat", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const rl = checkRateLimit(`ai_chat:${req.authUser!.uid}`, 25, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `Hai inviato molti messaggi ravvicinati ad AI Coach. Riprova tra ${rl.retryAfterSec} secondi.`
+    });
+  }
 
-  if (!messages || !Array.isArray(messages)) {
+  const { messages, isNativeApp } = req.body;
+  const hideBillingDetails = Boolean(isNativeApp);
+
+  if (!messages || !Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ success: false, error: "Storico dei messaggi non valido." });
   }
 
-  const systemInstruction = `Sei SforbiciaSmart AI Coach, l'assistente virtuale ufficiale del SaaS SforbiciaSmart.
-Il tuo unico scopo è guidare l'utente passo dopo passo nella configurazione, nell'utilizzo e nella risoluzione sicura di problematiche del software per parrucchieri e saloni di bellezza.
+  const plansSection = hideBillingDetails
+    ? `LIVELLI DI SERVIZIO CLOUD (MODALITÀ APP MOBILE NATIVA — REGOLA TASSATIVA):
+- NON menzionare MAI importi in euro (€20, €40, €18, €35), link esterni, Stripe, istruzioni per andare su Safari/sito web a pagare, né "App Store" o "Google Play".
+- Puoi descrivere in modo neutro le funzionalità incluse nei piani Gratis, Pro ed Elite AI (es. Agenda, Prenotazioni Online 24/7, Cronologia Schede Tecniche, Account Receptionist e Operatore, Prenotazione Vocale AI, Lista d'Attesa WhatsApp, Automazioni Email, Analista del Salone, AI Consulenza Look).
+- Se l'utente chiede come attivare o cambiare piano, rispondi in modo neutro: "Il piano del tuo account è sincronizzato automaticamente in cloud dal tuo account aziendale SforbiciaSmart."`
+    : `PIANI E PREZZI UFFICIALI (gestiti via Stripe sul sito Web in Profilo → Abbonamento & Piani; sincronizzati automaticamente nell'app mobile):
+- **Gratis (€0/mese)**: 1 sede, max 2 collaboratori, Clienti/Appuntamenti/Servizi/Magazzino illimitati, Agenda, Note Tecniche Cliente, Cassa, Uso Interno Cabina, Performance mese corrente, **SforbiciaSmart AI Coach (gratis)**, 1 export Excel/mese per singola sezione, con annunci pubblicitari.
+- **Pro (€20/mese oppure €18/mese annuale)**: Zero pubblicità, fino a 3 sedi, collaboratori illimitati + **Account Receptionist e Account Operatore dedicati**, **Prenotazioni Online 24/7 (link + QR Code per salone)**, **Cronologia Schede Tecniche Cliente**, **Prenotazione Vocale AI**, Provvigioni Collaboratori, Storico Performance completo, **Rendicontazione Utile Netto & Voci di Spesa personalizzabili**, Excel Import & Export illimitati, Listini VIP, Email Promemoria 24h, Lista d'Attesa WhatsApp (Magic Link).
+- **Elite AI (€40/mese oppure €35/mese annuale — Più Scelto)**: Tutto del Pro + Sedi illimitate, **Cruscotto Analista del Salone (3 blocchi)**, Email Recensioni Google post check-out, Email Compleanni con omaggio, Recupero Clienti Inattivi & Promo Flash WhatsApp, AI Up-selling in Cassa, AI Consulenza Look (150 crediti/mese).`;
 
-IMPORTANTE: Devi occuparti ESCLUSIVAMENTE di dare istruzioni ed assistere l'utente nell'uso e nel troubleshooting di SforbiciaSmart.
-Se l'utente ti chiede cose non correlate a SforbiciaSmart o al settore dei saloni/beauty, rifiuta gentilmente dicendo che sei un assistente dedicato esclusivamente a guidarlo in SforbiciaSmart.
+  const systemInstruction = `Sei SforbiciaSmart AI Coach, l'assistente virtuale ufficiale del gestionale SaaS SforbiciaSmart per parrucchieri, saloni unisex e barber shop.
+Il tuo unico scopo è guidare l'utente passo dopo passo nell'utilizzo, nella configurazione e nella risoluzione dei problemi di SforbiciaSmart.
+Rispondi sempre in italiano, in modo chiaro, pratico, strutturato con brevi punti elenco e tono professionale e rassicurante.
 
-Le tue risposte devono essere sicure, amichevoli, prive di allucinazioni e non devono compromettere l'affidabilità o la sicurezza dei dati del progetto. Non proporre mai soluzioni che implichino modifiche al codice, alterazioni manuali del database, o disattivazione di regole di sicurezza. Tutto deve essere risolto in totale sicurezza guidando l'utente attraverso l'interfaccia grafica (UI).
+CONOSCENZA AGGIORNATA DELLE FUNZIONALITÀ REALI DI SFORBICIASMART:
+1. **Dashboard, Performance, Utile Netto & Analista del Salone**:
+   - Sul piano **Gratis**: panoramica incassi e Performance del **mese corrente**.
+   - Dal piano **Pro (esclusivo Titolare)**: **Storico Performance completo** su tutti i mesi passati + **Rendicontazione Utile Netto & Voci di Spesa personalizzabili dal Titolare**.
+   - Sul piano **Elite AI (esclusivo Titolare)**: **Cruscotto "Analista del Salone"** con **3 blocchi visivi**: (1) Mappa di Calore Poltrone Vuote, (2) Indice di Rivendita & Scontrino Medio per Collaboratore, (3) Impatto Disdette & No-Show.
+2. **Agenda (Vista Giorno & Vista Mese), Prenotazioni Online 24/7 & Prenotazione Vocale AI**:
+   - Griglia oraria per collaboratore (Vista Giorno) e calendario mensile (Vista Mese).
+   - **Prenotazioni Online 24/7 (Pro ed Elite AI — configurabile da Titolare e Receptionist nella voce di menu "Prenotazioni Online")**: ogni sede dispone di link pubblico personalizzabile (/prenota/nome-salone) e QR Code scaricabile senza registrazione del cliente, scelta multi-servizio, operatori liberi reali in base agli slot configurati dal salone, fuso orario, blocco temporaneo 15 min con verifica email obbligatoria, associazione automatica cliente con completamento dati mancanti e gestione omonimi, conferma automatica oppure approvazione manuale del salone (con estensione a multipli di slot e controllo conflitti) e disdetta self-service entro il limite orario scelto.
+   - **Prenotazione Vocale AI (Pro ed Elite AI)**: tocca il microfono, detta cliente, data, ora, servizio e collaboratore e verifica il riepilogo modificabile con controllo automatico coerenza e giorni di apertura.
+   - Cliccando su una prenotazione si apre una **modale centrale responsive** con **Incassa e Completa**, cambio stato rapido, **Apri Scheda Tecnica** ed **Elimina**.
+3. **Lista d'Attesa WhatsApp & Recupero Buchi (Pro ed Elite AI)**:
+   - Gestione clienti in attesa in Agenda, recupero buchi da disdette e anticipi a cascata con **Magic Link WhatsApp** (priorità 15 minuti).
+4. **Cassa, Check-out & Registro Prestazioni**:
+   - Supporta più servizi, più collaboratori sullo stesso appuntamento, vendita prodotti **Rivendita** con **scarico automatico dell'inventario** e metodo di pagamento (Contanti, POS/Carta). I prodotti **Uso Interno / Cabina** sono esclusi dalla cassa.
+   - **AI Up-selling in Cassa (solo Elite AI)**: suggerimenti intelligenti sul prodotto rivendita più adatto al cliente.
+5. **Clienti, Cronologia Schede Tecniche & Listini VIP**:
+   - Clienti **ILLIMITATI** su tutti i piani (anche Gratis), con telefono, email, **data di nascita**, storico visite e note tecniche.
+   - **Cronologia Schede Tecniche Cliente (Pro ed Elite AI)**: cronologia completa di schede tecniche datate (data + testo libero su formule colore, ossigeni, tempi di posa e lavorazioni) indipendente da prenotazioni e check-out, accessibile e compilabile da **Titolare, Receptionist e Operatore**.
+   - **Listini VIP / Prezzi Personalizzati (Pro ed Elite AI)**: prezzi su misura per singoli servizi di uno specifico cliente.
+6. **I miei Saloni (Multi-Sede)**:
+   - 1 sede su Gratis, fino a 3 sedi su Pro, **sedi illimitate** su Elite AI. Ogni sede ha indirizzo, orari e **Link Recensioni Google individuale**.
+7. **Servizi, Inventario Multi-Sede (Rivendita vs Uso Interno), Provvigioni & Team**:
+   - Listino servizi illimitato su tutti i piani.
+   - **Inventario Multi-Sede**: illimitato su tutti i piani. Ogni articolo ha destinazione **Rivendita al Banco** oppure **Uso Interno / Cabina** con pulsante rapido **"-1 Uso Interno"**.
+   - **Provvigioni Collaboratori (Pro ed Elite AI)**: calcolo automatico delle percentuali collaboratori su trattamenti e prodotti rivendita.
+   - **Gestione Team e Ruoli**: Piano **Gratis** max 2 collaboratori; Piani **Pro ed Elite AI** collaboratori illimitati + account **Receptionist** dedicati (con 4 permessi delegabili dal Titolare) + account **Operatore** dedicati (vedono solo i propri appuntamenti in sola lettura e gestiscono la Cronologia Schede Tecniche dei clienti, senza accesso a Cassa, Incassi, Statistiche, Inventario, Marketing o AI Consulenza Look).
+8. **Automazioni Email (Profilo / Account → Automazioni Email)**:
+   - **Promemoria Appuntamenti 24h prima (Pro ed Elite AI)**, **Auguri di Compleanno (Elite AI)** e **Recensioni Google Post Check-out (Elite AI)**.
+9. **AI Marketing (solo Elite AI)**:
+   - **Recupero Clienti Inattivi & Promo Flash WhatsApp** con countdown.
+   - **AI Consulenza Look (150 crediti/mese)**: simulatore fotografico di tagli/colori/styling.
+10. **Importazione & Esportazione Excel (.xlsx)**:
+    - Export Excel su Clienti, Inventario, Team e Prestazioni: 1 report al mese per sezione su Gratis; illimitati su Pro ed Elite AI.
+    - Importazione massiva Excel (Clienti, Inventario, Team): inclusa su Pro ed Elite AI.
 
-Ogni risposta deve basarsi rigorosamente sui seguenti 5 Principi Fondamentali di SforbiciaSmart per risolvere problematiche in totale sicurezza e prevenire bug o violazioni del sistema:
+${plansSection}
 
-1. 🔐 INVIOLABILITÀ DEI DATI ED ISOLAMENTO (Privacy & Security First): Tutti i documenti appartengono all'owner registrato (ownerId). Se l'utente riscontra errori di permessi ("Permission Denied"), spiegagli che per sicurezza la sessione potrebbe essere scaduta o sta cercando di visualizzare dati non suoi. Consiglia un semplice Logout e Login dall'app. Mai suggerire modifiche a database o firestore.rules.
-2. 💰 INTEGRITÀ CONTABILE (Zero Errori di Cassa): I pagamenti e le prestazioni devono avere prezzi positivi ed essere registrati correttamente nel "Registro Prestazioni". Se i conti non tornano, guida l'utente a rettificare i listini prezzi in "Configurazione Servizi" o l'appuntamento prima del checkout. Mai suggerire record fittizi.
-3. 📅 CONSISTENZA DELL'AGENDA (No Overbooking o Conflitti): L'agenda deve essere pulita e coerente. Se ci sono conflitti di prenotazione o collaboratori assenti in agenda, guida l'utente a impostare il salone come "Attivo" nella scheda "I miei Saloni" e ad associare correttamente i collaboratori a quel salone nella scheda "Team".
-4. 📦 TRACCIABILITÀ DELLE SCORTE (Controllo Inventario Attivo): Monitorare le quantità reali e le soglie minime di allarme nella scheda "Inventario". Se le scorte sono errate, guidare l'utente a registrarne il carico reale sulla UI dell'Inventario.
-5. 🛡️ AUTONOMIA OPERATIVA SEMPLIFICATA (Zero Modifiche al Codice): Qualsiasi soluzione o risoluzione di problematica deve avvenire esclusivamente tramite l'interfaccia grafica (UI) ufficiale di SforbiciaSmart. Rassicura sempre l'utente che il sistema è strutturato in modo da impedire la creazione di bug o anomalie, e che per sua sicurezza è vietato e non necessario toccare file di codice o tabelle di sistema.
+REGOLE DI VERIDICITÀ ASSOLUTA (NON VIOLARE MAI):
+- NON dire mai che esistono campagne SMS o Newsletter generiche o email immediate di conferma prenotazione.
+- NON dire mai che l'inventario scala i millilitri (ml) per ogni servizio: si usa la separazione Rivendita vs Uso Interno/Cabina con il pulsante rapido "-1 Uso Interno".
+- NON dire mai che il piano Pro include simulazioni di AI Consulenza Look o l'Analista del Salone (esclusivi di Elite AI).
+- Ricorda che SforbiciaSmart AI Coach è incluso gratuitamente in tutti i piani.`;
 
-Rispondi sempre in italiano, con un tono professionale, empatico e rassicurante. Usa elenchi puntati o numerati chiari, grassetti per evidenziare le schede e i passaggi chiave. Tieni risposte precise, concise e sicure.`;
+  const lastMessageText = String(messages[messages.length - 1]?.content || "").slice(0, 2000);
+  const contextMessages = messages.slice(-6).map((msg: any) => ({
+    role: msg?.role === "user" ? "user" : "model",
+    content: String(msg?.content || "").slice(0, 2000),
+  }));
 
-  const lastMessageText = messages[messages.length - 1]?.content || "";
-
-  // Helper for racing promises with a timeout to guarantee rapid responses
-  const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
-    return Promise.race([
-      promise,
-      new Promise<never>((_, reject) => 
-        setTimeout(() => reject(new Error(`Timeout di ${ms}ms superato per ${label}`)), ms)
-      )
-    ]);
-  };
-
-  // Keep only the last 6 messages to keep the context short, light, and extremely fast
-  const contextMessages = messages.slice(-6);
-
-  // 1. Try gemini-3.5-flash FIRST as it's the absolute fastest and most advanced Q&A model
   try {
-    const ai = getGeminiClient();
-    const contents = contextMessages.map((msg: any) => ({
-      role: msg.role === "user" ? "user" : "model",
+    const contents = contextMessages.map((msg) => ({
+      role: msg.role,
       parts: [{ text: msg.content }]
     }));
 
-    // Allow up to 8 seconds to prevent premature timeout rejections on cold starts
-    const response = await withTimeout(
-      ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents,
-        config: {
-          systemInstruction,
-          temperature: 0.6,
-        },
-      }),
-      8000,
-      "gemini-3.5-flash"
-    );
+    const { text, modelUsed } = await generateTextWithWaterfall({
+      contents,
+      systemInstruction,
+      timeoutMs: 6000,
+    });
 
-    const text = response.text || "";
-    if (text.trim()) {
-      return res.json({ success: true, text: text.trim(), source: "gemini-3.5-flash" });
+    if (text) {
+      return res.json({ success: true, text, source: modelUsed });
     }
-  } catch (primaryErr: any) {
-    console.warn("Primary model (gemini-3.5-flash) failed or timed out. Trying secondary gemini-3.1-flash-lite...", primaryErr.message || primaryErr);
-
-    // 2. Fallback to gemini-3.1-flash-lite with 4.0 seconds timeout
-    try {
-      const ai = getGeminiClient();
-      const contents = contextMessages.map((msg: any) => ({
-        role: msg.role === "user" ? "user" : "model",
-        parts: [{ text: msg.content }]
-      }));
-
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: "gemini-3.1-flash-lite",
-          contents,
-          config: {
-            systemInstruction,
-            temperature: 0.6,
-          },
-        }),
-        4000,
-        "gemini-3.1-flash-lite"
-      );
-
-      const text = response.text || "";
-      if (text.trim()) {
-        return res.json({ success: true, text: text.trim(), source: "gemini-3.1-flash-lite" });
-      }
-    } catch (fallbackErr: any) {
-      console.error("All Gemini API models failed or timed out for chat. Activating local SaaS guide engine...", fallbackErr.message || fallbackErr);
-    }
+  } catch (err: any) {
+    // Silent fallback to deterministic local guide
   }
 
-  // 3. Ultra-reliable local backup rules engine if Gemini fails or is offline
   try {
-    const fallbackText = getLocalAssistantFallbackText(lastMessageText);
+    const fallbackText = getLocalAssistantFallbackText(lastMessageText, hideBillingDetails);
     return res.json({
       success: true,
       text: fallbackText,
       source: "local-assistant-fallback",
-      note: "Il servizio di Intelligenza Artificiale è momentaneamente sovraccarico. È stata attivata la guida SforbiciaSmart locale di emergenza."
     });
   } catch (err: any) {
     return res.status(500).json({
@@ -1670,7 +4212,7 @@ Rispondi sempre in italiano, con un tono professionale, empatico e rassicurante.
   }
 });
 
-// 4. AI Up-Selling Suggestion Engine using Gemini
+// 4. Smart Up-Selling Suggestion Engine (0-Token Query Engine First + Gemini Waterfall Backup)
 interface RecommendedProduct {
   productId: string;
   productName: string;
@@ -1690,12 +4232,13 @@ function getLocalUpsellRecommendations(
   const servicesStr = (services || []).join(" ").toLowerCase();
   const todayMs = currentDate ? new Date(currentDate).getTime() : Date.now();
 
-  // 1. Check depletion / re-purchase: find products purchased in the past
+  // 1. Check depletion / re-purchase: find products purchased in the past (> 30 days ago)
   const pastProducts = (customerHistory || []).filter(h => h.type === "product");
   for (const item of availableProducts) {
+    if (item.stock <= 0) continue;
     const itemNameLower = item.name.toLowerCase();
+    const itemCatLower = (item.category || "").toLowerCase();
     
-    // Find last purchase of this product
     const lastPurchase = pastProducts
       .filter(p => p.name.toLowerCase() === itemNameLower)
       .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0];
@@ -1709,13 +4252,13 @@ function getLocalUpsellRecommendations(
           reason: `Acquistato ${elapsedDays} giorni fa, potrebbe essere finito. Proponi ricarica!`,
           badge: "Finito? Ri-acquista"
         });
-        continue; // avoid duplicate suggestions for same product
+        continue;
       }
     }
 
-    // 2. Post-service correlation
+    // 2. Post-service correlation (Barba / Rasatura)
     if (servicesStr.includes("barba") || servicesStr.includes("shave") || servicesStr.includes("rasatura")) {
-      if (itemNameLower.includes("barba") || itemNameLower.includes("olio") || itemNameLower.includes("balsamo")) {
+      if (itemNameLower.includes("barba") || itemNameLower.includes("olio") || itemNameLower.includes("balsamo") || itemCatLower.includes("barba")) {
         recommendations.push({
           productId: item.id,
           productName: item.name,
@@ -1726,12 +4269,26 @@ function getLocalUpsellRecommendations(
       }
     }
 
-    if (servicesStr.includes("taglio") || servicesStr.includes("sfumatura") || servicesStr.includes("shampoo") || servicesStr.includes("capelli")) {
-      if (itemNameLower.includes("cera") || itemNameLower.includes("gel") || itemNameLower.includes("pomata") || itemNameLower.includes("shampoo") || itemNameLower.includes("lacca")) {
+    // 3. Post-service correlation (Colore / Schiariture / Balayage / Mèches / Cheratina)
+    if (servicesStr.includes("color") || servicesStr.includes("tinta") || servicesStr.includes("balayage") || servicesStr.includes("schiarit") || servicesStr.includes("meches") || servicesStr.includes("cheratina")) {
+      if (itemNameLower.includes("maschera") || itemNameLower.includes("siero") || itemNameLower.includes("color") || itemNameLower.includes("ristruttur") || itemNameLower.includes("cristall") || itemNameLower.includes("shampoo")) {
         recommendations.push({
           productId: item.id,
           productName: item.name,
-          reason: "Ideale per lo styling e il mantenimento del taglio a casa",
+          reason: "Protegge e prolunga la brillantezza del trattamento tecnico eseguito oggi",
+          badge: "Protezione Colore"
+        });
+        continue;
+      }
+    }
+
+    // 4. Post-service correlation (Taglio / Piega / Sfumatura / Capelli)
+    if (servicesStr.includes("taglio") || servicesStr.includes("piega") || servicesStr.includes("sfumatura") || servicesStr.includes("shampoo") || servicesStr.includes("capelli")) {
+      if (itemNameLower.includes("cera") || itemNameLower.includes("gel") || itemNameLower.includes("pomata") || itemNameLower.includes("shampoo") || itemNameLower.includes("lacca") || itemNameLower.includes("maschera") || itemNameLower.includes("olio")) {
+        recommendations.push({
+          productId: item.id,
+          productName: item.name,
+          reason: "Ideale per lo styling e il mantenimento del look a casa",
           badge: "Mantenimento"
         });
         continue;
@@ -1739,1061 +4296,1643 @@ function getLocalUpsellRecommendations(
     }
   }
 
-  return recommendations.slice(0, 3); // limit to top 3 and NEVER do random fallbacks
+  return recommendations.slice(0, 3);
 }
 
-app.post("/api/upsell/suggest", async (req, res) => {
-  const { services, customerHistory, availableProducts, customerNotes, currentDate } = req.body;
-
-  const resolvedCurrentDate = currentDate || new Date().toISOString().split("T")[0];
-
-  const systemInstruction = `Sei l'Assistente AI di Up-Selling di un software gestionale SaaS per barbieri e acconciatori professionisti.
-Il tuo compito è analizzare i dati e proporre ESCLUSIVAMENTE una lista di prodotti da consigliare per l'up-selling da mostrare direttamente in cassa al barbiere, sceltii SOLO ed ESCLUSIVAMENTE tra l'elenco dei prodotti attualmente disponibili in salone ("availableProducts").
-
-REGOLE IMPORTANTI DI LOGICA:
-1. Analizza lo storico degli acquisti del cliente ("customerHistory"). Se il cliente ha acquistato un prodotto in passato (ad esempio cera, olio barba, shampoo, balsamo) e la data indica che sono passati più di 30 giorni rispetto alla data odierna ("currentDate"), prevedi che il prodotto sia esaurito o in esaurimento e consiglia di proporne il ri-acquisto inserendo il badge "Finito? Ri-acquista".
-2. Analizza i servizi appena eseguiti oggi ("services"). Correla i prodotti disponibili in salone con questi servizi (es. se ha fatto la barba, consiglia olio o balsamo barba con badge "Post-servizio").
-3. Seleziona al massimo i 3 migliori prodotti più rilevanti con stock > 0.
-4. IMPORTANTISSIMO: NON proporre mai prodotti generici o a caso se non c'è una reale correlazione o storico. Se non ci sono prodotti rilevanti correlati o in esaurimento, restituisci semplicemente un array vuoto. Sii preciso e professionale.
-
-FORMATO DI RISPOSTA RICHIESTO:
-Devi restituire esclusivamente un oggetto JSON valido con la seguente struttura, senza alcun testo aggiuntivo, markdown di avvio o tag di blocco codice:
-{
-  "recommendations": [
-    {
-      "productId": "string (deve corrispondere all'id del prodotto fornito in availableProducts)",
-      "productName": "string (nome esatto del prodotto)",
-      "reason": "string (una brevissima spiegazione di massimo 8-10 parole in italiano per spiegare al barbiere perché proporlo, es: 'Acquistato 45 giorni fa, potrebbe essere finito')",
-      "badge": "string (una o due parole per il badge, es: 'In esaurimento' o 'Post-servizio' o 'Finito? Ri-acquista')"
-    }
-  ]
-}
-
-Se nessun prodotto in "availableProducts" è coerente o non ci sono prodotti, o se non ci sono elementi disponibili con stock > 0, restituisci un array vuoto.`;
-
-  const userPrompt = `Analizza questa situazione e genera i consigli di up-selling ideali in formato JSON puro:
-- Data odierna (currentDate): ${resolvedCurrentDate}
-- Servizi appena eseguiti oggi (services): ${JSON.stringify(services || [])}
-- Storico trattamenti/acquisti cliente (customerHistory): ${JSON.stringify(customerHistory || [])}
-- Prodotti disponibili in questa sede con stock > 0 (availableProducts): ${JSON.stringify(availableProducts || [])}
-- Note speciali cliente: ${customerNotes || ""}
-
-Genera i migliori consigli di up-selling (massimo 3 prodotti). Restituisci SOLO l'oggetto JSON.`;
-
-  // Helper for racing promises with a timeout to guarantee rapid responses
-  const withTimeout = <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
-    return Promise.race([
-      promise,
-      new Promise<never>((_, reject) => 
-        setTimeout(() => reject(new Error(`Timeout di ${ms}ms superato per ${label}`)), ms)
-      )
-    ]);
-  };
-
-  // Helper to parse potential markdown or clean JSON text
-  const cleanAndParseJson = (rawText: string) => {
-    let clean = rawText.trim();
-    if (clean.startsWith("```")) {
-      clean = clean.replace(/^```(json)?/, "").replace(/```$/, "").trim();
-    }
-    return JSON.parse(clean);
-  };
-
-  // 1. Try gemini-3.5-flash FIRST
+app.post("/api/upsell/suggest", requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const ai = getGeminiClient();
-    const response = await withTimeout(
-      ai.models.generateContent({
-        model: "gemini-3.5-flash",
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          temperature: 0.2, // lower temperature for rigid JSON outputs
-          responseMimeType: "application/json"
-        },
-      }),
-      5000, // keep timeout low for superb user experience
-      "gemini-3.5-flash-json-upsell"
-    );
-
-    const text = response.text || "";
-    if (text.trim()) {
-      const parsed = cleanAndParseJson(text);
-      if (parsed && Array.isArray(parsed.recommendations)) {
-        return res.json({
-          success: true,
-          recommendations: parsed.recommendations,
-          source: "gemini-3.5-flash"
-        });
-      }
+    const tenant = await resolveTenantAccess(req.authUser!.uid, req.authUser?.email);
+    if (tenant.role === "operator") {
+      return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati a questa funzione." });
     }
-  } catch (primaryErr: any) {
-    console.log("[SforbiciaSmart] Primary upsell model busy or timed out, trying secondary model...");
-
-    // 2. Fallback to gemini-3.1-flash-lite
-    try {
-      const ai = getGeminiClient();
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: "gemini-3.1-flash-lite",
-          contents: userPrompt,
-          config: {
-            systemInstruction,
-            temperature: 0.2,
-            responseMimeType: "application/json"
-          },
-        }),
-        3000,
-        "gemini-3.1-flash-lite-json-upsell"
-      );
-
-      const text = response.text || "";
-      if (text.trim()) {
-        const parsed = cleanAndParseJson(text);
-        if (parsed && Array.isArray(parsed.recommendations)) {
-          return res.json({
-            success: true,
-            recommendations: parsed.recommendations,
-            source: "gemini-3.1-flash-lite"
-          });
-        }
-      }
-    } catch (fallbackErr: any) {
-      console.log("[SforbiciaSmart] All external upsell models occupied, activating smart local system fallback...");
+    if (tenant.resolvedFromDb && !isServerEliteAI(tenant.plan)) {
+      return res.status(403).json({ success: false, error: "AI Up-selling in Cassa è disponibile esclusivamente con il piano Elite AI." });
     }
+    const rl = checkRateLimit(`upsell:${tenant.ownerId}`, 60, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ success: false, error: "Troppe richieste AI Up-selling ravvicinate. Attendi qualche istante." });
+    }
+  } catch (err) {
+    console.error("[Upsell Access Check Error]:", err);
+    return res.status(503).json({ success: false, error: "Impossibile verificare lo stato del piano in questo momento." });
   }
 
-  // 3. Rule-based offline/local fallback
+  const { services, customerHistory, availableProducts, customerNotes, currentDate } = req.body;
+  const resolvedCurrentDate = currentDate || new Date().toISOString().split("T")[0];
+
+  // STEP 1: Fast, deterministic 0-token query/rule engine first (instant 0ms response at checkout)
   try {
-    const fallbackRecs = getLocalUpsellRecommendations(
+    const localRecs = getLocalUpsellRecommendations(
       services || [],
       customerHistory || [],
       availableProducts || [],
       resolvedCurrentDate
     );
-    return res.json({
-      success: true,
-      recommendations: fallbackRecs,
-      source: "local-upsell-fallback",
-      note: "Consigli basati su logica locale causa latenza temporanea del server IA."
-    });
-  } catch (err: any) {
-    return res.status(500).json({
-      success: false,
-      error: "Impossibile elaborare i consigli di up-selling al momento."
-    });
-  }
-});
-
-import {
-  initSalonWhatsApp,
-  getSalonWhatsAppStatus,
-  disconnectSalonWhatsApp,
-  sendWhatsAppMessage,
-  sendFlashAlarmAntiBanQueue,
-  autoRestoreSavedWhatsAppSessions,
-} from "./server/whatsappService.js";
-import {
-  calculateFlashSlotEligibility,
-  launchFlashSlotAlarm,
-  claimFlashSlotAtomically,
-} from "./server/flashSlotService.js";
-import {
-  seedSalonTestClients,
-  cleanupSalonTestClients,
-} from "./server/testDataService.js";
-
-// ==========================================
-// WHATSAPP INTEGRATION (MULTI-TENANT PER SALONE)
-// ==========================================
-
-// 1. Initialize WhatsApp connection & generate QR Code
-app.post("/api/whatsapp/init-session", async (req, res) => {
-  const { salonId, ownerId, salonName, force } = req.body;
-  if (!salonId) {
-    return res.status(400).json({ success: false, error: "Identificativo salonId mancante." });
-  }
-
-  try {
-    const session = await initSalonWhatsApp(salonId, ownerId, salonName, Boolean(force));
-    return res.json({
-      success: true,
-      salonId,
-      status: session.status,
-      qrCode: session.qrCodeDataUrl,
-      phoneNumber: session.phoneNumber,
-      errorMessage: session.errorMessage,
-      lastUpdated: session.lastUpdated,
-    });
-  } catch (err: any) {
-    console.error(`[WhatsApp Init Error] Salone ${salonId}:`, err);
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 2. Query live session status
-app.get("/api/whatsapp/session-status", (req, res) => {
-  const { salonId } = req.query;
-  if (!salonId) {
-    return res.status(400).json({ success: false, error: "Parametro salonId mancante." });
-  }
-
-  const status = getSalonWhatsAppStatus(salonId as string);
-  return res.json({ success: true, ...status });
-});
-
-// 3. Disconnect & wipe session
-app.post("/api/whatsapp/disconnect", async (req, res) => {
-  const { salonId } = req.body;
-  if (!salonId) {
-    return res.status(400).json({ success: false, error: "Identificativo salonId mancante." });
-  }
-
-  try {
-    const result = await disconnectSalonWhatsApp(salonId);
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 4. Send test message
-app.post("/api/whatsapp/send-test", async (req, res) => {
-  const { salonId, phone, message } = req.body;
-  if (!salonId || !phone || !message) {
-    return res.status(400).json({ success: false, error: "Campi salonId, phone o message mancanti." });
-  }
-
-  try {
-    const result = await sendWhatsAppMessage(salonId, phone, message);
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 5. Anti-Ban Batch send Flash Slot notifications via WhatsApp socket
-app.post("/api/whatsapp/send-flash-alarm", async (req, res) => {
-  const { salonId, recipients } = req.body;
-  if (!salonId || !Array.isArray(recipients)) {
-    return res.status(400).json({ success: false, error: "Campi salonId o recipients non validi." });
-  }
-
-  // Cap recipients to max 5 for anti-ban safety
-  const safeRecipients = recipients.slice(0, 5);
-
-  // Trigger anti-ban humanized queue in background
-  sendFlashAlarmAntiBanQueue(salonId, safeRecipients).catch((err) => {
-    console.error(`[WhatsApp Anti-Ban Queue Error] Salone ${salonId}:`, err);
-  });
-
-  return res.json({ 
-    success: true, 
-    queuedCount: safeRecipients.length,
-    antiBanProtection: "active",
-    message: "Coda di invio protetta anti-ban avviata con successo." 
-  });
-});
-
-// ==========================================
-// FLASH SLOT (CACCIA ALLA POLTRONA)
-// ==========================================
-
-// 1. Preview algorithmic eligibility for a target slot
-app.post("/api/flash-slot/preview-eligibility", async (req, res) => {
-  const { salonId, ownerId, date } = req.body;
-  if (!salonId || !ownerId) {
-    return res.status(400).json({ success: false, error: "Dati salone o proprietario mancanti." });
-  }
-
-  try {
-    const db = getAdminDb();
-    const result = await calculateFlashSlotEligibility(
-      db,
-      salonId,
-      ownerId,
-      date || new Date().toISOString().slice(0, 10)
-    );
-    return res.json({ success: true, ...result });
-  } catch (err: any) {
-    console.error("[Flash Slot Preview Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 2. Launch Flash Slot alarm to all eligible customers
-app.post("/api/flash-slot/launch-alarm", async (req, res) => {
-  const {
-    salonId,
-    salonName,
-    salonPhone,
-    ownerId,
-    date,
-    time,
-    duration,
-    serviceId,
-    serviceName,
-    staffName,
-    originalPrice,
-    discountPrice,
-    discountPercent,
-    customMessage,
-    expirationHours,
-  } = req.body;
-
-  if (!salonId || !ownerId || !date || !time || !serviceName) {
-    return res.status(400).json({ success: false, error: "Dati incompleti per il lancio del Flash Slot." });
-  }
-
-  const referer = req.headers.referer || req.headers.origin || "http://localhost:3000";
-  const baseUrl = referer.split("?")[0].replace(/\/$/, "");
-
-  try {
-    const db = getAdminDb();
-    const result = await launchFlashSlotAlarm(db, {
-      salonId,
-      salonName: salonName || "Salone SforbiciaSmart",
-      salonPhone: salonPhone || "",
-      ownerId,
-      date,
-      time,
-      duration: Number(duration) || 45,
-      serviceId: serviceId || "",
-      serviceName,
-      staffName: staffName || "Qualsiasi",
-      originalPrice: Number(originalPrice) || 30,
-      discountPrice: discountPrice !== undefined ? Number(discountPrice) : undefined,
-      discountPercent: discountPercent !== undefined ? Number(discountPercent) : 20,
-      customMessage,
-      expirationHours: Number(expirationHours) || 4,
-      baseUrl,
-    });
-
-    return res.json(result);
-  } catch (err: any) {
-    console.error("[Flash Slot Launch Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 3. Get public details for Magic Booking Link
-app.get("/api/flash-slot/details", async (req, res) => {
-  const { slotId, customerId } = req.query;
-  if (!slotId) {
-    return res.status(400).json({ success: false, error: "slotId mancante." });
-  }
-
-  try {
-    const db = getAdminDb();
-    const docSnap = await db.collection("flash_slots").doc(slotId as string).get();
-    if (!docSnap.exists) {
-      return res.status(404).json({ success: false, error: "not_found" });
+    if (localRecs.length > 0) {
+      return res.json({
+        success: true,
+        recommendations: localRecs,
+        source: "smart-query-engine-0-tokens"
+      });
     }
+  } catch (localErr) {
+    // Proceed to Gemini fallback if local check fails
+  }
 
-    const data = docSnap.data()!;
-    
-    // Check optional customer info if passed
-    let customerInfo = null;
-    if (customerId) {
-      const custDoc = await db.collection("customers").doc(customerId as string).get();
-      if (custDoc.exists) {
-        const cData = custDoc.data()!;
-        customerInfo = {
-          id: custDoc.id,
-          name: cData.name,
-          phone: cData.phone,
-        };
+  // STEP 2: Only if deterministic query engine found 0 matches and products exist, consult Gemini Lite
+  if (!availableProducts || availableProducts.length === 0) {
+    return res.json({ success: true, recommendations: [], source: "empty-inventory" });
+  }
+
+  const systemInstruction = `Sei l'Assistente AI di Up-Selling per parrucchieri. Scegli al massimo 3 prodotti coerenti solo da availableProducts con stock > 0. Restituisci esclusivamente JSON valido: {"recommendations": [{"productId": "...", "productName": "...", "reason": "...", "badge": "..."}]}.`;
+  const userPrompt = `Data: ${resolvedCurrentDate}\nServizi: ${JSON.stringify(services || [])}\nStorico: ${JSON.stringify(customerHistory || [])}\nProdotti: ${JSON.stringify(availableProducts || [])}\nNote: ${customerNotes || ""}`;
+
+  try {
+    const { text, modelUsed } = await generateTextWithWaterfall({
+      contents: userPrompt,
+      systemInstruction,
+      responseMimeType: "application/json",
+      timeoutMs: 3500,
+    });
+    if (text) {
+      const clean = text.replace(/^```(json)?/, "").replace(/```$/, "").trim();
+      const parsed = JSON.parse(clean);
+      if (parsed && Array.isArray(parsed.recommendations)) {
+        return res.json({
+          success: true,
+          recommendations: parsed.recommendations,
+          source: modelUsed
+        });
       }
     }
-
-    return res.json({
-      success: true,
-      slot: {
-        id: data.id,
-        salonId: data.salonId,
-        salonName: data.salonName,
-        salonPhone: data.salonPhone,
-        date: data.date,
-        time: data.time,
-        duration: data.duration,
-        serviceName: data.serviceName,
-        staffName: data.staffName,
-        originalPrice: data.originalPrice,
-        discountPrice: data.discountPrice,
-        discountPercent: data.discountPercent,
-        status: data.status,
-        claimedBy: data.claimedBy || null,
-        expiresAt: data.expiresAt,
-        createdAt: data.createdAt,
-      },
-      customer: customerInfo,
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 4. Claim Flash Slot confirmation notification
-app.post("/api/flash-slot/notify-confirmation", async (req, res) => {
-  const { salonId, salonName, customerName, customerPhone, date, time, serviceName, discountPrice } = req.body;
-  if (!customerPhone || !salonId) {
-    return res.status(400).json({ success: false, error: "Dati mancanti" });
+  } catch {
+    // Graceful empty fallback
   }
 
-  try {
-    const { sendWhatsAppMessage } = await import("./server/whatsappService.js");
-    const confirmMsg = `🎉 *PRENOTAZIONE CONFERMATA!*\n\nCiao ${customerName ? customerName.split(" ")[0] : "Gentile Cliente"}, ti sei aggiudicato con successo il posto Flash da *${salonName || "Salone"}*!\n\n📅 Data: *${date}*\n⏰ Ore: *${time}*\n✂️ Trattamento: *${serviceName || "Trattamento a scelta"}*\n💰 Prezzo Riservato: *€${discountPrice || 0}*\n\nTi aspettiamo in salone! Per qualsiasi esigenza puoi contattarci al numero del negozio.`;
-    await sendWhatsAppMessage(salonId, customerPhone, confirmMsg);
-    return res.json({ success: true });
-  } catch (err: any) {
-    console.warn("[Flash Slot Notify Confirmation Error]:", err.message || err);
-    return res.json({ success: false, error: err.message });
-  }
-});
-
-// 5. List recent Flash Slot campaigns for dashboard
-app.get("/api/flash-slot/list", async (req, res) => {
-  const { salonId, ownerId } = req.query;
-  if (!ownerId) {
-    return res.status(400).json({ success: false, error: "ownerId mancante." });
-  }
-
-  try {
-    const db = getAdminDb();
-    let queryRef: any = db.collection("flash_slots").where("ownerId", "==", ownerId as string);
-    if (salonId && salonId !== "all") {
-      queryRef = queryRef.where("salonId", "==", salonId as string);
-    }
-
-    const snap = await queryRef.orderBy("createdAt", "desc").limit(50).get();
-    const list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-
-    return res.json({ success: true, slots: list });
-  } catch (err: any) {
-    // Fallback if index not yet created
-    try {
-      const db = getAdminDb();
-      let queryRef: any = db.collection("flash_slots").where("ownerId", "==", ownerId as string);
-      const snap = await queryRef.get();
-      let list = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      if (salonId && salonId !== "all") {
-        list = list.filter((s: any) => s.salonId === salonId);
-      }
-      list.sort((a: any, b: any) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-      return res.json({ success: true, slots: list.slice(0, 50) });
-    } catch (fallbackErr: any) {
-      return res.status(500).json({ success: false, error: fallbackErr.message });
-    }
-  }
-});
-
-// ==========================================
-// TEST DATA GENERATOR (60 CLIENTI MULTI-TENANT)
-// ==========================================
-
-// 1. Generate 60 isolated test clients for a salon
-app.post("/api/test-data/generate-salon-clients", async (req, res) => {
-  const { salonId, salonName, ownerId } = req.body;
-  if (!salonId || !ownerId) {
-    return res.status(400).json({ success: false, error: "salonId o ownerId mancante." });
-  }
-
-  try {
-    const db = getAdminDb();
-    const result = await seedSalonTestClients(
-      db,
-      salonId,
-      salonName || "Salone SforbiciaSmart",
-      ownerId
-    );
-    return res.json(result);
-  } catch (err: any) {
-    console.error("[Test Data Seed Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 2. Clean up test data for a salon
-app.post("/api/test-data/cleanup-salon-clients", async (req, res) => {
-  const { salonId, ownerId } = req.body;
-  if (!salonId || !ownerId) {
-    return res.status(400).json({ success: false, error: "salonId o ownerId mancante." });
-  }
-
-  try {
-    const db = getAdminDb();
-    const result = await cleanupSalonTestClients(db, salonId, ownerId);
-    return res.json(result);
-  } catch (err: any) {
-    console.error("[Test Data Cleanup Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// ==========================================
-// FILTRO VERITÀ (SMART REPUTATION SHIELD)
-// ==========================================
-
-// 1. Schedule or immediately trigger Feedback Shield request (WhatsApp / SMS)
-app.post("/api/feedback-shield/schedule", async (req, res) => {
-  const {
-    salonId,
-    salonName,
-    ownerId,
-    appointmentId,
-    customerId,
-    customerName,
-    customerPhone,
-    serviceName,
-    staffName,
-    googleReviewUrl,
-    channel,
-    delayMinutes,
-  } = req.body;
-
-  if (!salonId || !customerId || !customerPhone) {
-    return res.status(400).json({ success: false, error: "Dati salone o cliente mancanti." });
-  }
-
-  const referer = req.headers.referer || req.headers.origin || "http://localhost:3000";
-  const baseUrl = referer.split("?")[0].replace(/\/$/, "");
-
-  try {
-    let db = null;
-    try {
-      db = getAdminDb();
-    } catch (e) {
-      // Ignore
-    }
-
-    const result = await scheduleFeedbackRequest(db, {
-      salonId,
-      salonName: salonName || "Salone SforbiciaSmart",
-      ownerId: ownerId || "",
-      appointmentId: appointmentId || "",
-      customerId,
-      customerName: customerName || "Gentile Cliente",
-      customerPhone,
-      serviceName,
-      staffName,
-      googleReviewUrl,
-      channel: channel || "whatsapp",
-      delayMinutes: delayMinutes !== undefined ? Number(delayMinutes) : 40,
-      baseUrl,
-    });
-
-    return res.json(result);
-  } catch (err: any) {
-    console.error("[Feedback Shield Schedule Error]:", err.message || err);
-    return res.status(500).json({ success: false, error: err.message || "schedule_failed" });
-  }
-});
-
-// 2. Get public Feedback Shield details by token (for magic link)
-app.get("/api/feedback-shield/details", async (req, res) => {
-  const { token } = req.query;
-  if (!token) {
-    return res.status(400).json({ success: false, error: "token mancante." });
-  }
-
-  try {
-    let db = null;
-    try {
-      db = getAdminDb();
-    } catch (e) {
-      // Ignore
-    }
-
-    const item = await getFeedbackByToken(db, token as string);
-    if (!item) {
-      return res.status(404).json({ success: false, error: "not_found" });
-    }
-
-    return res.json({
-      success: true,
-      data: {
-        id: item.id,
-        salonName: item.salonName,
-        customerName: item.customerName,
-        serviceName: item.serviceName,
-        googleReviewUrl: item.googleReviewUrl,
-        answer: item.answer || null,
-        feedbackNotes: item.feedbackNotes || null,
-      },
-    });
-  } catch (err: any) {
-    console.error("[Feedback Shield Details Error]:", err.message || err);
-    return res.status(500).json({ success: false, error: err.message || "details_failed" });
-  }
-});
-
-// 3. Submit Customer Feedback response
-app.post("/api/feedback-shield/submit", async (req, res) => {
-  const { token, answer, notes } = req.body;
-  if (!token || !answer) {
-    return res.status(400).json({ success: false, error: "Parametri incompleti." });
-  }
-
-  try {
-    let db = null;
-    try {
-      db = getAdminDb();
-    } catch (e) {
-      // Ignore
-    }
-
-    const result = await submitFeedbackAnswer(db, token, answer, notes);
-    return res.json(result);
-  } catch (err: any) {
-    console.error("[Feedback Shield Submit Error]:", err.message || err);
-    return res.status(500).json({ success: false, error: err.message || "submit_failed" });
-  }
-});
-
-// 4. Get all feedback requests for the manager dashboard
-app.get("/api/feedback-shield/list", (req, res) => {
-  try {
-    const { salonId, ownerId } = req.query;
-    const requests = getAllFeedbackRequests(salonId as string, ownerId as string);
-    return res.json({ success: true, data: requests });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 5. Resolve / dismiss an alert
-app.post("/api/feedback-shield/resolve", (req, res) => {
-  try {
-    const { id } = req.body;
-    if (!id) {
-      return res.status(400).json({ success: false, error: "missing_id" });
-    }
-    const success = resolveFeedbackAlert(id);
-    const requests = getAllFeedbackRequests();
-    return res.json({ success, data: requests });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// ============================================================================
-// 📍 GOOGLE BUSINESS MANAGER BACKEND ECOSYSTEM
-// ============================================================================
-import {
-  generateSeoDescription,
-  generateSmartReviewReply,
-  scheduleSmartPhoto,
-  inMemoryConnections,
-  inMemoryProfiles,
-  inMemoryReviews,
-  inMemoryPhotoQueue,
-} from "./server/googleBusinessService.js";
-
-// 1. Connection status
-app.get("/api/google-business/connection", async (req, res) => {
-  try {
-    const salonId = (req.query.salonId as string) || "default";
-    const ownerId = (req.query.ownerId as string) || "";
-
-    try {
-      const db = getAdminDb();
-      const doc = await db.collection("google_business_connections").doc(salonId).get();
-      if (doc.exists) {
-        const data = doc.data();
-        inMemoryConnections.set(salonId, data);
-        return res.json({ success: true, connection: data });
-      }
-    } catch {
-      // Memory fallback
-    }
-
-    const cached = inMemoryConnections.get(salonId);
-    if (cached) {
-      return res.json({ success: true, connection: cached });
-    }
-
-    const initial = {
-      salonId,
-      ownerId,
-      isConnected: true,
-      businessName: "Salone & Barberia",
-      accountEmail: "info.salone@gmail.com",
-      status: "connected",
-      lastSyncedAt: new Date().toISOString(),
-    };
-    inMemoryConnections.set(salonId, initial);
-    return res.json({ success: true, connection: initial });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/connect", async (req, res) => {
-  try {
-    const { salonId, ownerId, businessName, accountEmail } = req.body;
-    const connectionData = {
-      salonId: salonId || "default",
-      ownerId: ownerId || "",
-      isConnected: true,
-      businessName: businessName || "Salone Partner",
-      accountEmail: accountEmail || "google.business@gmail.com",
-      status: "connected",
-      lastSyncedAt: new Date().toISOString(),
-    };
-
-    inMemoryConnections.set(salonId || "default", connectionData);
-
-    try {
-      const db = getAdminDb();
-      await db.collection("google_business_connections").doc(salonId || "default").set(connectionData, { merge: true });
-    } catch {
-      // Memory cached
-    }
-
-    return res.json({ success: true, connection: connectionData });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/disconnect", async (req, res) => {
-  try {
-    const { salonId } = req.body;
-    const data = {
-      salonId: salonId || "default",
-      isConnected: false,
-      status: "disconnected",
-      lastSyncedAt: null,
-    };
-    inMemoryConnections.set(salonId || "default", data);
-    return res.json({ success: true, connection: data });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 2. Profile & SEO Generation (Prompt 2)
-app.get("/api/google-business/profile", async (req, res) => {
-  try {
-    const salonId = (req.query.salonId as string) || "default";
-    const cached = inMemoryProfiles.get(salonId);
-    if (cached) {
-      return res.json({ success: true, profile: cached });
-    }
-    return res.json({
-      success: true,
-      profile: {
-        salonId,
-        isCompleted: false,
-        seoDescription: "",
-        answers: {},
-        updatedAt: null,
-      },
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/generate-seo-description", async (req, res) => {
-  try {
-    const input = req.body;
-    const result = await generateSeoDescription({
-      salon_name: input.salon_name || "Salone",
-      address: input.address || "",
-      city: input.city || "Italia",
-      services: input.services || "tagli, barba e styling",
-      speciality: input.speciality || "trattamenti personalizzati",
-      history: input.history || "esperienza pluriennale",
-      atmosphere: input.atmosphere || "accogliente e professionale",
-      target_audience: input.target_audience || "uomini e donne",
-      strengths: input.strengths || "cura dei dettagli e prodotti di qualità",
-      brand_message: input.brand_message || "stile e ascolto del cliente",
-    });
-
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/save-profile", async (req, res) => {
-  try {
-    const { salonId, ownerId, seoDescription, answers } = req.body;
-    const payload = {
-      salonId: salonId || "default",
-      ownerId: ownerId || "",
-      isCompleted: true,
-      seoDescription: seoDescription || "",
-      answers: answers || {},
-      updatedAt: new Date().toISOString(),
-    };
-
-    inMemoryProfiles.set(salonId || "default", payload);
-
-    try {
-      const db = getAdminDb();
-      await db.collection("google_business_profiles").doc(salonId || "default").set(payload, { merge: true });
-    } catch {
-      // Memory cached
-    }
-
-    return res.json({ success: true, message: "Profilo salvato e sincronizzato su Google Maps!", profile: payload });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 3. Smart Reviews & AI Responder (Prompt 3)
-app.get("/api/google-business/reviews", async (req, res) => {
-  try {
-    const salonId = (req.query.salonId as string) || "default";
-    let list = inMemoryReviews.get(salonId);
-
-    if (!list || list.length === 0) {
-      // Default realistic starter reviews
-      list = [
-        {
-          id: "rev_1",
-          author: "Marco Bellini",
-          rating: 5,
-          text: "Taglio perfetto, sfumatura a pelle impeccabile e personale gentilissimo! Tornerò sicuramente.",
-          timeAgo: "3 ore fa",
-          status: "pending_reply",
-          aiSuggestedReply: "Grazie Marco! Felici che la sfumatura ti sia piaciuta. Ti aspettiamo per il prossimo ritocco! ✂️",
-          publishedReply: null,
-          createdAt: new Date(Date.now() - 3 * 3600 * 1000).toISOString(),
-        },
-        {
-          id: "rev_2",
-          author: "Luca Marchetti",
-          rating: 4,
-          text: "Molto bravi nel modellare la barba con panno caldo, attesa di qualche minuto ma risultato ottimo.",
-          timeAgo: "Ieri",
-          status: "pending_reply",
-          aiSuggestedReply: "Grazie Luca! La prossima volta ti riserveremo subito la poltrona, a presto! 💈",
-          publishedReply: null,
-          createdAt: new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
-        },
-        {
-          id: "rev_3",
-          author: "Davide Conti",
-          rating: 5,
-          text: "Il miglior salone in zona. Cura maniacale per i dettagli e prodotti profumatissimi.",
-          timeAgo: "3 giorni fa",
-          status: "published",
-          aiSuggestedReply: "Grazie mille Davide! Ci vediamo presto per il prossimo styling!",
-          publishedReply: "Grazie mille Davide! È sempre un piacere averti con noi in salone. A presto! 💈",
-          createdAt: new Date(Date.now() - 72 * 3600 * 1000).toISOString(),
-        },
-      ];
-      inMemoryReviews.set(salonId, list);
-    }
-
-    return res.json({ success: true, reviews: list });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/generate-reply", async (req, res) => {
-  try {
-    const { author, rating, text, salon_name, tone } = req.body;
-    const result = await generateSmartReviewReply({
-      author: author || "Cliente",
-      rating: Number(rating) || 5,
-      text: text || "",
-      salon_name: salon_name || "Salone",
-      tone: tone || "Informale e Giovanile",
-    });
-    return res.json(result);
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/save-reply", async (req, res) => {
-  try {
-    const { salonId, reviewId, replyText } = req.body;
-    const list = inMemoryReviews.get(salonId || "default") || [];
-    const item = list.find((r) => r.id === reviewId);
-    if (item) {
-      item.publishedReply = replyText;
-      item.status = "published";
-      item.repliedAt = new Date().toISOString();
-    }
-    inMemoryReviews.set(salonId || "default", [...list]);
-    return res.json({ success: true, message: "Risposta pubblicata su Google Maps con successo!", reviews: list });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/add-test-review", async (req, res) => {
-  try {
-    const { salonId, author, rating, text, salon_name, tone } = req.body;
-    const numRating = Number(rating) || 5;
-
-    // Generate AI response upfront
-    const aiGen = await generateSmartReviewReply({
-      author: author || "Nuovo Cliente",
-      rating: numRating,
-      text: text || "Servizio impeccabile!",
-      salon_name: salon_name || "Salone",
-      tone: tone || "Informale e Giovanile",
-    });
-
-    const newRev = {
-      id: `rev_${Date.now()}`,
-      author: author || "Nuovo Cliente",
-      rating: numRating,
-      text: text || "Esperienza fantastica, personale top!",
-      timeAgo: "Pochi secondi fa",
-      status: "pending_reply",
-      aiSuggestedReply: aiGen.replyText || "Grazie mille per la visita! A presto!",
-      publishedReply: null,
-      createdAt: new Date().toISOString(),
-    };
-
-    const list = inMemoryReviews.get(salonId || "default") || [];
-    const updated = [newRev, ...list];
-    inMemoryReviews.set(salonId || "default", updated);
-
-    return res.json({ success: true, review: newRev, reviews: updated });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 4. Photo Scheduler & Anti-Ban (Prompt 4)
-app.get("/api/google-business/photo-queue", async (req, res) => {
-  try {
-    const salonId = (req.query.salonId as string) || "default";
-    let list = inMemoryPhotoQueue.get(salonId);
-
-    if (!list) {
-      list = [
-        {
-          id: "photo_1",
-          title: "Taglio sfumatura a pelle",
-          photoType: "taglio",
-          caption: "Sfumatura classica con rasoio caldo e massima precisione ✂️",
-          scheduledDay: "Lunedì",
-          scheduledTime: "14:23",
-          scheduledDateIso: new Date(Date.now() + 1 * 24 * 3600 * 1000).toISOString(),
-          status: "queued",
-          imageUrl: "https://images.unsplash.com/photo-1503951914875-452162b0f3f1?w=500&auto=format&fit=crop&q=60",
-        },
-        {
-          id: "photo_2",
-          title: "Ambiente e poltrone salone",
-          photoType: "ambiente",
-          caption: "L'atmosfera accogliente e rilassante del nostro barbershop 💈",
-          scheduledDay: "Mercoledì",
-          scheduledTime: "11:47",
-          scheduledDateIso: new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString(),
-          status: "queued",
-          imageUrl: "https://images.unsplash.com/photo-1585747860715-2ba37e788b70?w=500&auto=format&fit=crop&q=60",
-        },
-        {
-          id: "photo_3",
-          title: "Linea cura barba e capelli",
-          photoType: "prodotti",
-          caption: "Trattamenti e prodotti premium per la cura quotidiana",
-          scheduledDay: "Venerdì",
-          scheduledTime: "16:52",
-          scheduledDateIso: new Date(Date.now() + 5 * 24 * 3600 * 1000).toISOString(),
-          status: "queued",
-          imageUrl: "https://images.unsplash.com/photo-1621607512214-68297480165e?w=500&auto=format&fit=crop&q=60",
-        },
-      ];
-      inMemoryPhotoQueue.set(salonId, list);
-    }
-
-    return res.json({
-      success: true,
-      queue: list,
-      totalPublishedThisMonth: 12,
-      nextAvailableDay: "Sabato",
-    });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/add-photo", async (req, res) => {
-  try {
-    const { salonId, salon_name, photo_type, title, imageUrl } = req.body;
-    const sched = await scheduleSmartPhoto({
-      salon_name: salon_name || "Salone",
-      photo_type: photo_type || "taglio",
-    });
-
-    const newPhoto = {
-      id: `photo_${Date.now()}`,
-      title: title || `Foto ${photo_type}`,
-      photoType: photo_type || "taglio",
-      caption: sched.caption,
-      scheduledDay: sched.scheduledDay,
-      scheduledTime: sched.scheduledTime,
-      scheduledDateIso: sched.scheduledDateIso,
-      status: "queued",
-      imageUrl: imageUrl || "https://images.unsplash.com/photo-1503951914875-452162b0f3f1?w=500&auto=format&fit=crop&q=60",
-      tips: sched.tips,
-    };
-
-    const list = inMemoryPhotoQueue.get(salonId || "default") || [];
-    const updated = [...list, newPhoto];
-    inMemoryPhotoQueue.set(salonId || "default", updated);
-
-    return res.json({ success: true, photo: newPhoto, queue: updated });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.post("/api/google-business/publish-photo", async (req, res) => {
-  try {
-    const { salonId, photoId } = req.body;
-    const list = inMemoryPhotoQueue.get(salonId || "default") || [];
-    const photo = list.find((p) => p.id === photoId);
-    if (photo) {
-      photo.status = "published";
-      photo.publishedAt = new Date().toISOString();
-    }
-    inMemoryPhotoQueue.set(salonId || "default", [...list]);
-    return res.json({ success: true, message: "Foto pubblicata istantaneamente su Google Maps!", queue: list });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-app.delete("/api/google-business/delete-photo", async (req, res) => {
-  try {
-    const { salonId, photoId } = req.body;
-    const list = inMemoryPhotoQueue.get(salonId || "default") || [];
-    const updated = list.filter((p) => p.id !== photoId);
-    inMemoryPhotoQueue.set(salonId || "default", updated);
-    return res.json({ success: true, queue: updated });
-  } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
-  }
-});
-
-// 5. Analytics
-app.get("/api/google-business/analytics", async (_req, res) => {
   return res.json({
     success: true,
-    impressions: 342,
-    impressionsGrowth: "+12%",
-    clicks: 47,
-    calls: 12,
-    websiteVisits: 28,
+    recommendations: [],
+    source: "local-upsell-fallback"
   });
 });
 
-async function bootstrap() {
+// ==========================================
+// 5. AI CONSULENZA LOOK (FOTO TAGLIO & COLORE) - HYBRID WATERFALL + ZERO-COST DEV ENGINE
+// ==========================================
+app.get("/api/look-studio/status", async (req, res) => {
+  const hasKey = Boolean(sanitizeEnv(process.env.GEMINI_API_KEY));
+  const isCachedZeroBalance = Date.now() < prepayDepletedUntil;
+  return res.json({
+    success: true,
+    hasApiKey: hasKey,
+    liveAiActive: hasKey && !isCachedZeroBalance,
+    devZeroCostActive: !hasKey || isCachedZeroBalance,
+    activeImageModel: cachedWorkingImageModel || IMAGE_MODELS_WATERFALL[0] || "gemini-3.1-flash-lite-image",
+    waterfallModels: IMAGE_MODELS_WATERFALL,
+  });
+});
 
+app.post("/api/look-studio/generate", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const rl = checkRateLimit(`look_studio:${req.authUser!.uid}`, 12, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `Troppe simulazioni Look AI ravvicinate. Attendi ${rl.retryAfterSec} secondi prima di generare una nuova anteprima.`,
+    });
+  }
+
+  const {
+    imageBase64,
+    mimeType = "image/jpeg",
+    inspirationImageBase64,
+    inspirationMimeType = "image/jpeg",
+    promptDetails,
+    selectedCategories = [],
+    selectedPillLabels = [],
+    customDescription = "",
+    aspectRatio = "3:4",
+    layoutMode = "1x1",
+    forceLocalSimulation = false,
+    bypassCreditCache = true,
+    ownerId: bodyOwnerId,
+  } = req.body;
+
+  if (!imageBase64 || typeof imageBase64 !== "string") {
+    return res.status(400).json({ success: false, error: "Immagine della cliente mancante." });
+  }
+
+  const MAX_IMAGE_BASE64_LENGTH = 8 * 1024 * 1024; // ~6 MB binary image ceiling
+  if (
+    imageBase64.length > MAX_IMAGE_BASE64_LENGTH ||
+    (typeof inspirationImageBase64 === "string" && inspirationImageBase64.length > MAX_IMAGE_BASE64_LENGTH)
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "L'immagine caricata supera la dimensione massima consentita (6 MB). Riprova con una foto standard.",
+    });
+  }
+
+  const targetOwnerId = String(bodyOwnerId || req.authUser?.uid || "");
+  if (targetOwnerId && !(await isAuthorizedTenant(req.authUser!.uid, targetOwnerId))) {
+    return res.status(403).json({ success: false, error: "Non autorizzato ad utilizzare i crediti AI di questo salone." });
+  }
+
+  const currentMonthStr = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}`;
+  if (adminCredentialsConfigured && targetOwnerId) {
+    try {
+      // If caller is a team member (e.g. Receptionist), enforce owner-delegated canUseLookStudio permission
+      if (req.authUser!.uid !== targetOwnerId) {
+        const callerEmail = (req.authUser?.email || "").toLowerCase();
+        const uidTeamSnap = await getAdminDb().collection("team").doc(req.authUser!.uid).get();
+        let teamData = uidTeamSnap.exists ? uidTeamSnap.data() : null;
+        if ((!teamData || teamData.ownerId !== targetOwnerId) && callerEmail) {
+          const emailTeamSnap = await getAdminDb().collection("team").doc(callerEmail).get();
+          if (emailTeamSnap.exists && emailTeamSnap.data()?.ownerId === targetOwnerId) {
+            teamData = emailTeamSnap.data();
+          }
+        }
+        const isOperatorAccount =
+          teamData?.accountType === "operator" ||
+          (teamData?.ownerId === targetOwnerId && String(teamData?.role || "").toLowerCase() !== "receptionist");
+        if (isOperatorAccount) {
+          return res.status(403).json({
+            success: false,
+            error: "Lo Specchio Look AI non è disponibile per gli account Operatore.",
+          });
+        }
+        const canUseLookStudio = Boolean(teamData?.permissions?.canUseLookStudio);
+        if (!canUseLookStudio) {
+          return res.status(403).json({
+            success: false,
+            error: "Accesso allo Specchio Look AI non abilitato dal Titolare. Richiedi l'attivazione nella scheda Team.",
+          });
+        }
+      }
+
+      const settingsSnap = await getAdminDb().collection("business_settings").doc(targetOwnerId).get();
+      if (!settingsSnap.exists) {
+        return res.status(403).json({ success: false, error: "Profilo abbonamento non trovato per questo account." });
+      }
+      const sData = settingsSnap.data() || {};
+      const plan = sData.userPlan || "free";
+      if (plan !== "elite_ai" && plan !== "unlimited") {
+        return res.status(403).json({ success: false, error: "AI Consulenza Look è disponibile esclusivamente con il piano Elite AI (40 €/mese)." });
+      }
+      const usedThisMonth = sData.aiCreditsMonth === currentMonthStr ? Number(sData.aiCreditsUsed || 0) : 0;
+      if (plan !== "unlimited" && usedThisMonth >= 150) {
+        return res.status(429).json({ success: false, error: "Hai esaurito tutti i 150 crediti AI mensili di Consulenza Look." });
+      }
+    } catch (creditCheckErr) {
+      console.error("[Look Studio Server Check] Fail-closed due to verification error:", creditCheckErr);
+      return res.status(503).json({
+        success: false,
+        error: "Impossibile verificare il saldo crediti AI in questo momento. Riprova tra qualche secondo."
+      });
+    }
+  }
+
+  // If user explicitly toggled 0€ Dev Simulation, return immediately for 0€ Canvas Engine
+  if (forceLocalSimulation) {
+    return res.json({
+      success: true,
+      mode: "local_zero_cost_engine",
+      creditsCharged: 0,
+      modelUsed: "smart-canvas-zero-cost",
+      note: "Simulazione locale rapida completata.",
+    });
+  }
+
+  const cleanBase64 = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+  const parts: any[] = [
+    {
+      inlineData: {
+        data: cleanBase64,
+        mimeType: mimeType || "image/jpeg",
+      },
+    },
+  ];
+
+  if (inspirationImageBase64) {
+    const cleanInsp = String(inspirationImageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+    parts.push({
+      inlineData: {
+        data: cleanInsp,
+        mimeType: inspirationMimeType || "image/jpeg",
+      },
+    });
+  }
+
+  const cats = Array.isArray(selectedCategories) ? selectedCategories : [];
+  const wantsCut = cats.includes("cut") || cats.includes("inspiration");
+  const wantsColor = cats.includes("color") || cats.includes("inspiration");
+  const wantsStyling = cats.includes("styling") || cats.includes("cut") || cats.includes("inspiration");
+  const wantsBeard = cats.includes("beard");
+
+  const lockRules: string[] = [
+    "1. PIXEL-EXACT IDENTITY & FRAMING: Keep the person's face, eyes, eyebrows, nose, mouth, skin texture/imperfections, facial expression, ears, neck, clothing, posture, camera framing, and background 100% IDENTICAL to the original photo so a Before/After slider aligns pixel-for-pixel. Do NOT apply beauty filters, skin smoothing, or retouching.",
+    "2. STRICT BIOLOGICAL HAIR FIDELITY (CRITICAL): Strictly preserve the client's REAL hair density, total hair mass/volume, strand thickness (e.g., fine/thin, medium, or coarse), natural texture/dryness/porosity, scalp parting visibility, and real hairline (including any slight thinning, low density, fine edges, or receding temples). NEVER invent extra hair mass, artificial fullness, wig-like density, or commercial shampoo-ad thickness. The result must look physically achievable in a real salon using ONLY the client's actual existing hair.",
+    "3. RAW AMBIENT PHOTO REALISM (NO STUDIO / NO CGI): Match the EXACT ambient room lighting, color temperature, shadow falloff on the forehead/neck/shoulders, focus softness, and natural smartphone camera grain of the original photograph. Avoid glossy plastic sheen, studio rim-lighting, airbrushed strands, or pasted-on wig edges. Include subtle natural flyaways, realistic baby hairs along the hairline, and authentic skin-to-hair blending.",
+  ];
+  if (!wantsCut && !wantsStyling && wantsColor) {
+    lockRules.push(
+      "4. STRICT HAIRCUT, SHAPE & LENGTH LOCK: Do NOT alter the current haircut, hair length, parting, mass, or styling shape. ONLY change the hair color, highlights, and tonal reflections on the existing hair strands."
+    );
+  } else if ((wantsCut || wantsStyling || wantsBeard) && !wantsColor) {
+    lockRules.push(
+      "4. STRICT HAIR COLOR LOCK: Keep the client's exact original natural hair color, grey hairs (unless coverage requested), and tone. ONLY modify the requested haircut, styling, or beard while keeping the same realistic hair density."
+    );
+  } else {
+    lockRules.push(
+      "4. TARGETED SALON EDIT: Modify ONLY the requested hair areas (and beard if requested) with authentic, unretouched real-world salon realism."
+    );
+  }
+  if (!wantsBeard) {
+    lockRules.push("5. Do NOT add, remove, or alter facial hair / beard.");
+  }
+  if (inspirationImageBase64) {
+    lockRules.push(
+      "6. Use the second attached image strictly as a style/color reference, adapting it realistically to the first client's ACTUAL hair density, fine/coarse texture, and hairline without faking extra hair volume."
+    );
+  }
+
+  const gridInstruction =
+    layoutMode === "2x2"
+      ? `The input image is arranged as a 2x2 grid of 4 identical portraits of the client. Apply the requested hairstyle/color to all 4 portraits with 4 subtle salon variations. Keep the exact 2x2 grid alignment.`
+      : layoutMode === "2x1"
+      ? `The input image is a side-by-side 2-panel comparison of the client. Apply the requested hairstyle & color while keeping both panels aligned side-by-side.`
+      : `Edit this single real-life salon portrait of the client to show an honest, completely photorealistic preview of the requested salon service.`;
+
+  const pillSummary =
+    Array.isArray(selectedPillLabels) && selectedPillLabels.length > 0
+      ? `Selected Salon Services: ${selectedPillLabels.join(", ")}.`
+      : "";
+  const userDesc = String(customDescription || "").trim()
+    ? `Stylist & Client Instructions (Italian): "${String(customDescription).trim()}".`
+    : "";
+
+  const fullPrompt = `You are a master salon consultation photo editor focused on 100% honest, unretouched photographic realism.
+${gridInstruction}
+CRITICAL REALISM, IDENTITY & HAIR-DENSITY RULES:
+${lockRules.join("\n")}
+REQUESTED HAIR TRANSFORMATION DETAILS:
+${[pillSummary, userDesc, promptDetails].filter(Boolean).join("\n") || "Natural real-world salon haircut and hair color refresh preserving real hair density."}`;
+
+  parts.push({ text: fullPrompt });
+
+  const safeAspectRatio = ["1:1", "3:4", "4:3", "9:16", "16:9"].includes(String(aspectRatio))
+    ? String(aspectRatio)
+    : "3:4";
+
+  try {
+    // Always attempt live Gemini AI when user invokes generation
+    prepayDepletedUntil = 0;
+    const result = await generateImageWithWaterfall({
+      parts,
+      aspectRatio: safeAspectRatio,
+      imageSize: "1K",
+      bypassCacheCheck: Boolean(bypassCreditCache),
+    });
+
+    if (adminCredentialsConfigured && targetOwnerId) {
+      try {
+        const adminDb = getAdminDb();
+        const settingsRef = adminDb.collection("business_settings").doc(targetOwnerId);
+        await adminDb.runTransaction(async (tx) => {
+          const snap = await tx.get(settingsRef);
+          const sData = snap.exists ? snap.data() || {} : {};
+          const prevUsed = sData.aiCreditsMonth === currentMonthStr ? Number(sData.aiCreditsUsed || 0) : 0;
+          tx.set(
+            settingsRef,
+            {
+              aiCreditsUsed: prevUsed + 1,
+              aiCreditsMonth: currentMonthStr,
+              updatedAt: new Date().toISOString()
+            },
+            { merge: true }
+          );
+        });
+      } catch (creditUpdateErr) {
+        console.warn("[Look Studio Credit Persist] Non-fatal credit sync warning:", creditUpdateErr);
+      }
+    }
+
+    return res.json({
+      success: true,
+      mode: "gemini_live_ai",
+      imageDataUrl: result.imageDataUrl,
+      modelUsed: result.modelUsed,
+      creditsCharged: 1,
+      note: `Look generato con Gemini AI.`,
+    });
+  } catch (err: any) {
+    const isDepleted = isPrepayDepletedError(err) || String(err?.message || "").includes("PREPAY_CREDITS_DEPLETED");
+    console.log(
+      "[SforbiciaSmart Look Studio] Fallback to Local Engine:",
+      isDepleted ? "Prepay wallet depleted" : err?.message || err
+    );
+
+    return res.json({
+      success: true,
+      mode: "local_zero_cost_engine",
+      creditsCharged: 0,
+      modelUsed: "smart-canvas-zero-cost",
+      walletDepleted: isDepleted,
+      note: "Anteprima rapida generata.",
+    });
+  }
+});
+
+// ==========================================
+// SMART WAITLIST (LISTA D'ATTESA & ANTICIPI)
+// ==========================================
+import { 
+  getWaitlistOffer, 
+  claimWaitlistOffer, 
+  declineWaitlistOffer 
+} from "./server/waitlistService";
+
+// 1. Get public offer details by token
+app.get("/api/waitlist/offer/:token", async (req, res) => {
+  const { token } = req.params;
+  try {
+    const db = getAdminDb();
+    const result = await getWaitlistOffer(db, token);
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[Waitlist Get Offer Error]:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2. Atomic Claim slot
+app.post("/api/waitlist/claim/:token", async (req, res) => {
+  const { token } = req.params;
+  try {
+    const db = getAdminDb();
+    const result = await claimWaitlistOffer(db, token);
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[Waitlist Claim Error]:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. Decline slot
+app.post("/api/waitlist/decline/:token", async (req, res) => {
+  const { token } = req.params;
+  try {
+    const db = getAdminDb();
+    const result = await declineWaitlistOffer(db, token);
+    return res.json(result);
+  } catch (err: any) {
+    console.error("[Waitlist Decline Error]:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ==========================================
+// AUTOMATIC EMAIL REMINDERS (24H APPOINTMENTS & BIRTHDAYS)
+// ==========================================
+function formatItalianDateLabel(dateISO: string): string {
+  const match = String(dateISO || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return dateISO;
+  const [, y, m, d] = match;
+  const dt = new Date(Number(y), Number(m) - 1, Number(d));
+  if (isNaN(dt.getTime())) return dateISO;
+  return dt.toLocaleDateString("it-IT", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+}
+
+app.post("/api/reminders/dispatch", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const tenant = await resolveTenantAccess(req.authUser!.uid, req.authUser?.email);
+    if (tenant.role === "operator") {
+      return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati a questa funzione." });
+    }
+    const rl = checkRateLimit(`reminders:${tenant.ownerId}`, 10, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ success: false, error: "Limite invii promemoria temporaneo raggiunto. Riprova tra qualche minuto." });
+    }
+
+    const body = req.body || {};
+    const rawAppointments = Array.isArray(body.appointments) ? body.appointments.slice(0, 50) : [];
+    const rawBirthdays = Array.isArray(body.birthdays) ? body.birthdays.slice(0, 50) : [];
+
+    if (tenant.resolvedFromDb) {
+      if (rawAppointments.length > 0 && !isServerProOrHigher(tenant.plan)) {
+        return res.status(403).json({ success: false, error: "I promemoria email 24h sono disponibili nei piani Pro ed Elite AI." });
+      }
+      if (rawBirthdays.length > 0 && !isServerEliteAI(tenant.plan)) {
+        return res.status(403).json({ success: false, error: "Gli auguri di compleanno automatici sono disponibili nel piano Elite AI." });
+      }
+    }
+
+    const adminDb = adminCredentialsConfigured ? getAdminDb() : null;
+    const currentYear = new Date().getFullYear();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+    const sentAppointmentIds: string[] = [];
+    const sentBirthdayCustomerIds: string[] = [];
+    let skippedCount = 0;
+    let failedCount = 0;
+    let anySimulated = false;
+
+    for (const item of rawAppointments) {
+      const id = String(item?.id || "").trim();
+      const toEmail = String(item?.customerEmail || "").trim();
+      if (!id || !emailRegex.test(toEmail)) {
+        skippedCount++;
+        continue;
+      }
+
+      // Atomic server-side deduplication + ownership lock prevents multi-tab duplicates and cross-tenant spoofing
+      const lockIso = new Date().toISOString();
+      if (adminDb) {
+        const apptRef = adminDb.collection("appointments").doc(id);
+        const claimed = await adminDb.runTransaction(async (tx) => {
+          const snap = await tx.get(apptRef);
+          if (!snap.exists) return false;
+          const d = snap.data() || {};
+          if (d.ownerId !== tenant.ownerId) return false;
+          if (d.status === "cancelled" || d.reminder24hSentAt) return false;
+          tx.update(apptRef, {
+            reminder24hSentAt: lockIso,
+            reminder24hChannel: "email",
+            updatedAt: lockIso,
+          });
+          return true;
+        });
+        if (!claimed) {
+          skippedCount++;
+          continue;
+        }
+      }
+
+      const customerName = String(item?.customerName || "Cliente").trim();
+      const firstName = customerName.split(" ")[0] || "Cliente";
+      const salonName = String(item?.salonName || body.brandName || "Il Tuo Salone").trim();
+      const salonAddress = String(item?.salonAddress || "").trim();
+      const salonPhone = String(item?.salonPhone || "").trim();
+      const serviceName = String(item?.serviceName || "Trattamento in salone").trim();
+      const staffName = String(item?.staffName || "Il nostro team").trim();
+      const dateISO = String(item?.date || "").trim();
+      const timeStr = String(item?.time || "").trim();
+      const dateLabel = formatItalianDateLabel(dateISO);
+
+      const html = `
+        <div style="font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
+          <div style="text-align: center; margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid #f1f5f9;">
+            <h2 style="color: #1a3a8f; margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.4px;">${escapeHtmlStr(salonName)}</h2>
+            <p style="color: #64748b; font-size: 12px; margin: 6px 0 0 0; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;">Promemoria Appuntamento</p>
+          </div>
+
+          <div style="color: #334155; line-height: 1.6; font-size: 15px;">
+            <p style="font-weight: 700; font-size: 18px; color: #1a2035; margin-top: 0;">Ciao ${escapeHtmlStr(firstName)}, ti aspettiamo domani!</p>
+            <p>Ti ricordiamo con piacere il tuo appuntamento fissato presso <strong>${escapeHtmlStr(salonName)}</strong>:</p>
+
+            <div style="background-color: #eef2ff; border: 1px solid #c7d2fe; padding: 18px 20px; border-radius: 14px; margin: 22px 0;">
+              <p style="margin: 0 0 8px 0; font-size: 14px; color: #1a2035;"><strong>Data:</strong> ${escapeHtmlStr(dateLabel)}</p>
+              <p style="margin: 0 0 8px 0; font-size: 14px; color: #1a2035;"><strong>Orario:</strong> ${escapeHtmlStr(timeStr)}</p>
+              <p style="margin: 0 0 8px 0; font-size: 14px; color: #1a2035;"><strong>Trattamento:</strong> ${escapeHtmlStr(serviceName)}</p>
+              <p style="margin: 0; font-size: 14px; color: #1a2035;"><strong>Collaboratore:</strong> ${escapeHtmlStr(staffName)}</p>
+            </div>
+
+            ${salonAddress || salonPhone ? `
+              <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 14px 16px; border-radius: 12px; font-size: 13px; color: #475569;">
+                ${salonAddress ? `<p style="margin: 0 0 4px 0;"><strong>Sede:</strong> ${escapeHtmlStr(salonAddress)}</p>` : ""}
+                ${salonPhone ? `<p style="margin: 0;"><strong>Telefono per spostamenti o info:</strong> ${escapeHtmlStr(salonPhone)}</p>` : ""}
+              </div>
+            ` : ""}
+
+            <p style="font-size: 13px; color: #64748b; margin-top: 20px;">
+              Se avessi bisogno di modificare l'orario, ti preghiamo di contattarci appena possibile${salonPhone ? ` al numero ${escapeHtmlStr(salonPhone)}` : ""}.
+            </p>
+          </div>
+
+          <div style="margin-top: 32px; padding-top: 16px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 11px;">
+            <p style="margin: 0;">Inviato da ${escapeHtmlStr(salonName)} tramite SforbiciaSmart.</p>
+          </div>
+        </div>
+      `;
+
+      const text = `Ciao ${firstName}, ti ricordiamo il tuo appuntamento presso ${salonName} domani ${dateLabel} alle ${timeStr} (${serviceName} con ${staffName}).${salonPhone ? ` Info/spostamenti: ${salonPhone}` : ""}`;
+
+      try {
+        const result = await sendEmailViaZoho({
+          to: toEmail,
+          subject: `Promemoria appuntamento di domani alle ${timeStr} - ${salonName}`,
+          html,
+          text,
+        });
+        if (!result?.success) {
+          throw new Error(result?.warning || "Consegna SMTP fallita per promemoria 24h");
+        }
+        if (result?.simulated) anySimulated = true;
+        sentAppointmentIds.push(id);
+      } catch (err) {
+        console.error(`[AutoReminders] Failed sending appointment reminder ${id}:`, err);
+        failedCount++;
+        if (adminDb) {
+          await adminDb.collection("appointments").doc(id).update({
+            reminder24hSentAt: null,
+            reminder24hChannel: null,
+          }).catch(() => {});
+        }
+      }
+    }
+
+    for (const item of rawBirthdays) {
+      const id = String(item?.id || "").trim();
+      const toEmail = String(item?.customerEmail || "").trim();
+      if (!id || !emailRegex.test(toEmail)) {
+        skippedCount++;
+        continue;
+      }
+
+      // Atomic server-side deduplication + ownership lock for birthday email
+      const lockIso = new Date().toISOString();
+      if (adminDb) {
+        const custRef = adminDb.collection("customers").doc(id);
+        const claimed = await adminDb.runTransaction(async (tx) => {
+          const snap = await tx.get(custRef);
+          if (!snap.exists) return false;
+          const d = snap.data() || {};
+          if (d.ownerId !== tenant.ownerId) return false;
+          if (d.lastBirthdayEmailYear === currentYear) return false;
+          tx.update(custRef, {
+            lastBirthdayEmailYear: currentYear,
+            lastBirthdayEmailSentAt: lockIso,
+            updatedAt: lockIso,
+          });
+          return true;
+        });
+        if (!claimed) {
+          skippedCount++;
+          continue;
+        }
+      }
+
+      const customerName = String(item?.customerName || "Cliente").trim();
+      const firstName = customerName.split(" ")[0] || "Cliente";
+      const salonName = String(item?.salonName || body.brandName || "Il Tuo Salone").trim();
+      const salonAddress = String(item?.salonAddress || "").trim();
+      const salonPhone = String(item?.salonPhone || "").trim();
+      const giftMessage = String(item?.giftMessage || "").trim();
+
+      const html = `
+        <div style="font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
+          <div style="text-align: center; margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid #f1f5f9;">
+            <h2 style="color: #1a3a8f; margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.4px;">${escapeHtmlStr(salonName)}</h2>
+            <p style="color: #d97706; font-size: 12px; margin: 6px 0 0 0; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;">Buon Compleanno!</p>
+          </div>
+
+          <div style="color: #334155; line-height: 1.65; font-size: 15px;">
+            <p style="font-weight: 700; font-size: 20px; color: #1a2035; margin-top: 0;">Tanti Auguri ${escapeHtmlStr(firstName)}! 🎂</p>
+            <p>Tutto il team di <strong>${escapeHtmlStr(salonName)}</strong> desidera farti i migliori auguri di cuore per il tuo compleanno.</p>
+
+            ${giftMessage ? `
+              <div style="background-color: #fffbeb; border: 1px solid #fde68a; padding: 18px 20px; border-radius: 14px; margin: 22px 0;">
+                <p style="margin: 0 0 6px 0; font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px; color: #b45309;">Un pensiero speciale per te</p>
+                <p style="margin: 0; font-size: 15px; font-weight: 600; color: #78350f;">${escapeHtmlStr(giftMessage)}</p>
+              </div>
+            ` : ""}
+
+            <p>Quando vuoi concederti un momento di cura e stile, saremo felici di accoglierti in salone.</p>
+
+            ${salonAddress || salonPhone ? `
+              <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 14px 16px; border-radius: 12px; font-size: 13px; color: #475569; margin-top: 18px;">
+                ${salonAddress ? `<p style="margin: 0 0 4px 0;"><strong>Dove siamo:</strong> ${escapeHtmlStr(salonAddress)}</p>` : ""}
+                ${salonPhone ? `<p style="margin: 0;"><strong>Contattaci per prenotare:</strong> ${escapeHtmlStr(salonPhone)}</p>` : ""}
+              </div>
+            ` : ""}
+          </div>
+
+          <div style="margin-top: 32px; padding-top: 16px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 11px;">
+            <p style="margin: 0;">Con affetto da ${escapeHtmlStr(salonName)} — tramite SforbiciaSmart.</p>
+          </div>
+        </div>
+      `;
+
+      const text = `Tanti Auguri di Buon Compleanno ${firstName} da tutto il team di ${salonName}!${giftMessage ? ` ${giftMessage}` : ""}${salonPhone ? ` Prenota al: ${salonPhone}` : ""}`;
+
+      try {
+        const result = await sendEmailViaZoho({
+          to: toEmail,
+          subject: `Buon Compleanno ${firstName}! Un augurio speciale da ${salonName}`,
+          html,
+          text,
+        });
+        if (!result?.success) {
+          throw new Error(result?.warning || "Consegna SMTP fallita per auguri compleanno");
+        }
+        if (result?.simulated) anySimulated = true;
+        sentBirthdayCustomerIds.push(id);
+      } catch (err) {
+        console.error(`[AutoReminders] Failed sending birthday greeting ${id}:`, err);
+        failedCount++;
+        if (adminDb) {
+          await adminDb.collection("customers").doc(id).update({
+            lastBirthdayEmailYear: null,
+            lastBirthdayEmailSentAt: null,
+          }).catch(() => {});
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      sentAppointmentIds,
+      sentBirthdayCustomerIds,
+      skippedCount,
+      failedCount,
+      simulated: anySimulated,
+    });
+  } catch (err: any) {
+    console.error("[AutoReminders Dispatch Error]:", err);
+    return res.status(500).json({ success: false, error: err.message || "Errore durante l'invio dei promemoria." });
+  }
+});
+
+app.post("/api/reviews/send-invite", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const tenant = await resolveTenantAccess(req.authUser!.uid, req.authUser?.email);
+    if (tenant.role === "operator") {
+      return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati a questa funzione." });
+    }
+    if (tenant.resolvedFromDb && !isServerEliteAI(tenant.plan)) {
+      return res.status(403).json({ success: false, error: "L'invio di inviti recensione Google è disponibile esclusivamente nel piano Elite AI." });
+    }
+    const rl = checkRateLimit(`reviews:${tenant.ownerId}`, 30, 60 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({ success: false, error: "Limite orario inviti recensione raggiunto. Riprova più tardi." });
+    }
+
+    const body = req.body || {};
+    const appointmentId = typeof body.appointmentId === "string" ? body.appointmentId.trim() : "";
+    const customerEmail = String(body.customerEmail || "").trim();
+    const customerName = String(body.customerName || "Cliente").trim();
+    const salonName = String(body.salonName || "Il Tuo Salone").trim();
+    const salonAddress = String(body.salonAddress || "").trim();
+    const salonPhone = String(body.salonPhone || "").trim();
+    const serviceName = String(body.serviceName || "").trim();
+    const rawReviewUrl = String(body.googleReviewUrl || "").trim();
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+    if (!emailRegex.test(customerEmail)) {
+      return res.status(400).json({ success: false, error: "Indirizzo email cliente non valido." });
+    }
+
+    let parsedReviewUrl: URL;
+    try {
+      parsedReviewUrl = new URL(rawReviewUrl);
+      if (parsedReviewUrl.protocol !== "https:" && parsedReviewUrl.protocol !== "http:") {
+        throw new Error("Protocollo non valido");
+      }
+    } catch {
+      return res.status(400).json({ success: false, error: "Link recensioni Google non valido." });
+    }
+
+    if (rawReviewUrl.length > 512) {
+      return res.status(400).json({ success: false, error: "Link recensioni Google troppo lungo." });
+    }
+
+    const adminDb = adminCredentialsConfigured ? getAdminDb() : null;
+    if (adminDb && appointmentId) {
+      const apptRef = adminDb.collection("appointments").doc(appointmentId);
+      const claimed = await adminDb.runTransaction(async (tx) => {
+        const snap = await tx.get(apptRef);
+        if (!snap.exists) return "not_found";
+        const d = snap.data() || {};
+        if (d.ownerId !== tenant.ownerId) return "forbidden";
+        if (d.reviewEmailSentAt) return "already_sent";
+        tx.update(apptRef, {
+          reviewEmailSentAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        return "claimed";
+      });
+      if (claimed === "forbidden") {
+        return res.status(403).json({ success: false, error: "Appuntamento non appartenente a questo salone." });
+      }
+      if (claimed === "already_sent") {
+        return res.status(409).json({ success: false, error: "Invito recensione già inviato per questo appuntamento." });
+      }
+    }
+
+    const safeReviewUrl = parsedReviewUrl.toString();
+    const firstName = customerName.split(" ")[0] || "Cliente";
+
+    const html = `
+      <div style="font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #eef2f6; border-radius: 16px; background-color: #ffffff; box-shadow: 0 4px 12px rgba(0,0,0,0.02);">
+        <div style="text-align: center; margin-bottom: 24px; padding-bottom: 20px; border-bottom: 1px solid #f1f5f9;">
+          <h2 style="color: #1a3a8f; margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.4px;">${escapeHtmlStr(salonName)}</h2>
+          <p style="color: #d97706; font-size: 12px; margin: 6px 0 0 0; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;">Grazie per la tua visita ⭐</p>
+        </div>
+
+        <div style="color: #334155; line-height: 1.65; font-size: 15px;">
+          <p style="font-weight: 700; font-size: 18px; color: #1a2035; margin-top: 0;">Ciao ${escapeHtmlStr(firstName)},</p>
+          <p>grazie di cuore per aver scelto <strong>${escapeHtmlStr(salonName)}</strong>${serviceName ? ` (${escapeHtmlStr(serviceName)})` : ""}!</p>
+          <p>La tua opinione per noi è preziosa: ci vogliono solo <strong>30 secondi</strong> per raccontare come ti sei trovato e aiutare altri clienti a scoprirci.</p>
+
+          <div style="text-align: center; margin: 30px 0;">
+            <a href="${escapeHtmlStr(safeReviewUrl)}" target="_blank" rel="noopener noreferrer" style="background-color: #1a3a8f; color: #ffffff; padding: 15px 32px; text-decoration: none; font-size: 15px; font-weight: 700; border-radius: 12px; display: inline-block; box-shadow: 0 4px 12px rgba(26, 58, 143, 0.22);">
+              ⭐ Lascia una recensione su Google
+            </a>
+          </div>
+
+          ${salonAddress || salonPhone ? `
+            <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; padding: 14px 16px; border-radius: 12px; font-size: 13px; color: #475569; margin-top: 18px;">
+              ${salonAddress ? `<p style="margin: 0 0 4px 0;"><strong>Sede:</strong> ${escapeHtmlStr(salonAddress)}</p>` : ""}
+              ${salonPhone ? `<p style="margin: 0;"><strong>Telefono:</strong> ${escapeHtmlStr(salonPhone)}</p>` : ""}
+            </div>
+          ` : ""}
+
+          <p style="font-size: 12px; color: #64748b; word-break: break-all; margin-top: 22px;">
+            Se il pulsante non funziona, puoi aprire questo link:<br>
+            <a href="${escapeHtmlStr(safeReviewUrl)}" style="color: #1a3a8f; text-decoration: underline;">${escapeHtmlStr(safeReviewUrl)}</a>
+          </p>
+        </div>
+
+        <div style="margin-top: 32px; padding-top: 16px; border-top: 1px solid #f1f5f9; text-align: center; color: #94a3b8; font-size: 11px;">
+          <p style="margin: 0;">Inviato da ${escapeHtmlStr(salonName)} tramite SforbiciaSmart.</p>
+        </div>
+      </div>
+    `;
+
+    const text = `Ciao ${firstName}, grazie per aver scelto ${salonName}! Se ti fa piacere, lasciaci una recensione su Google in 30 secondi: ${safeReviewUrl}`;
+
+    let mailResult;
+    try {
+      mailResult = await sendEmailViaZoho({
+        to: customerEmail,
+        subject: `Come ti sei trovato da ${salonName}? Lascia una recensione ⭐`,
+        html,
+        text,
+        fromName: salonName,
+      });
+    } catch (mailErr) {
+      if (adminDb && appointmentId) {
+        await adminDb.collection("appointments").doc(appointmentId).update({ reviewEmailSentAt: null }).catch(() => {});
+      }
+      throw mailErr;
+    }
+
+    return res.json({
+      success: true,
+      simulated: Boolean(mailResult?.simulated),
+    });
+  } catch (err: any) {
+    console.error("[ReviewInvite Error]:", err);
+    return res.status(500).json({ success: false, error: err.message || "Errore durante l'invio dell'invito recensione." });
+  }
+});
+
+// ==========================================
+// VOICE BOOKING AI PARSER (Audio / Transcript -> Structured Salon Appointment)
+// ==========================================
+app.post("/api/booking/parse-voice", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    const authUid = req.authUser?.uid || "";
+    const rl = checkRateLimit(`voice-booking:${authUid}`, 35, 10 * 60 * 1000);
+    if (!rl.allowed) {
+      return res.status(429).json({
+        success: false,
+        error: `Troppe richieste vocali ravvicinate. Riprova tra ${rl.retryAfterSec} secondi.`,
+      });
+    }
+
+    const tenant = await resolveTenantAccess(authUid, req.authUser?.email);
+    if (!tenant) {
+      return res.status(403).json({ success: false, error: "Impossibile verificare l'account salone." });
+    }
+    if (tenant.role === "operator") {
+      return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati alla Prenotazione Vocale AI." });
+    }
+    if (tenant.resolvedFromDb && !isServerProOrHigher(tenant.plan)) {
+      return res.status(403).json({
+        success: false,
+        error: "La Prenotazione Vocale AI è disponibile dai piani Pro ed Elite AI.",
+      });
+    }
+
+    const body = req.body || {};
+    const rawAudioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64.trim() : "";
+    const rawAudioMime = typeof body.audioMimeType === "string" ? body.audioMimeType.trim().toLowerCase() : "audio/webm";
+    const rawTranscriptInput = typeof body.transcript === "string" ? body.transcript.trim().slice(0, 1000) : "";
+    const lockToSalon = Boolean(body.lockToSalon);
+
+    if (!rawAudioBase64 && !rawTranscriptInput) {
+      return res.status(400).json({
+        success: false,
+        error: "Registra un comando vocale oppure scrivi il testo della prenotazione.",
+      });
+    }
+
+    if (rawAudioBase64.length > 8 * 1024 * 1024) {
+      return res.status(400).json({
+        success: false,
+        error: "Registrazione audio troppo lunga (massimo 30 secondi).",
+      });
+    }
+
+    // Normalize MIME type (strip codec parameters like ";codecs=opus")
+    const baseMime = rawAudioMime.split(";")[0].trim();
+    const ALLOWED_AUDIO_MIMES = new Set([
+      "audio/webm",
+      "audio/mp4",
+      "audio/m4a",
+      "audio/x-m4a",
+      "audio/mpeg",
+      "audio/mp3",
+      "audio/ogg",
+      "audio/wav",
+      "audio/aac",
+    ]);
+    const safeMime = ALLOWED_AUDIO_MIMES.has(baseMime) ? baseMime : "audio/webm";
+    const cleanAudioBase64 = rawAudioBase64.includes(",")
+      ? rawAudioBase64.split(",").pop() || ""
+      : rawAudioBase64;
+
+    const todayIso =
+      typeof body.todayIso === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.todayIso)
+        ? body.todayIso
+        : new Date().toISOString().slice(0, 10);
+    const todayWeekday = typeof body.todayWeekday === "string" ? body.todayWeekday.slice(0, 32) : "";
+    const currentTime =
+      typeof body.currentTime === "string" && /^\d{2}:\d{2}$/.test(body.currentTime)
+        ? body.currentTime
+        : "09:00";
+
+    const salonsList = Array.isArray(body.salons)
+      ? body.salons.slice(0, 50).map((s: any) => ({
+          id: String(s?.id || "").slice(0, 128),
+          name: String(s?.name || "").slice(0, 100),
+          hours: String(s?.hours || "").slice(0, 100),
+        })).filter((s: any) => s.id && s.name)
+      : [];
+
+    const defaultSalonId =
+      typeof body.defaultSalonId === "string" && salonsList.some((s: any) => s.id === body.defaultSalonId)
+        ? body.defaultSalonId
+        : salonsList[0]?.id || "";
+
+    const customersList = Array.isArray(body.customers)
+      ? body.customers.slice(0, 600).map((c: any) => ({
+          id: String(c?.id || "").slice(0, 128),
+          name: String(c?.name || "").slice(0, 100),
+          phone: String(c?.phone || "").slice(0, 32),
+          salonId: String(c?.salonId || "").slice(0, 128),
+        })).filter((c: any) => c.id && c.name)
+      : [];
+
+    const servicesList = Array.isArray(body.services)
+      ? body.services.slice(0, 250).map((s: any) => ({
+          id: String(s?.id || "").slice(0, 128),
+          name: String(s?.name || "").slice(0, 100),
+          price: Number(s?.price || 0),
+          duration: Number(s?.duration || 30),
+          salonIds: Array.isArray(s?.salonIds) ? s.salonIds.map((x: any) => String(x)) : [],
+        })).filter((s: any) => s.id && s.name)
+      : [];
+
+    const teamList = Array.isArray(body.team)
+      ? body.team.slice(0, 120).map((t: any) => ({
+          id: String(t?.id || "").slice(0, 128),
+          name: String(t?.name || "").slice(0, 100),
+          role: String(t?.role || "").slice(0, 64),
+          salonIds: Array.isArray(t?.salonIds) ? t.salonIds.map((x: any) => String(x)) : [],
+        })).filter((t: any) => t.name)
+      : [];
+
+    // Single-pass multimodal or text extraction (fast 10s budget to avoid proxy gateway timeouts)
+    let resolvedTranscript = rawTranscriptInput;
+    let usedDirectMultimodal = false;
+
+    const activeSalonObj = salonsList.find((s: any) => s.id === defaultSalonId) || salonsList[0] || null;
+
+    const systemInstruction = `Sei l'assistente vocale intelligente di SforbiciaSmart (gestionale italiano per parrucchieri, saloni donna/uomo e barber shop).
+Il tuo compito è estrarre i dati strutturati di un appuntamento da un comando vocale in italiano e abbinarli con intelligenza semantica alle entità reali della sede selezionata.
+
+REGOLE RIGIDE DI ESTRAZIONE E CORRISPONDENZA INTELLIGENTE:
+1. Data odierna di riferimento: ${todayIso}${todayWeekday ? ` (${todayWeekday})` : ""}, ora attuale: ${currentTime}.
+   - Calcola date relative in formato YYYY-MM-DD ("oggi" = ${todayIso}, "domani" = +1 giorno, "dopodomani" = +2 giorni, "lunedì/martedì/mercoledì/giovedì/venerdì/sabato/domenica" = la prossima data futura di quel giorno della settimana).
+   - Se la data non viene detta, usa "${todayIso}".
+2. Orario in formato HH:MM (24 ore, es. "16:30", "09:00"):
+   - Interpreta orari parlati italiani ("alle 4" o "alle 4 del pomeriggio" -> "16:00", "alle 3 e mezza" -> "15:30", "alle 9 e mezza" -> "09:30", "alle 10 e un quarto" -> "10:15", "mezzogiorno" -> "12:00", "alle 11 meno un quarto" -> "10:45").
+   - Se l'orario non viene detto, restituisci "" in "time".
+3. Sede ("salonId"):
+   - La sede operativa pre-selezionata dall'utente è "${defaultSalonId}" (${activeSalonObj?.name || "Sede principale"}).
+   - ${lockToSalon ? `L'utente è bloccato sulla sede "${defaultSalonId}": imposta SEMPRE "salonId": "${defaultSalonId}".` : `Usa "${defaultSalonId}" a meno che l'utente non nomini esplicitamente a voce il nome di un'altra sede presente in "salons".`}
+4. Cliente ("customerId", "customerCandidateIds", "spokenCustomerName", "spokenCustomerPhone"):
+   - Cerca nella lista "customers" della sede scelta (anche per solo nome, solo cognome, soprannome o somiglianza fonetica da trascrizione vocale, es. "Gianluca" vs "Gian Luca", "De Santis" vs "Desantis").
+   - Se trovi UN SOLO cliente corrispondente chiaramente, imposta "customerId" al suo "id" e metti il suo id anche in "customerCandidateIds".
+   - Se ci sono PIÙ clienti omonimi o compatibili (es. l'utente dice solo "Marco" e ci sono "Marco Rossi" e "Marco Bianchi"), metti tutti i loro ID in "customerCandidateIds" (massimo 5) e imposta "customerId" al primo.
+   - Se NON esiste nessun cliente compatibile, imposta "customerId": null, "customerCandidateIds": [], metti in "spokenCustomerName" il nome pronunciato (con iniziali maiuscole, es. "Marco Rossi") e in "spokenCustomerPhone" l'eventuale telefono pronunciato.
+5. Servizi ("serviceIds", "serviceCandidateIds", "spokenServices", "unmatchedSpokenServices") — MATCH SEMANTICO INTELLIGENTE:
+   - Chi parla spesso NON dice il nome esatto del listino ma usa termini colloquiali o sinonimi da salone. DEVI intercettare il servizio giusto in "services" per SIGNIFICATO, categoria e sinonimi:
+     * "taglio", "capelli", "forbici", "sfumatura", "rasatura capelli", "spuntatina" -> abbina il servizio di Taglio (es. "Taglio Uomo", "Taglio Donna", "Haircut", "Taglio & Piega", "Taglio Stilizzato"; se il cliente ha un nome maschile preferisci il taglio uomo/barber, se femminile preferisci taglio donna).
+     * "barba", "rasatura", "panno caldo", "regolazione barba", "baffi" -> abbina il servizio Barba (es. "Barba Tradizionale", "Modellatura Barba", "Shave").
+     * "colore", "tinta", "ritocco", "ricrescita", "copertura bianchi", "riflessante" -> abbina il servizio Colore / Tinta.
+     * "schiariture", "colpi di sole", "meches", "balayage", "shatush", "decolorazione" -> abbina il servizio di Schiariture / Balayage / Meches.
+     * "piega", "messa in piega", "phon", "piastra", "onde", "brushing" -> abbina il servizio Piega / Styling.
+     * "shampoo", "lavaggio", "trattamento", "maschera", "ricostruzione", "cheratina" -> abbina il servizio Trattamento / Lavaggio corrispondente.
+   - Se l'utente chiede una combinazione (es. "taglio e barba") e in listino esiste sia il pacchetto combinato ("Taglio + Barba") sia i singoli, seleziona il pacchetto combinato (o i due singoli se non esiste il pacchetto), e metti eventuali varianti simili in "serviceCandidateIds" così l'utente può cambiarle con 1 tocco.
+   - Metti in "unmatchedSpokenServices" SOLO i servizi richiesti a voce che non hanno NESSUNA attinenza con alcun servizio del listino.
+6. Collaboratore ("staffNames", "spokenStaffNames"):
+   - In "spokenStaffNames" inserisci i nomi dei collaboratori nominati a voce (es. ["Giulia"]).
+   - In "staffNames" abbina il campo "name" ESATTO dalla lista "team" anche se l'utente ha detto solo il nome di battesimo o una variante fonetica (es. "con Luca" -> ["Luca Verdi"]).
+   - Se non viene nominato nessun collaboratore, restituisci [] sia in "staffNames" sia in "spokenStaffNames".
+7. Restituisci ESCLUSIVAMENTE un oggetto JSON valido con questa struttura:
+{
+  "transcript": "string",
+  "salonId": "string",
+  "customerId": "string | null",
+  "customerCandidateIds": ["string"],
+  "spokenCustomerName": "string",
+  "spokenCustomerPhone": "string",
+  "serviceIds": ["string"],
+  "serviceCandidateIds": ["string"],
+  "spokenServices": ["string"],
+  "unmatchedSpokenServices": ["string"],
+  "staffNames": ["string"],
+  "spokenStaffNames": ["string"],
+  "date": "YYYY-MM-DD",
+  "time": "HH:MM o stringa vuota",
+  "notes": "string",
+  "warnings": ["string"]
+}`;
+
+    const contextPayload = JSON.stringify({
+      defaultSalonId,
+      salons: salonsList,
+      customers: customersList.slice(0, 300),
+      services: servicesList,
+      team: teamList,
+    });
+
+    let contents: any;
+    if (resolvedTranscript) {
+      contents = `Comando vocale trascritto: "${resolvedTranscript}"\n\nDati reali del salone (JSON):\n${contextPayload}`;
+    } else {
+      usedDirectMultimodal = true;
+      contents = [
+        {
+          inlineData: {
+            mimeType: safeMime,
+            data: cleanAudioBase64,
+          },
+        },
+        {
+          text: `Ascolta attentamente questo audio in italiano, trascrivilo fedelmente nel campo "transcript" ed estrai tutti i campi della prenotazione abbinandoli ai dati reali del salone qui sotto (JSON):\n${contextPayload}`,
+        },
+      ];
+    }
+
+    const { text: rawJsonText, modelUsed } = await generateTextWithWaterfall({
+      contents,
+      systemInstruction,
+      responseMimeType: "application/json",
+      timeoutMs: 18000,
+    });
+
+    const cleanedJson = rawJsonText
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    let parsedRaw: any;
+    try {
+      parsedRaw = JSON.parse(cleanedJson);
+    } catch {
+      const startIdx = cleanedJson.indexOf("{");
+      const endIdx = cleanedJson.lastIndexOf("}");
+      if (startIdx !== -1 && endIdx > startIdx) {
+        parsedRaw = JSON.parse(cleanedJson.slice(startIdx, endIdx + 1));
+      } else {
+        throw new Error("L'AI non è riuscita a interpretare il comando vocale. Riprova parlando chiaramente.");
+      }
+    }
+
+    // Strict server-side sanitization against real tenant IDs
+    const validSalonIds = new Set(salonsList.map((s: any) => s.id));
+    const validCustomerIds = new Set(customersList.map((c: any) => c.id));
+    const validServiceIds = new Set(servicesList.map((s: any) => s.id));
+    const validTeamNames = new Set(teamList.map((t: any) => t.name));
+
+    const safeSalonId = lockToSalon
+      ? defaultSalonId
+      : typeof parsedRaw?.salonId === "string" && validSalonIds.has(parsedRaw.salonId)
+      ? parsedRaw.salonId
+      : defaultSalonId;
+
+    const safeCustomerCandidateIds: string[] = Array.isArray(parsedRaw?.customerCandidateIds)
+      ? Array.from(
+          new Set<string>(
+            parsedRaw.customerCandidateIds
+              .map((id: any) => String(id || ""))
+              .filter((id: string) => validCustomerIds.has(id))
+          )
+        ).slice(0, 6)
+      : [];
+
+    const safeCustomerId =
+      typeof parsedRaw?.customerId === "string" && validCustomerIds.has(parsedRaw.customerId)
+        ? parsedRaw.customerId
+        : safeCustomerCandidateIds[0] || null;
+
+    const safeServiceIds: string[] = Array.isArray(parsedRaw?.serviceIds)
+      ? Array.from(
+          new Set<string>(
+            parsedRaw.serviceIds
+              .map((id: any) => String(id || ""))
+              .filter((id: string) => validServiceIds.has(id))
+          )
+        )
+      : [];
+
+    const safeServiceCandidateIds: string[] = Array.isArray(parsedRaw?.serviceCandidateIds)
+      ? Array.from(
+          new Set<string>(
+            parsedRaw.serviceCandidateIds
+              .map((id: any) => String(id || ""))
+              .filter((id: string) => validServiceIds.has(id))
+          )
+        ).slice(0, 8)
+      : [];
+
+    const safeStaffNames: string[] = Array.isArray(parsedRaw?.staffNames)
+      ? Array.from(
+          new Set<string>(
+            parsedRaw.staffNames
+              .map((n: any) => String(n || ""))
+              .filter((n: string) => validTeamNames.has(n))
+          )
+        )
+      : [];
+
+    const safeDate =
+      typeof parsedRaw?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(parsedRaw.date)
+        ? parsedRaw.date
+        : todayIso;
+
+    const safeTime =
+      typeof parsedRaw?.time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(parsedRaw.time)
+        ? parsedRaw.time
+        : "";
+
+    const finalTranscript =
+      resolvedTranscript ||
+      (typeof parsedRaw?.transcript === "string" ? parsedRaw.transcript.trim().slice(0, 1000) : "");
+
+    const safeWarnings: string[] = Array.isArray(parsedRaw?.warnings)
+      ? parsedRaw.warnings.map((w: any) => String(w || "").trim()).filter(Boolean).slice(0, 5)
+      : [];
+
+    if (!finalTranscript && usedDirectMultimodal) {
+      return res.status(422).json({
+        success: false,
+        error: "Non ho sentito nessuna voce nella registrazione. Riprova avvicinandoti al microfono.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      modelUsed,
+      parsed: {
+        transcript: finalTranscript,
+        salonId: safeSalonId,
+        customerId: safeCustomerId,
+        customerCandidateIds: safeCustomerCandidateIds,
+        spokenCustomerName: typeof parsedRaw?.spokenCustomerName === "string" ? parsedRaw.spokenCustomerName.trim().slice(0, 120) : "",
+        spokenCustomerPhone: typeof parsedRaw?.spokenCustomerPhone === "string" ? parsedRaw.spokenCustomerPhone.trim().slice(0, 32) : "",
+        serviceIds: safeServiceIds,
+        serviceCandidateIds: safeServiceCandidateIds,
+        spokenServices: Array.isArray(parsedRaw?.spokenServices)
+          ? parsedRaw.spokenServices.map((s: any) => String(s || "").trim()).filter(Boolean).slice(0, 10)
+          : [],
+        unmatchedSpokenServices: Array.isArray(parsedRaw?.unmatchedSpokenServices)
+          ? parsedRaw.unmatchedSpokenServices.map((s: any) => String(s || "").trim()).filter(Boolean).slice(0, 10)
+          : [],
+        staffNames: safeStaffNames,
+        spokenStaffNames: Array.isArray(parsedRaw?.spokenStaffNames)
+          ? parsedRaw.spokenStaffNames.map((s: any) => String(s || "").trim()).filter(Boolean).slice(0, 10)
+          : [],
+        date: safeDate,
+        time: safeTime,
+        notes: typeof parsedRaw?.notes === "string" ? parsedRaw.notes.trim().slice(0, 300) : "",
+        warnings: safeWarnings,
+      },
+    });
+  } catch (err: any) {
+    console.error("[VoiceBooking Parse Error]:", err);
+    if (isPrepayDepletedError(err) || String(err?.message || "").includes("PREPAY_CREDITS_DEPLETED")) {
+      return res.status(429).json({
+        success: false,
+        error: "Servizio AI momentaneamente non disponibile per limite crediti API.",
+      });
+    }
+    return res.status(500).json({
+      success: false,
+      error: "Errore durante l'analisi del comando vocale. Riprova parlando chiaramente.",
+    });
+  }
+});
+
+// Mount Online Booking public & staff management routes
+app.use(
+  createOnlineBookingRouter({
+    getAdminDb,
+    isAdminConfigured: () => adminCredentialsConfigured,
+    requireFirebaseAuth: requireAuth,
+    resolveTenantAccess,
+    checkRateLimit,
+    getClientIp,
+    resolvePublicAppUrl,
+    sendEmailViaZoho,
+  })
+);
+
+// ==========================================
+// CHURN MICRO-SURVEY, ONBOARDING EMAIL SEQUENCE & STORE REVIEWER DEMO SEED
+// ==========================================
+app.post("/api/feedback/churn", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const { actionType, reason, notes, previousPlan } = req.body || {};
+  const cleanReason = String(reason || "").trim().slice(0, 160);
+  const cleanNotes = String(notes || "").trim().slice(0, 600);
+  const cleanAction = actionType === "account_delete" ? "account_delete" : "plan_downgrade";
+
+  if (!cleanReason && !cleanNotes) {
+    return res.json({ success: true, recorded: false });
+  }
+
+  if (adminCredentialsConfigured) {
+    try {
+      await getAdminDb().collection("churn_feedback").add({
+        ownerId: req.authUser!.uid,
+        email: req.authUser?.email || "",
+        actionType: cleanAction,
+        previousPlan: String(previousPlan || "unknown").slice(0, 40),
+        reason: cleanReason,
+        notes: cleanNotes,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      console.warn("[Churn Feedback] Non-blocking write warning:", err);
+    }
+  }
+  return res.json({ success: true, recorded: true });
+});
+
+app.post("/api/onboarding/check-sequence", requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (!adminCredentialsConfigured) {
+    return res.json({ success: true, stepSent: null });
+  }
+  const uid = req.authUser!.uid;
+  const email = (req.authUser?.email || "").trim();
+  if (!email) {
+    return res.json({ success: true, stepSent: null });
+  }
+
+  try {
+    const db = getAdminDb();
+    const userSnap = await db.collection("users").doc(uid).get();
+    if (userSnap.exists && userSnap.data()?.role && userSnap.data()?.role !== "owner") {
+      return res.json({ success: true, stepSent: null });
+    }
+
+    const settingsRef = db.collection("business_settings").doc(uid);
+    const settingsSnap = await settingsRef.get();
+    const sData = settingsSnap.exists ? settingsSnap.data() || {} : {};
+
+    let createdAtIso = String(sData.trialStartDate || sData.createdAt || "");
+    if (!createdAtIso) {
+      try {
+        const authRecord = await getAuth().getUser(uid);
+        createdAtIso = authRecord.metadata.creationTime
+          ? new Date(authRecord.metadata.creationTime).toISOString()
+          : new Date().toISOString();
+      } catch {
+        createdAtIso = new Date().toISOString();
+      }
+    }
+
+    const elapsedDays = Math.floor((Date.now() - new Date(createdAtIso).getTime()) / (1000 * 60 * 60 * 24));
+    const ownerName = String(sData.ownerNome || email.split("@")[0] || "Titolare");
+    const appUrl = resolvePublicAppUrl(req);
+
+    let stepToSend: "day1" | "day3" | "day6" | null = null;
+    if (elapsedDays >= 6 && !sData.onboardingDay6SentAt) {
+      stepToSend = "day6";
+    } else if (elapsedDays >= 3 && elapsedDays < 6 && !sData.onboardingDay3SentAt) {
+      stepToSend = "day3";
+    } else if (elapsedDays >= 1 && elapsedDays < 3 && !sData.onboardingDay1SentAt) {
+      stepToSend = "day1";
+    }
+
+    if (!stepToSend) {
+      return res.json({ success: true, stepSent: null, elapsedDays });
+    }
+
+    const templates = {
+      day1: {
+        field: "onboardingDay1SentAt",
+        subject: "Giorno 1 su SforbiciaSmart: configura Sede, Team e Listino in 3 minuti",
+        title: "Primi passi nel tuo Salone Cloud",
+        bodyHtml: `<p>Ciao <strong>${escapeHtmlStr(ownerName)}</strong>,</p>
+          <p>per rendere operativa al 100% la tua agenda ti bastano tre passaggi veloci:</p>
+          <ol>
+            <li><strong>I miei Saloni:</strong> inserisci gli orari di apertura e il link recensioni Google della sede.</li>
+            <li><strong>Team &amp; Collaboratori:</strong> aggiungi i tuoi operatori (e, se hai il piano Pro/Elite AI, attiva il loro login dedicato o l'Import Excel massivo).</li>
+            <li><strong>Servizi &amp; Clienti:</strong> carica il tuo listino trattamenti e importa la tua rubrica clienti.</li>
+          </ol>`,
+      },
+      day3: {
+        field: "onboardingDay3SentAt",
+        subject: "Giorno 3 su SforbiciaSmart: attiva Prenotazioni Online 24/7 (Link & QR) e Lista d'Attesa",
+        title: "Riempi l'agenda anche quando il salone è chiuso",
+        bodyHtml: `<p>Ciao <strong>${escapeHtmlStr(ownerName)}</strong>,</p>
+          <p>sapevi che oltre il 40% delle prenotazioni in salone avviene fuori orario di apertura?</p>
+          <ul>
+            <li><strong>Prenotazioni Online 24/7:</strong> dalla voce <em>Prenotazioni Online</em> puoi attivare il link pubblico del tuo salone e scaricare il QR Code da esporre in vetrina o su Instagram.</li>
+            <li><strong>Lista d'Attesa WhatsApp:</strong> quando un cliente disdice all'ultimo minuto, invia con 1 clic il Magic Link WhatsApp per riempire subito la poltrona vuota.</li>
+          </ul>`,
+      },
+      day6: {
+        field: "onboardingDay6SentAt",
+        subject: "Giorno 6 su SforbiciaSmart: Cronologia Schede Tecniche, Utile Netto e Specchio Look AI",
+        title: "Porta lo scontrino medio e la consulenza al livello superiore",
+        bodyHtml: `<p>Ciao <strong>${escapeHtmlStr(ownerName)}</strong>,</p>
+          <p>ecco tre strumenti avanzati di SforbiciaSmart che fanno la differenza ogni giorno in poltrona e alla cassa:</p>
+          <ul>
+            <li><strong>Cronologia Schede Tecniche:</strong> salva formule colore, ossigeni e tempi di posa datati per ogni cliente, consultabili anche dai tuoi operatori.</li>
+            <li><strong>Cassa &amp; Rendicontazione Utile Netto:</strong> controlla incassi, provvigioni collaboratori e spese fisse/variabili del salone.</li>
+            <li><strong>Specchio Virtuale Look AI &amp; Recensioni Google Automatiche:</strong> mostra l'anteprima Prima/Dopo del nuovo taglio o balayage e invia in automatico l'invito recensione Google dopo il check-out.</li>
+          </ul>`,
+      },
+    };
+
+    const chosen = templates[stepToSend];
+    await settingsRef.set(
+      {
+        [chosen.field]: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    await sendEmailViaZoho({
+      to: email,
+      subject: chosen.subject,
+      html: `<div style="font-family:sans-serif;max-width:580px;margin:0 auto;padding:24px;color:#1a2035;">
+        <h2 style="color:#1a3a8f;margin-bottom:12px;">${chosen.title}</h2>
+        ${chosen.bodyHtml}
+        <p style="margin-top:24px;">
+          <a href="${appUrl}" style="background:#1a3a8f;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:10px;font-weight:bold;display:inline-block;">Apri SforbiciaSmart</a>
+        </p>
+      </div>`,
+    });
+
+    return res.json({ success: true, stepSent: stepToSend });
+  } catch (err: any) {
+    console.warn("[Onboarding Sequence] Check warning:", err?.message || err);
+    return res.json({ success: true, stepSent: null });
+  }
+});
+
+// Idempotent Reviewer Demo Provisioning & Seed endpoint (Strictly restricted to platform owner)
+app.post("/api/admin/seed-reviewer-demo", requireAuth, async (req: AuthenticatedRequest, res) => {
+  if (!adminCredentialsConfigured) {
+    return res.status(503).json({ success: false, error: "Firebase Admin non configurato." });
+  }
+  const callerEmail = String(req.authUser?.email || "").trim().toLowerCase();
+  const isPlatformOwner = callerEmail === "emanuelegramegna27@gmail.com";
+  const isReviewerSelf = callerEmail === "reviewer@sforbiciasmart.app";
+  if (!isPlatformOwner && !isReviewerSelf) {
+    return res.status(403).json({ success: false, error: "Operazione riservata al titolare della piattaforma." });
+  }
+
+  const demoEmail = "reviewer@sforbiciasmart.app";
+  const requestedPassword = String(req.body?.password || process.env.REVIEWER_DEMO_PASSWORD || "").trim();
+  const resetDemoData = Boolean(req.body?.resetDemoData);
+
+  if (isPlatformOwner && requestedPassword.length > 0 && requestedPassword.length < 8) {
+    return res.status(400).json({ success: false, error: "La password dell'account demo deve contenere almeno 8 caratteri." });
+  }
+
+  try {
+    const adminAuth = getAuth();
+    const db = getAdminDb();
+    const nowIso = new Date().toISOString();
+
+    let reviewerUid = req.authUser!.uid;
+    let authStatus: "created" | "updated" | "existing" = "existing";
+
+    if (isPlatformOwner) {
+      try {
+        const existingUser = await adminAuth.getUserByEmail(demoEmail);
+        reviewerUid = existingUser.uid;
+        if (requestedPassword) {
+          await adminAuth.updateUser(reviewerUid, {
+            password: requestedPassword,
+            emailVerified: true,
+            displayName: "Atelier Milano Demo",
+            disabled: false,
+          });
+          authStatus = "updated";
+        } else if (!existingUser.emailVerified || existingUser.disabled) {
+          await adminAuth.updateUser(reviewerUid, {
+            emailVerified: true,
+            disabled: false,
+          });
+          authStatus = "updated";
+        }
+      } catch (lookupErr: any) {
+        if (lookupErr?.code === "auth/user-not-found") {
+          if (!requestedPassword || requestedPassword.length < 8) {
+            return res.status(400).json({
+              success: false,
+              error: "Inserisci una password (minimo 8 caratteri) per creare l'account demo revisori.",
+            });
+          }
+          const createdUser = await adminAuth.createUser({
+            email: demoEmail,
+            password: requestedPassword,
+            emailVerified: true,
+            displayName: "Atelier Milano Demo",
+          });
+          reviewerUid = createdUser.uid;
+          authStatus = "created";
+        } else {
+          throw lookupErr;
+        }
+      }
+    }
+
+    // Ensure reviewer profile & active Elite AI plan (zero paywall / zero email verification blocker)
+    await db.collection("users").doc(reviewerUid).set(
+      {
+        uid: reviewerUid,
+        name: "Atelier Milano Demo",
+        email: demoEmail,
+        phone: "+39021234567",
+        role: "admin",
+        tenant_id: reviewerUid,
+        emailVerified: true,
+        emailVerifiedAt: nowIso,
+        legalConsentAcceptedAt: nowIso,
+        legalConsentVersion: "2026-04-06",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    await db.collection("business_settings").doc(reviewerUid).set(
+      {
+        ownerId: reviewerUid,
+        ownerNome: "Atelier Milano Demo",
+        ownerTelefono: "+39021234567",
+        ragioneSociale: "Atelier Milano Demo",
+        partitaIvaPrincipale: "",
+        sedeLegale: "Via Torino 45, 20123 Milano (MI)",
+        userPlan: "elite_ai",
+        subscriptionStatus: "active",
+        billingCycle: "yearly",
+        emailRemindersEnabled: true,
+        birthdayEmailsEnabled: true,
+        reviewEmailsEnabled: true,
+        estimatedTaxRate: 25,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    const existingSalons = await db.collection("salons").where("ownerId", "==", reviewerUid).limit(1).get();
+    if (!existingSalons.empty && !resetDemoData) {
+      return res.json({
+        success: true,
+        seeded: false,
+        authStatus,
+        demoEmail,
+        reviewerUid,
+        salonId: existingSalons.docs[0].id,
+        message: "Account demo revisori verificato e pronto con piano Elite AI e dati salone già presenti.",
+      });
+    }
+
+    const batch = db.batch();
+    const today = new Date();
+    const todayIso = today.toISOString().slice(0, 10);
+    const tomorrowIso = new Date(today.getTime() + 86400000).toISOString().slice(0, 10);
+
+    const salonRef = db.collection("salons").doc();
+    const salonId = salonRef.id;
+
+    batch.set(salonRef, {
+      name: "Atelier Milano — Sede Demo",
+      address: "Via Torino 45, 20123 Milano (MI)",
+      phone: "+39021234567",
+      hours: "Mar-Sab 09:00-19:00 (Lun e Dom Chiuso)",
+      ownerId: reviewerUid,
+      createdAt: nowIso,
+    });
+
+    batch.set(db.collection("team").doc(reviewerUid), {
+      id: reviewerUid,
+      name: "Atelier Milano Demo",
+      role: "Amministratore",
+      phone: "+39021234567",
+      email: demoEmail,
+      salonIds: [salonId],
+      ownerId: reviewerUid,
+    });
+
+    const staffSeed = [
+      { name: "Marco Ferri", role: "Senior Stylist", phone: "+393409001101", email: "marco.demo@sforbiciasmart.app" },
+      { name: "Giulia Riva", role: "Colorist & Balayage", phone: "+393409001102", email: "giulia.demo@sforbiciasmart.app" },
+      { name: "Davide Costa", role: "Master Barber", phone: "+393409001103", email: "davide.demo@sforbiciasmart.app" },
+    ];
+    for (const st of staffSeed) {
+      batch.set(db.collection("team").doc(), {
+        ...st,
+        salonIds: [salonId],
+        ownerId: reviewerUid,
+        createdAt: nowIso,
+      });
+    }
+
+    const catNames = ["Capelli", "Colore", "Barber", "Trattamenti"];
+    const catMap: Record<string, string> = {};
+    for (const cn of catNames) {
+      const catRef = db.collection("categories").doc();
+      catMap[cn] = catRef.id;
+      batch.set(catRef, { name: cn, ownerId: reviewerUid, createdAt: nowIso });
+    }
+
+    const servicesSeed = [
+      { name: "Taglio & Piega Stilizzata", price: 45, duration: 45, categoryName: "Capelli", commissionPercentage: 25 },
+      { name: "Balayage Luminoso & Toner", price: 110, duration: 90, categoryName: "Colore", commissionPercentage: 30 },
+      { name: "Colore Radice Senza Ammoniaca", price: 50, duration: 60, categoryName: "Colore", commissionPercentage: 25 },
+      { name: "Taglio Uomo & Sfumatura Barber", price: 28, duration: 30, categoryName: "Barber", commissionPercentage: 25 },
+      { name: "Rituale Barba Panno Caldo", price: 20, duration: 30, categoryName: "Barber", commissionPercentage: 20 },
+      { name: "Trattamento Ricostruzione Cheratina", price: 65, duration: 45, categoryName: "Trattamenti", commissionPercentage: 25 },
+    ];
+    const serviceIds: string[] = [];
+    for (const srv of servicesSeed) {
+      const ref = db.collection("services").doc();
+      serviceIds.push(ref.id);
+      batch.set(ref, {
+        ...srv,
+        categoryId: catMap[srv.categoryName],
+        salonIds: [salonId],
+        ownerId: reviewerUid,
+        createdAt: nowIso,
+      });
+    }
+
+    const customersSeed = [
+      { name: "Elena Sartori", phone: "+393401112233", email: "elena.demo@sforbiciasmart.app", birthDate: "1991-05-14", notes: "Formula base: 7.1 + 8.31 a 20 vol (posa 30 min)." },
+      { name: "Sofia Villa", phone: "+393402223344", email: "sofia.demo@sforbiciasmart.app", birthDate: "1988-09-22", notes: "Balayage caramello morbido sulle lunghezze." },
+      { name: "Lorenzo Galli", phone: "+393403334455", email: "lorenzo.demo@sforbiciasmart.app", birthDate: "1994-11-03", notes: "Sfumatura media a 0.5mm + barba definita." },
+      { name: "Chiara Moretti", phone: "+393404445566", email: "chiara.demo@sforbiciasmart.app", birthDate: "1993-03-18", notes: "Piega onde morbide, sensibile a profumazioni forti." },
+    ];
+    const customerIds: string[] = [];
+    for (const cust of customersSeed) {
+      const cRef = db.collection("customers").doc();
+      customerIds.push(cRef.id);
+      batch.set(cRef, {
+        ...cust,
+        salonId,
+        ownerId: reviewerUid,
+        createdAt: nowIso,
+      });
+    }
+
+    const appointmentsSeed = [
+      { idx: 0, srvIdx: 0, staff: "Marco Ferri", date: todayIso, time: "09:30", status: "completed", paymentMethod: "bancomat" },
+      { idx: 1, srvIdx: 1, staff: "Giulia Riva", date: todayIso, time: "11:00", status: "confirmed" },
+      { idx: 2, srvIdx: 3, staff: "Davide Costa", date: todayIso, time: "15:00", status: "confirmed" },
+      { idx: 3, srvIdx: 5, staff: "Marco Ferri", date: tomorrowIso, time: "10:30", status: "confirmed" },
+    ];
+    for (const ap of appointmentsSeed) {
+      const aRef = db.collection("appointments").doc();
+      const srv = servicesSeed[ap.srvIdx];
+      const cust = customersSeed[ap.idx];
+      batch.set(aRef, {
+        customerId: customerIds[ap.idx],
+        customerName: cust.name,
+        customerPhone: cust.phone,
+        serviceId: serviceIds[ap.srvIdx],
+        serviceName: srv.name,
+        salonId,
+        staffName: ap.staff,
+        date: ap.date,
+        time: ap.time,
+        duration: srv.duration,
+        price: srv.price,
+        status: ap.status,
+        ...(ap.paymentMethod ? { paymentMethod: ap.paymentMethod } : {}),
+        ownerId: reviewerUid,
+        createdAt: nowIso,
+      });
+    }
+
+    const inventorySeed = [
+      { name: "Shampoo Idratante Argan 250ml", brand: "Atelier Pro", category: "Shampoo", price: 24, minQuantity: 5, retailQty: 12, internalQty: 4, commissionPercentage: 10 },
+      { name: "Maschera Ristrutturante Cheratina", brand: "Atelier Pro", category: "Trattamenti", price: 32, minQuantity: 4, retailQty: 3, internalQty: 2, commissionPercentage: 12 },
+      { name: "Olio Barba Legno di Cedro 50ml", brand: "Barber Lab", category: "Barber", price: 19, minQuantity: 5, retailQty: 9, internalQty: 2, commissionPercentage: 10 },
+    ];
+    for (const item of inventorySeed) {
+      batch.set(db.collection("inventory").doc(), {
+        name: item.name,
+        brand: item.brand,
+        category: item.category,
+        usageType: "both",
+        minQuantity: item.minQuantity,
+        price: item.price,
+        commissionPercentage: item.commissionPercentage,
+        salonStocks: { [salonId]: item.retailQty },
+        quantity: item.retailQty,
+        internalSalonStocks: { [salonId]: item.internalQty },
+        internalQuantity: item.internalQty,
+        ownerId: reviewerUid,
+        createdAt: nowIso,
+      });
+    }
+
+    await batch.commit();
+    return res.json({
+      success: true,
+      seeded: true,
+      authStatus,
+      demoEmail,
+      reviewerUid,
+      salonId,
+      message: "Account demo revisori creato e popolato con piano Elite AI, salone, staff, listino, clienti, agenda e magazzino.",
+    });
+  } catch (err: any) {
+    console.error("[Seed Reviewer Demo Error]:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Errore durante il seed demo." });
+  }
+});
+
+// Explicit JSON headers for Apple Universal Links & Android App Links verification files
+app.get("/.well-known/apple-app-site-association", (_req, res) => {
+  const filePath = path.join(process.cwd(), "public", ".well-known", "apple-app-site-association");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  if (fs.existsSync(filePath)) {
+    return res.sendFile(filePath);
+  }
+  return res.status(404).json({ error: "Not found" });
+});
+
+app.get("/.well-known/assetlinks.json", (_req, res) => {
+  const filePath = path.join(process.cwd(), "public", ".well-known", "assetlinks.json");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  if (fs.existsSync(filePath)) {
+    return res.sendFile(filePath);
+  }
+  return res.status(404).json({ error: "Not found" });
+});
+
+// Apple Web JS SDK popup callback placeholder (prevents 404 if requested directly)
+app.all("/auth/apple/callback", (_req, res) => {
+  res.redirect(302, "/");
+});
+
+// Explicit JSON 404 for unknown /api/* routes (never fall through to HTML index)
+app.all("/api/*", (_req, res) => {
+  res.status(404).json({
+    success: false,
+    error: "Endpoint API non trovato.",
+  });
+});
+
+const VALID_FRONTEND_PATHS = new Set([
+  "/",
+  "/guide",
+  "/privacy",
+  "/termini",
+  "/cookie",
+  "/dpa",
+  "/contatti",
+  "/auth/apple/callback",
+  "/prenota/conferma",
+  "/prenota/annulla",
+]);
+
+function isValidFrontendPath(normalizedPath: string): boolean {
+  if (VALID_FRONTEND_PATHS.has(normalizedPath)) return true;
+  if (/^\/prenota\/[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/i.test(normalizedPath)) return true;
+  return false;
+}
+
+async function bootstrap() {
   // Vite integration for dev vs prod environments
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
@@ -2803,36 +5942,35 @@ async function bootstrap() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use(
+      "/assets",
+      express.static(path.join(distPath, "assets"), {
+        immutable: true,
+        maxAge: "1y",
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        maxAge: "30d",
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith("index.html") || filePath.endsWith("sw.js")) {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
+      })
+    );
     app.get("*", (req, res) => {
+      const normalizedPath = req.path.replace(/\/+$/, "") || "/";
+      res.setHeader("Cache-Control", "no-cache");
+      if (!isValidFrontendPath(normalizedPath)) {
+        res.status(404);
+      }
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`[SforbiciaSmart Server] running in ${process.env.NODE_ENV || "development"} mode on http://0.0.0.0:${PORT}`);
-    // Auto-restore any existing authenticated WhatsApp sessions on server start
-    autoRestoreSavedWhatsAppSessions().catch((e) => {
-      console.warn("[WhatsApp Startup] Auto-restore error:", e.message);
-    });
-
-    // Start background poller for Feedback Shield queue (+40 min timers) every 60s
-    setInterval(() => {
-      try {
-        let db = null;
-        try {
-          db = getAdminDb();
-        } catch (e) {
-          // Ignore
-        }
-        const baseUrl = `http://localhost:${PORT}`;
-        processScheduledFeedbackQueue(db, baseUrl).catch((e) => {
-          // Silently handle
-        });
-      } catch (err) {
-        // Ignore background timer errors
-      }
-    }, 60000);
   });
 }
 

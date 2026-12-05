@@ -2,6 +2,7 @@ import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { detectIsMobileApp } from './lib/platform';
 
 // Suppress benign WebSocket/HMR browser errors and unhandled rejections
 if (typeof window !== 'undefined') {
@@ -39,4 +40,32 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </StrictMode>,
 );
+
+// Register Service Worker only on Web/PWA in production; never inside native iOS/Android WebView containers
+if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    const isNative = detectIsMobileApp();
+    if (import.meta.env.PROD && !isNative) {
+      navigator.serviceWorker
+        .register('/sw.js')
+        .then((reg) => {
+          console.log('[PWA] Service Worker registered successfully:', reg.scope);
+        })
+        .catch((err) => {
+          console.warn('[PWA] Service Worker registration failed:', err);
+        });
+    } else {
+      navigator.serviceWorker.getRegistrations().then((regs) => {
+        regs.forEach((reg) => reg.unregister().catch(() => {}));
+      }).catch(() => {});
+      if ('caches' in window) {
+        caches.keys().then((keys) => {
+          keys
+            .filter((k) => k.startsWith('sforbiciasmart-'))
+            .forEach((k) => caches.delete(k).catch(() => {}));
+        }).catch(() => {});
+      }
+    }
+  });
+}
 

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useBusiness } from "../context/BusinessContext";
+import { useNotification } from "../context/NotificationContext";
 import { 
   collection, 
   doc, 
@@ -12,6 +13,10 @@ import {
   getDocs
 } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { authFetch } from "../lib/api";
+import { hasAiUpsellAccess } from "../lib/plans";
+import { detectIsMobileApp } from "../lib/platform";
+import { canSendReviewInvite, sendGoogleReviewInviteEmail } from "../lib/emailReminders";
 import { 
   X, 
   Loader2, 
@@ -34,10 +39,9 @@ import {
   Trash2,
   Package,
   Sparkles,
-  Zap
+  Lock
 } from "lucide-react";
 import { Appointment, CustomPrice, TeamMember, Service, ProductSaleItem } from "../types";
-import { isFlashSlotAppointment } from "../utils/flashSlotClient";
 
 interface FinalizeCheckoutModalProps {
   isOpen: boolean;
@@ -53,6 +57,7 @@ export default function FinalizeCheckoutModal({
   onSuccess
 }: FinalizeCheckoutModalProps) {
   const { user, salons, services, customers, ownerId, userRole, userSalonIds, businessSettings } = useBusiness();
+  const { confirm, showSuccess } = useNotification();
 
   // Form Fields pre-filled with appointment values
   const [salonId, setSalonId] = useState(appointment.salonId || "");
@@ -92,10 +97,24 @@ export default function FinalizeCheckoutModal({
     const unsubscribe = onSnapshot(
       q,
       (snapshot) => {
-        const fetched = snapshot.docs.map(d => ({
-          id: d.id,
-          ...d.data()
-        })) as any[];
+        const fetched = snapshot.docs
+          .map(d => ({
+            id: d.id,
+            ...d.data()
+          }))
+          .filter((item: any) => {
+            const hasRetailMap = item.salonStocks && Object.keys(item.salonStocks).length > 0;
+            const totalRetail: number = hasRetailMap
+              ? (Object.values(item.salonStocks) as unknown[]).reduce<number>(
+                  (acc, val) => acc + (Number(val) || 0),
+                  0
+                )
+              : (Number(item.quantity) || 0);
+            if (item.usageType === "internal" && !item.internalSalonStocks) {
+              return false;
+            }
+            return totalRetail > 0;
+          }) as any[];
         setInventoryItems(fetched.sort((a, b) => (a.name || "").localeCompare(b.name || "")));
         setInventoryLoading(false);
       },
@@ -141,7 +160,7 @@ export default function FinalizeCheckoutModal({
     setPrice(servicesTotal + productsTotal);
   }, [servicesTotal, productsTotal]);
 
-  const handleAddProduct = () => {
+  const handleAddProduct = async () => {
     if (!currentProductId) return;
     const product = inventoryItems.find(p => p.id === currentProductId);
     if (!product) return;
@@ -150,7 +169,14 @@ export default function FinalizeCheckoutModal({
 
     const stockInSalon = getProductStockForSalon(product, salonId);
     if (stockInSalon < currentProductQty) {
-      if (!window.confirm(`Attenzione: Scorte insufficienti in questa sede (${stockInSalon} pz disponibili). Vuoi procedere comunque?`)) {
+      const proceed = await confirm({
+        title: "Scorte insufficienti in sede",
+        message: `Sono disponibili solo ${stockInSalon} pz in questa sede per "${product.name}". Vuoi procedere comunque con la vendita?`,
+        confirmLabel: "Procedi comunque",
+        cancelLabel: "Annulla",
+        tone: "warning",
+      });
+      if (!proceed) {
         return;
       }
     }
@@ -335,9 +361,9 @@ export default function FinalizeCheckoutModal({
         }
         setDaysOfHistory(calculatedDays);
 
-        const isEliteAI = businessSettings?.userPlan === "elite_ai" || businessSettings?.userPlan === "unlimited";
+        const canUseAiUpsell = hasAiUpsellAccess(businessSettings?.userPlan);
 
-        if (calculatedDays >= 20 && isEliteAI) {
+        if (calculatedDays >= 20 && canUseAiUpsell) {
           // Filter products with stock > 0 for this salon
           const availableProductsInSalon = inventoryItems
             .filter(item => getProductStockForSalon(item, salonId) > 0)
@@ -349,11 +375,8 @@ export default function FinalizeCheckoutModal({
               category: item.category || ""
             }));
 
-          const response = await fetch("/api/upsell/suggest", {
+          const response = await authFetch("/api/upsell/suggest", {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json"
-            },
             body: JSON.stringify({
               services: initialServiceNames,
               customerHistory: limitedHistory,
@@ -637,62 +660,6 @@ export default function FinalizeCheckoutModal({
         // Perform update in Firestore
         await updateDoc(doc(db, "appointments", appointment.id), updatedFields);
 
-        // 3. Schedule "Filtro Verità" (Smart Reputation Shield) via WhatsApp/SMS (+40 min timer)
-        try {
-          const salonObj = salons.find(s => s.id === salonId);
-          fetch("/api/feedback-shield/schedule", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              salonId,
-              salonName: salonObj?.name || "Salone SforbiciaSmart",
-              ownerId: appointment.ownerId || ownerId || "",
-              appointmentId: appointment.id,
-              customerId,
-              customerName: chosenCustomer.name,
-              customerPhone: chosenCustomer.phone,
-              serviceName: serviceNameJoined,
-              staffName: selectedStaffNames.length > 0 ? selectedStaffNames.join(", ") : "Qualsiasi",
-              googleReviewUrl: salonObj?.googleReviewUrl || "",
-              channel: "whatsapp",
-              delayMinutes: 40,
-            }),
-          })
-            .then(res => res.json())
-            .then(async (data) => {
-              if (data?.success && data.id && (appointment.ownerId || ownerId)) {
-                try {
-                  await setDoc(doc(db, "feedback_shield_requests", data.id), {
-                    id: data.id,
-                    salonId,
-                    salonName: salonObj?.name || "Salone SforbiciaSmart",
-                    ownerId: appointment.ownerId || ownerId || "",
-                    appointmentId: appointment.id,
-                    customerId,
-                    customerName: chosenCustomer.name,
-                    customerPhone: chosenCustomer.phone,
-                    serviceName: serviceNameJoined,
-                    staffName: selectedStaffNames.length > 0 ? selectedStaffNames.join(", ") : "Qualsiasi",
-                    googleReviewUrl: salonObj?.googleReviewUrl || "",
-                    status: data.status || "scheduled",
-                    scheduledFor: data.scheduledFor || new Date(Date.now() + 40 * 60 * 1000).toISOString(),
-                    channel: "whatsapp",
-                    token: data.token,
-                    createdAt: new Date().toISOString(),
-                    updatedAt: new Date().toISOString(),
-                  }, { merge: true });
-                } catch (e) {
-                  // Ignore
-                }
-              }
-            })
-            .catch((err) => {
-              console.warn("[Filtro Verità] Background scheduling error:", err);
-            });
-        } catch (e) {
-          // Non-blocking
-        }
-
         return updatedFields;
       })();
 
@@ -720,11 +687,41 @@ export default function FinalizeCheckoutModal({
         ownerId: appointment.ownerId || ownerId || ""
       }) as Partial<Appointment>;
 
-      // Callback with fully updated object
-      onSuccess({
+      const completedAppointment = {
         ...appointment,
         ...finalUpdatedFields
-      } as Appointment);
+      } as Appointment;
+
+      // Callback with fully updated object
+      onSuccess(completedAppointment);
+
+      // Fire-and-forget automatic Google review email for the specific salon
+      const targetSalon = salons.find((s) => s.id === salonId) || null;
+      const eligibility = canSendReviewInvite({
+        appointment: completedAppointment,
+        customer: chosenCustomer,
+        salon: targetSalon,
+        businessSettings,
+      });
+
+      if (eligibility.eligible && targetSalon) {
+        void sendGoogleReviewInviteEmail({
+          appointment: completedAppointment,
+          customer: chosenCustomer,
+          salon: targetSalon,
+        })
+          .then((inviteRes) => {
+            if (inviteRes.sent && chosenCustomer.email) {
+              showSuccess(
+                `Invito recensione Google inviato via email a ${chosenCustomer.email}.`,
+                "Recensione Google"
+              );
+            }
+          })
+          .catch((inviteErr) => {
+            console.warn("[ReviewInvite] Post-checkout background send warning:", inviteErr);
+          });
+      }
 
       onClose();
     } catch (err: any) {
@@ -756,12 +753,6 @@ export default function FinalizeCheckoutModal({
                 <span className="text-[9px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full font-extrabold uppercase tracking-wider">
                   Cassa e Finalizzazione
                 </span>
-                {isFlashSlotAppointment(appointment) && (
-                  <span className="text-[9px] bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-full font-extrabold uppercase tracking-wider flex items-center gap-1">
-                    <Zap className="w-2.5 h-2.5 text-amber-600 fill-amber-500" />
-                    Flash Slot
-                  </span>
-                )}
               </div>
               <h3 className="font-serif text-lg font-bold text-[#1a2035] leading-tight mt-0.5">
                 Check-out: {appointment.customerName}
@@ -782,22 +773,6 @@ export default function FinalizeCheckoutModal({
             <div className="p-3.5 rounded-xl bg-red-50 border border-red-100 text-red-700 text-xs font-semibold flex items-center gap-2 animate-shake">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <p>{errorMsg}</p>
-            </div>
-          )}
-
-          {isFlashSlotAppointment(appointment) && (
-            <div className="bg-amber-50 border border-amber-200 p-3.5 rounded-2xl flex items-start gap-3 text-xs text-amber-900 shadow-3xs">
-              <div className="w-7 h-7 rounded-lg bg-amber-100 border border-amber-300 flex items-center justify-center shrink-0 mt-0.5">
-                <Zap className="w-4 h-4 text-amber-600 fill-amber-500" />
-              </div>
-              <div className="space-y-0.5">
-                <p className="font-extrabold uppercase tracking-wide text-[10px] text-amber-900">
-                  Cliente Prenotato tramite Magic Link (Flash Slot) ⚡
-                </p>
-                <p className="text-[11px] text-amber-800 font-medium leading-relaxed">
-                  Il prezzo era segnato come <strong>"da definire"</strong>. Seleziona qui sotto i trattamenti effettivamente eseguiti per calcolare il totale e procedere all'incasso.
-                </p>
-              </div>
             </div>
           )}
 
@@ -949,24 +924,35 @@ export default function FinalizeCheckoutModal({
             </div>
 
             {/* AI UP-SELLING SUGGESTION BOX (SUGGERITORE INTEGRATO) */}
-            {businessSettings?.userPlan !== "elite_ai" && businessSettings?.userPlan !== "unlimited" ? (
-              <div className="bg-gradient-to-br from-amber-50/40 via-white to-indigo-50/20 border border-amber-200/60 rounded-xl p-3.5 space-y-2 shadow-3xs">
-                <div className="flex items-center justify-between">
+            {!hasAiUpsellAccess(businessSettings?.userPlan) ? (
+              <div className="bg-gradient-to-br from-amber-50/50 via-white to-indigo-50/20 border border-amber-200/70 rounded-xl p-3.5 space-y-2 shadow-3xs">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-500 animate-pulse" />
-                    <span className="text-[10px] font-black text-amber-800 uppercase tracking-wider">
-                      AI Suggeritore Up-selling
+                    <Sparkles className="w-3.5 h-3.5 text-amber-500 animate-pulse shrink-0" />
+                    <span className="text-[10px] font-black text-amber-900 uppercase tracking-wider">
+                      AI Suggeritore Up-selling in Cassa
                     </span>
                   </div>
-                  <span className="text-[8px] bg-amber-100 text-amber-800 font-extrabold px-1.5 py-0.5 rounded uppercase tracking-wider">
+                  <span className="text-[8px] bg-amber-100 text-amber-800 font-extrabold px-2 py-0.5 rounded-full uppercase tracking-wider shrink-0">
                     Esclusivo Elite AI
                   </span>
                 </div>
-                <p className="text-[10px] text-slate-500 font-semibold leading-relaxed">
-                  L'AI Suggeritore Up-selling analizza automaticamente lo storico di questo cliente (<span className="text-indigo-600 font-extrabold">{daysOfHistory} giorni</span> registrati) per consigliarti prodotti mirati e incrementare lo scontrino medio del salone.
+                <p className="text-[10px] text-slate-600 font-medium leading-relaxed">
+                  Analizza automaticamente lo storico di questo cliente (<span className="text-indigo-700 font-extrabold">{daysOfHistory} giorni</span> registrati) per consigliarti il prodotto giusto al momento del saldo.
+                  {!detectIsMobileApp() && (
+                    <> Basta <strong>1 prodotto venduto in più al mese</strong> per ripagare l&apos;upgrade a Elite AI.</>
+                  )}
                 </p>
-                <div className="pt-1 border-t border-slate-100/50 flex items-center justify-between">
-                  <span className="text-[9px] text-slate-400 font-medium">Disponibile a partire dal piano <strong>Elite AI</strong>.</span>
+                <div className="pt-1 border-t border-amber-100/80 flex items-center justify-between">
+                  <span className="text-[9px] text-amber-800 font-semibold">
+                    {detectIsMobileApp() ? (
+                      <>Funzione inclusa nel profilo <strong>Elite AI</strong>.</>
+                    ) : userRole === "owner" ? (
+                      <>Incluso in <strong>Elite AI (€40/mese)</strong> • Solo +€0,65/giorno rispetto a Pro.</>
+                    ) : (
+                      <>Funzione inclusa nel piano <strong>Elite AI</strong> — chiedi al titolare di attivarla.</>
+                    )}
+                  </span>
                 </div>
               </div>
             ) : upsellLoading ? (
@@ -1214,16 +1200,34 @@ export default function FinalizeCheckoutModal({
 
             {/* Prezzo Finale */}
             <div className="space-y-1">
-              <label className="block text-[11px] font-bold text-gray-500 uppercase tracking-wider flex items-center gap-1">
-                <DollarSign className="w-3 h-3 text-[#1a3a8f]" /> Importo Finale (€)
+              <label className="block text-[11px] font-bold text-gray-500 uppercase tracking-wider flex items-center justify-between gap-1">
+                <span className="flex items-center gap-1">
+                  <DollarSign className="w-3 h-3 text-[#1a3a8f]" /> Importo Finale (€)
+                </span>
+                {userRole !== "owner" && (
+                  <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200 normal-case">
+                    <Lock className="w-2.5 h-2.5" /> Bloccato
+                  </span>
+                )}
               </label>
               <input
                 type="number"
                 step="0.01"
                 min="0"
                 value={price}
-                onChange={(e) => setPrice(Number(e.target.value))}
-                className="w-full bg-slate-50 border border-gray-200 rounded-xl px-3 py-2 text-xs font-bold text-[#1a3a8f] font-mono focus:border-[#1a3a8f] focus:ring-1 focus:ring-[#1a3a8f] focus:bg-white outline-hidden transition-all"
+                readOnly={userRole !== "owner"}
+                disabled={userRole !== "owner"}
+                onChange={(e) => {
+                  if (userRole === "owner") {
+                    setPrice(Number(e.target.value));
+                  }
+                }}
+                title={userRole !== "owner" ? "Solo il Titolare può modificare manualmente l'importo finale in cassa" : "Modifica l'importo finale"}
+                className={`w-full border border-gray-200 rounded-xl px-3 py-2 text-xs font-bold font-mono outline-hidden transition-all ${
+                  userRole !== "owner"
+                    ? "bg-slate-100 text-slate-600 cursor-not-allowed"
+                    : "bg-slate-50 text-[#1a3a8f] focus:border-[#1a3a8f] focus:ring-1 focus:ring-[#1a3a8f] focus:bg-white"
+                }`}
                 required
               />
             </div>

@@ -23,96 +23,152 @@ import {
   Store, 
   Sparkles,
   DollarSign,
-  Check
+  Check,
+  Mic
 } from "lucide-react";
 import { CustomPrice, TeamMember } from "../types";
+import { hasCustomPricesAccess } from "../lib/plans";
 
-function isDayAndTimePossible(appointmentDateStr: string, appointmentTimeStr: string, hoursStr: string): { possible: boolean; reason?: string } {
-  if (!hoursStr) return { possible: true };
-  
-  // 1. Check Day of Week
-  const parts = hoursStr.split(":");
-  let daysPart = hoursStr;
-  let timePart = hoursStr;
-  
-  if (parts.length >= 2) {
-    daysPart = parts[0].trim();
-    timePart = parts.slice(1).join(":").trim();
+export function isDayAndTimePossible(
+  appointmentDateStr: string,
+  appointmentTimeStr: string,
+  hoursStr: string
+): { possible: boolean; reason?: string; warning?: string } {
+  const dParts = (appointmentDateStr || "").split("-").map(Number);
+  if (dParts.length !== 3 || isNaN(dParts[0]) || isNaN(dParts[1]) || isNaN(dParts[2])) {
+    return { possible: true };
   }
-  
-  // Get appointment day index (0 = Sunday, 1 = Monday ...)
-  const dParts = appointmentDateStr.split("-").map(Number);
-  if (dParts.length !== 3 || isNaN(dParts[0])) return { possible: true };
-  // safe local date construction to avoid timezone drift
+
   const dt = new Date(dParts[0], dParts[1] - 1, dParts[2]);
-  const dayIndex = dt.getDay(); 
-  
+  const dayIndex = dt.getDay(); // 0 = Domenica, 1 = Lunedì ... 6 = Sabato
   const ITALIAN_DAYS = ["Domenica", "Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato"];
+  const DAY_ABBRS = ["dom", "lun", "mar", "mer", "gio", "ven", "sab"];
   const appDayName = ITALIAN_DAYS[dayIndex];
-  const appDayShort = appDayName.substring(0, 3).toLowerCase(); // "lun", "mar", "mer", "gio", "ven", "sab", "dom"
-  
-  const daysLower = daysPart.toLowerCase();
-  let dayIsOP = false;
-  
-  if (daysLower.includes("ogni giorno") || daysLower.includes("tutti i giorni")) {
-    dayIsOP = true;
-  } else if (daysLower.includes("lun - sab") || daysLower.includes("lunedì - sabato")) {
-    dayIsOP = dayIndex >= 1 && dayIndex <= 6;
-  } else if (daysLower.includes("lun - ven") || daysLower.includes("lunedì - venerdì")) {
-    dayIsOP = dayIndex >= 1 && dayIndex <= 5;
-  } else if (daysLower.includes("-")) {
-    // Range check (e.g. "lun - gio")
-    const bounds = daysLower.split("-").map(b => b.trim());
-    if (bounds.length === 2) {
-      const DAY_ABBRS = ["dom", "lun", "mar", "mer", "gio", "ven", "sab"];
-      const startIdx = DAY_ABBRS.findIndex(a => bounds[0].startsWith(a));
-      const endIdx = DAY_ABBRS.findIndex(a => bounds[1].startsWith(a));
-      if (startIdx !== -1 && endIdx !== -1) {
-        if (startIdx <= endIdx) {
-          dayIsOP = dayIndex >= startIdx && dayIndex <= endIdx;
+  const appDayShort = DAY_ABBRS[dayIndex];
+
+  // 0. Check if date is in the past
+  const now = new Date();
+  const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (dt.getTime() < todayMidnight.getTime()) {
+    return {
+      possible: false,
+      reason: `La data selezionata (${appDayName} ${dParts[2]}/${dParts[1]}/${dParts[0]}) è nel passato.`,
+    };
+  }
+
+  const cleanHours = (hoursStr || "").trim();
+  if (!cleanHours) {
+    // Even if hours aren't configured, warn if booking on Sunday
+    if (dayIndex === 0) {
+      return {
+        possible: false,
+        reason: `Il giorno selezionato (${appDayName} ${dParts[2]}/${dParts[1]}) è Domenica (giorno di chiusura).`,
+      };
+    }
+    return { possible: true };
+  }
+
+  const lowerAll = cleanHours
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  // 1. Check explicit "chiuso <giorno>" or "<giorno> chiuso"
+  const explicitClosedPatterns = [
+    new RegExp(`chius[oa]\\s+(?:il\\s+|la\\s+)?${appDayShort}`, "i"),
+    new RegExp(`${appDayShort}[a-z]*\\s+chius[oa]`, "i"),
+  ];
+  if (explicitClosedPatterns.some((rx) => rx.test(lowerAll))) {
+    return {
+      possible: false,
+      reason: `Il salone è CHIUSO di ${appDayName} (Orario sede: ${cleanHours}).`,
+    };
+  }
+
+  // Extract time range if present (e.g. "09:00 - 19:00", "9:00-19:30", "08.30 - 19.30")
+  const timeRangeMatch = lowerAll.match(
+    /\b([0-1]?\d|2[0-3])[:.]([0-5]\d)\s*(?:-|–|alle|a|\/)\s*([0-1]?\d|2[0-3])[:.]([0-5]\d)\b/
+  );
+
+  // Extract days segment (everything before the time range, or before the first colon if present)
+  let daysPart = lowerAll;
+  if (timeRangeMatch && typeof timeRangeMatch.index === "number") {
+    daysPart = lowerAll.slice(0, timeRangeMatch.index).replace(/[:\-–,\s]+$/, "").trim();
+  } else if (cleanHours.includes(":")) {
+    daysPart = lowerAll.split(":")[0].trim();
+  }
+
+  // 2. Check Day of Week against daysPart
+  if (daysPart.length > 0) {
+    let dayIsOP = false;
+
+    if (daysPart.includes("ogni giorno") || daysPart.includes("tutti i giorni") || daysPart.includes("7/7")) {
+      dayIsOP = true;
+    } else {
+      // Check for range like "mar - sab", "martedi a sabato", "lun/ven"
+      const rangeMatch = daysPart.match(
+        /\b(dom|lun|mar|mer|gio|ven|sab)[a-z]*\s*(?:-|–|\/|\ba\b|\balle\b)\s*(dom|lun|mar|mer|gio|ven|sab)[a-z]*\b/
+      );
+      if (rangeMatch) {
+        const startIdx = DAY_ABBRS.indexOf(rangeMatch[1]);
+        const endIdx = DAY_ABBRS.indexOf(rangeMatch[2]);
+        if (startIdx !== -1 && endIdx !== -1) {
+          if (startIdx <= endIdx) {
+            dayIsOP = dayIndex >= startIdx && dayIndex <= endIdx;
+          } else {
+            dayIsOP = dayIndex >= startIdx || dayIndex <= endIdx;
+          }
         } else {
-          dayIsOP = dayIndex >= startIdx || dayIndex <= endIdx;
+          dayIsOP = true;
         }
       } else {
-        dayIsOP = true;
+        // Check comma/space separated day tokens
+        const mentionedDays = DAY_ABBRS.filter((abbr) =>
+          new RegExp(`\\b${abbr}[a-z]*\\b`).test(daysPart)
+        );
+        if (mentionedDays.length > 0) {
+          dayIsOP = mentionedDays.includes(appDayShort);
+        } else {
+          // If no day names are mentioned in daysPart (e.g. only hours "09:00 - 19:00"), default closed on Sunday
+          dayIsOP = dayIndex !== 0;
+        }
       }
-    } else {
-      dayIsOP = true;
     }
-  } else {
-    // Comma-separated list of short abbreviations (e.g. "lun, mar, ven")
-    const tokens = daysLower.split(/[\s,]+/).map(t => t.trim());
-    dayIsOP = tokens.some(tok => tok.startsWith(appDayShort) || appDayShort.startsWith(tok));
-  }
-  
-  if (!dayIsOP) {
-    return { 
-      possible: false, 
-      reason: `La Sede è chiusa il giorno di ${appDayName} (Giorni attivi: ${daysPart}).` 
+
+    if (!dayIsOP) {
+      return {
+        possible: false,
+        reason: `Il negozio è CHIUSO di ${appDayName} (${dParts[2]}/${dParts[1]}/${dParts[0]}) — Orari sede: ${cleanHours}.`,
+      };
+    }
+  } else if (dayIndex === 0) {
+    // Only time range was configured (e.g. "09:00 - 19:00") and requested day is Sunday
+    return {
+      possible: false,
+      reason: `Il negozio è CHIUSO di ${appDayName} (${dParts[2]}/${dParts[1]}/${dParts[0]}) — Orari sede: ${cleanHours}.`,
     };
   }
-  
-  // 2. Check operational hours
-  const times = timePart.split("-");
-  if (times.length !== 2) return { possible: true };
-  
-  const start = times[0].trim();
-  const end = times[1].trim();
-  
-  const matchesStart = start.match(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/);
-  const matchesEnd = end.match(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/);
-  const matchesInput = appointmentTimeStr.match(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/);
-  
-  if (!matchesStart || !matchesEnd || !matchesInput) return { possible: true };
-  
-  const inside = appointmentTimeStr >= start && appointmentTimeStr <= end;
-  if (!inside) {
-    return { 
-      possible: false, 
-      reason: `L'orario richiesto (${appointmentTimeStr}) è fuori dalla fascia operativa del salone (${start} - ${end}).` 
-    };
+
+  // 3. Check operational time window (padded to HH:MM)
+  if (timeRangeMatch && appointmentTimeStr) {
+    const inMatch = appointmentTimeStr.trim().match(/^([0-1]?\d|2[0-3])[:.]([0-5]\d)$/);
+    if (inMatch) {
+      const startMinutes = parseInt(timeRangeMatch[1], 10) * 60 + parseInt(timeRangeMatch[2], 10);
+      const endMinutes = parseInt(timeRangeMatch[3], 10) * 60 + parseInt(timeRangeMatch[4], 10);
+      const reqMinutes = parseInt(inMatch[1], 10) * 60 + parseInt(inMatch[2], 10);
+
+      const startFormatted = `${String(timeRangeMatch[1]).padStart(2, "0")}:${timeRangeMatch[2]}`;
+      const endFormatted = `${String(timeRangeMatch[3]).padStart(2, "0")}:${timeRangeMatch[4]}`;
+
+      if (reqMinutes < startMinutes || reqMinutes > endMinutes) {
+        return {
+          possible: false,
+          reason: `Il negozio alle ${appointmentTimeStr} è CHIUSO (Orario di apertura della sede: ${startFormatted} - ${endFormatted}).`,
+        };
+      }
+    }
   }
-  
+
   return { possible: true };
 }
 
@@ -123,6 +179,7 @@ interface BookingModalProps {
   initialTime?: string;
   initialStaffName?: string;
   initialSalonId?: string;
+  onSwitchToVoice?: () => void;
 }
 
 export default function BookingModal({ 
@@ -131,10 +188,11 @@ export default function BookingModal({
   initialDate,
   initialTime,
   initialStaffName,
-  initialSalonId
+  initialSalonId,
+  onSwitchToVoice
 }: BookingModalProps) {
   const { user, salons, services, customers, ownerId, userRole, userSalonIds, businessSettings } = useBusiness();
-  const isSoloPro = businessSettings?.userPlan === "solo_pro";
+  const isSoloPro = !hasCustomPricesAccess(businessSettings?.userPlan);
 
   // Form Fields
   const [salonId, setSalonId] = useState("");
@@ -565,17 +623,30 @@ export default function BookingModal({
       {/* Container Card */}
       <div className="relative bg-white border border-gray-100 w-full max-w-lg rounded-2xl shadow-xl z-10 overflow-hidden animate-fadeIn flex flex-col max-h-[85vh]">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between shrink-0">
-          <h3 className="font-serif text-xl font-bold text-[#1a2035] flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-[#1a3a8f]" />
-            Nuovo Appuntamento in Agenda
+        <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between gap-2 shrink-0">
+          <h3 className="font-serif text-lg sm:text-xl font-bold text-[#1a2035] flex items-center gap-2 min-w-0 truncate">
+            <Sparkles className="w-5 h-5 text-[#1a3a8f] shrink-0" />
+            <span className="truncate">Nuovo Appuntamento in Agenda</span>
           </h3>
-          <button 
-            onClick={onClose}
-            className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-gray-100 transition-all cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onSwitchToVoice && (
+              <button
+                type="button"
+                onClick={onSwitchToVoice}
+                title="Detta l'appuntamento a voce"
+                className="px-2.5 py-1.5 rounded-xl bg-[#eef2ff] hover:bg-indigo-100 border border-[#1a3a8f]/20 text-[#1a3a8f] text-[11px] font-bold flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+              >
+                <Mic className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Detta a voce</span>
+              </button>
+            )}
+            <button 
+              onClick={onClose}
+              className="p-1 text-gray-400 hover:text-gray-600 rounded-lg hover:bg-gray-100 transition-all cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Error Callout */}

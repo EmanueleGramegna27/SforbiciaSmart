@@ -1,19 +1,18 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useBusiness } from "../context/BusinessContext";
-import { collection, query, where, onSnapshot } from "firebase/firestore";
+import { collection, query, where, onSnapshot, addDoc } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
-import PremiumGate from "./PremiumGate";
+import { hasCommissionsAccess } from "../lib/plans";
+import { detectIsMobileApp } from "../lib/platform";
+import { exportWorkbookFile } from "../lib/fileExport";
 import { 
   Percent, 
   TrendingUp, 
-  User, 
   Scissors, 
   Package, 
   Calendar, 
   ChevronDown, 
   ChevronUp, 
-  DollarSign, 
-  AlertCircle, 
   Loader2,
   Building2,
   Users,
@@ -21,10 +20,10 @@ import {
   FileSpreadsheet,
   Download,
   Search,
-  Sparkles,
+  Lock,
+  ArrowRight,
   X
 } from "lucide-react";
-import * as XLSX from "xlsx";
 import { Appointment, TeamMember } from "../types";
 
 interface CollaboratorMonthlySummary {
@@ -64,6 +63,7 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
   const [productSales, setProductSales] = useState<any[]>([]);
   const [team, setTeam] = useState<TeamMember[]>([]);
   const [loading, setLoading] = useState(true);
+  const [monthlyReportCount, setMonthlyReportCount] = useState<number>(0);
   
   // Date selection: Default to current year and month (YYYY-MM)
   const currentYYYYMM = () => {
@@ -77,9 +77,35 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
   const [showGuide, setShowGuide] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
 
-  // Export to XLSX
-  const handleExportCommissionsXLSX = () => {
-    if (monthlyData.length === 0) return;
+  const canUseCommissions = hasCommissionsAccess(businessSettings?.userPlan);
+  const isNativeApp = detectIsMobileApp();
+
+  useEffect(() => {
+    if (!ownerId || !canUseCommissions) return;
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+    const q = query(
+      collection(db, "reports_history"),
+      where("ownerId", "==", ownerId),
+      where("createdAt", ">=", startOfMonth)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const sectionCount = snap.docs.filter((d) => {
+          const data = d.data();
+          return data.reportType === "commissions_list" || data.type === "commissions_export";
+        }).length;
+        setMonthlyReportCount(sectionCount);
+      },
+      (err) => console.error("Error reading reports history:", err)
+    );
+    return () => unsub();
+  }, [ownerId, canUseCommissions]);
+
+  // Export to XLSX (unlimited on Pro/Elite)
+  const handleExportCommissionsXLSX = async () => {
+    if (!canUseCommissions || monthlyData.length === 0) return;
 
     const rows: any[] = [];
     monthlyData.forEach((staff) => {
@@ -127,10 +153,25 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
       });
     });
 
+    const XLSX = await import("xlsx");
     const worksheet = XLSX.utils.json_to_sheet(rows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Provvigioni");
-    XLSX.writeFile(workbook, `Provvigioni_${selectedMonth}.xlsx`);
+    await exportWorkbookFile(XLSX, workbook, `Provvigioni_${selectedMonth}.xlsx`);
+
+    if (ownerId) {
+      try {
+        await addDoc(collection(db, "reports_history"), {
+          ownerId,
+          reportType: "commissions_list",
+          type: "commissions_export",
+          month: selectedMonth,
+          createdAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.warn("Could not log report export:", err);
+      }
+    }
   };
 
   // Subscribe to Team
@@ -417,6 +458,75 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
     return `${monthNames[monthIndex]} ${year}`;
   };
 
+  if (!canUseCommissions) {
+    return (
+      <div className="space-y-6 animate-pageFade max-w-5xl mx-auto pb-12" id="commissions-screen">
+        <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-10 shadow-2xs space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+            <div className="space-y-2 max-w-2xl">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200/80 text-xs font-bold">
+                <Lock className="w-3.5 h-3.5" />
+                Funzione inclusa nei piani Pro ed Elite AI
+              </span>
+              <h2 className="text-2xl sm:text-3xl font-bold text-[#1a2035] tracking-tight">
+                Provvigioni Automatiche Collaboratori
+              </h2>
+              <p className="text-sm text-slate-600 leading-relaxed">
+                Imposta le percentuali di guadagno su trattamenti e rivendita prodotti: ad ogni chiusura cassa SforbiciaSmart calcola in automatico il maturato mensile di ogni collaboratore, con divisione automatica sui lavori in coppia ed export Excel pronti per il commercialista.
+              </p>
+            </div>
+            {!isNativeApp && userRole === "owner" && setCurrentTab && (
+              <button
+                type="button"
+                onClick={() => setCurrentTab("account_info")}
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-2xl bg-[#1a3a8f] hover:bg-[#132c6e] text-white text-xs font-bold shadow-sm transition-all cursor-pointer shrink-0"
+              >
+                <span>Passa al Piano Pro</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/70 p-4 space-y-1.5">
+              <div className="w-9 h-9 rounded-xl bg-[#eef2ff] text-[#1a3a8f] flex items-center justify-center">
+                <Scissors className="w-4 h-4" />
+              </div>
+              <h3 className="text-sm font-bold text-[#1a2035]">Quota Servizi</h3>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Percentuale personalizzata per singolo servizio di listino, accreditata al check-out.
+              </p>
+            </div>
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/70 p-4 space-y-1.5">
+              <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center">
+                <Package className="w-4 h-4" />
+              </div>
+              <h3 className="text-sm font-bold text-[#1a2035]">Incentivi Rivendita</h3>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Calcolo immediato delle provvigioni sui prodotti venduti al banco per motivare il team.
+              </p>
+            </div>
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/70 p-4 space-y-1.5">
+              <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center">
+                <FileSpreadsheet className="w-4 h-4" />
+              </div>
+              <h3 className="text-sm font-bold text-[#1a2035]">Export Excel Illimitati</h3>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Scarica il dettaglio mese per mese di ogni collaboratore con un solo clic.
+              </p>
+            </div>
+          </div>
+
+          {isNativeApp && (
+            <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200/80 rounded-2xl p-3.5">
+              Questa funzionalità è inclusa nei profili Pro ed Elite AI e non è attiva sull&apos;account corrente.
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (loading) {
     return (
       <div className="flex flex-col items-center justify-center py-20 gap-3">
@@ -425,16 +535,6 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
           Calcolo provvigioni in corso...
         </span>
       </div>
-    );
-  }
-
-  if (businessSettings?.userPlan === "solo_pro") {
-    return (
-      <PremiumGate 
-        featureName="Percentuali e Provvigioni" 
-        description="Il calcolo, la gestione e lo storico delle provvigioni e delle percentuali per i collaboratori sono disponibili a partire dal piano Premium Network."
-        setCurrentTab={setCurrentTab}
-      />
     );
   }
 
@@ -460,6 +560,17 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
 
         {/* Action Controls Header in stile Apple */}
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Dynamic Monthly Report Indicator */}
+          <div className="px-3.5 py-2 rounded-2xl border flex items-center gap-2.5 shadow-2xs font-medium bg-[#eef2ff]/80 border-[#1a3a8f]/15 text-[#1a3a8f]">
+            <FileSpreadsheet className="w-3.5 h-3.5 text-[#1a3a8f]" />
+            <div className="text-left leading-tight">
+              <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">Report Provvigioni</span>
+              <span className="text-[11px] font-semibold">
+                {monthlyReportCount} / ∞ <span className="text-[9px] font-normal text-emerald-600">(Illimitati)</span>
+              </span>
+            </div>
+          </div>
+
           {/* Pulsante "Come Funziona" */}
           <button
             type="button"
@@ -682,7 +793,7 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-slate-100">
+          <div className="divide-y divide-slate-100 max-h-[620px] overflow-y-auto custom-sidebar-scroll">
             {filteredMonthlyData.map((staff) => {
               const isExpanded = expandedStaff === staff.staffName;
               return (
@@ -745,10 +856,10 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
                         {staff.servicesDetail.length === 0 ? (
                           <p className="text-xs text-slate-400 font-medium bg-white p-3.5 rounded-2xl border border-slate-200/70">Nessun trattamento eseguito nel mese.</p>
                         ) : (
-                          <div className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden shadow-2xs">
-                            <table className="w-full text-left text-xs border-collapse">
-                              <thead>
-                                <tr className="bg-slate-50/80 border-b border-slate-200/80 font-semibold text-slate-500 text-[11px] uppercase tracking-wider">
+                          <div className="bg-white rounded-2xl border border-slate-200/80 overflow-x-auto overflow-y-auto max-h-[320px] custom-sidebar-scroll shadow-2xs">
+                            <table className="w-full text-left text-xs border-collapse min-w-[540px]">
+                              <thead className="sticky top-0 z-10 bg-slate-50 shadow-[0_1px_0_0_rgba(226,232,240,0.8)]">
+                                <tr className="bg-slate-50 border-b border-slate-200/80 font-semibold text-slate-500 text-[11px] uppercase tracking-wider">
                                   <th className="py-3 px-4">Data</th>
                                   <th className="py-3 px-4">Cliente</th>
                                   <th className="py-3 px-4">Servizio</th>
@@ -787,10 +898,10 @@ export default function CommissionsScreen({ setCurrentTab }: CommissionsScreenPr
                         {staff.productsDetail.length === 0 ? (
                           <p className="text-xs text-slate-400 font-medium bg-white p-3.5 rounded-2xl border border-slate-200/70">Nessun prodotto venduto nel mese.</p>
                         ) : (
-                          <div className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden shadow-2xs">
-                            <table className="w-full text-left text-xs border-collapse">
-                              <thead>
-                                <tr className="bg-slate-50/80 border-b border-slate-200/80 font-semibold text-slate-500 text-[11px] uppercase tracking-wider">
+                          <div className="bg-white rounded-2xl border border-slate-200/80 overflow-x-auto overflow-y-auto max-h-[320px] custom-sidebar-scroll shadow-2xs">
+                            <table className="w-full text-left text-xs border-collapse min-w-[560px]">
+                              <thead className="sticky top-0 z-10 bg-slate-50 shadow-[0_1px_0_0_rgba(226,232,240,0.8)]">
+                                <tr className="bg-slate-50 border-b border-slate-200/80 font-semibold text-slate-500 text-[11px] uppercase tracking-wider">
                                   <th className="py-3 px-4">Data</th>
                                   <th className="py-3 px-4">Cliente</th>
                                   <th className="py-3 px-4">Prodotto</th>

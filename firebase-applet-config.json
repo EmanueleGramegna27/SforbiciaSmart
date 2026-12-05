@@ -6,5 +6,7 @@
   "firestoreDatabaseId": "ai-studio-f76dbc15-f4c4-49cd-b80a-d935bbe6042d",
   "storageBucket": "fluted-cycling-tdzmz.firebasestorage.app",
   "messagingSenderId": "999892662031",
-  "measurementId": ""
+  "measurementId": "",
+  "oAuthClientId": "999892662031-la5u2ijhh269slkblgukf9cum3v6t8a3.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
 }

@@ -1,7 +1,17 @@
 import React, { useState, useMemo, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useBusiness } from "../context/BusinessContext";
-import { PLAN_LIMITS } from "../lib/plans";
+import { useNotification } from "../context/NotificationContext";
+import { useBackgroundImport } from "../context/ImportContext";
+import {
+  getPlanLimits,
+  hasBulkImportAccess,
+  hasCustomPricesAccess,
+} from "../lib/plans";
+import { detectIsMobileApp } from "../lib/platform";
+import { exportWorkbookFile } from "../lib/fileExport";
 import PremiumGate from "./PremiumGate";
+import TechnicalSheetsHistory from "./TechnicalSheetsHistory";
 import { 
   collection, 
   addDoc, 
@@ -11,7 +21,8 @@ import {
   onSnapshot, 
   query, 
   where,
-  getDocs
+  getDocs,
+  writeBatch
 } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { 
@@ -35,10 +46,16 @@ import {
   Check,
   Copy,
   Lock,
-  ArrowRight
+  ArrowRight,
+  Search,
+  Cake
 } from "lucide-react";
 import { Customer, CustomPrice } from "../types";
-import * as XLSX from "xlsx";
+import {
+  formatBirthDateItalian,
+  isBirthdayToday,
+  normalizeBirthDateInput,
+} from "../lib/emailReminders";
 
 const normalizeSalonName = (name: string): string => {
   if (!name) return "";
@@ -48,38 +65,8 @@ const normalizeSalonName = (name: string): string => {
     .replace(/[^a-z0-9]/g, ""); // Remove spaces and punctuation for strict deduplication
 };
 
-export const COUNTRY_PREFIXES = [
-  { code: "+39", label: "🇮🇹 +39" },
-  { code: "+41", label: "🇨🇭 +41" },
-  { code: "+33", label: "🇫🇷 +33" },
-  { code: "+49", label: "🇩🇪 +49" },
-  { code: "+44", label: "🇬🇧 +44" },
-  { code: "+34", label: "🇪🇸 +34" },
-  { code: "+43", label: "🇦🇹 +43" },
-  { code: "+32", label: "🇧🇪 +32" },
-  { code: "+1", label: "🇺🇸 +1" }
-];
-
-export function splitPhoneNumber(phoneStr: string): { prefix: string; number: string } {
-  const cleanPhone = (phoneStr || "").trim();
-  for (const pref of COUNTRY_PREFIXES) {
-    if (cleanPhone.startsWith(pref.code)) {
-      const remaining = cleanPhone.substring(pref.code.length).replace(/[^0-9]/g, "");
-      return { prefix: pref.code, number: remaining };
-    }
-  }
-  if (cleanPhone.startsWith("0039")) {
-    return { prefix: "+39", number: cleanPhone.substring(4).replace(/[^0-9]/g, "") };
-  }
-  if (cleanPhone.startsWith("+")) {
-    const match = cleanPhone.match(/^\+(\d{1,4})/);
-    if (match) {
-      const foundPref = "+" + match[1];
-      return { prefix: foundPref, number: cleanPhone.substring(foundPref.length).replace(/[^0-9]/g, "") };
-    }
-  }
-  return { prefix: "+39", number: cleanPhone.replace(/[^0-9]/g, "") };
-}
+import { COUNTRY_PREFIXES, splitPhoneNumber } from "../lib/validation";
+export { COUNTRY_PREFIXES, splitPhoneNumber };
 
 
 
@@ -88,7 +75,11 @@ interface CustomersScreenProps {
 }
 
 export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps = {}) {
-  const { user, salons, services, customers, loading, ownerId, businessSettings } = useBusiness();
+  const { user, salons, services, customers, loading, ownerId, userRole, receptionistPermissions, businessSettings } = useBusiness();
+  const isOperator = userRole === "operator";
+  const canExportCustomers = !isOperator && (userRole === "owner" || receptionistPermissions.canExportExcel);
+  const { showSuccess, showWarning, showError } = useNotification();
+  const { isImporting, startImport } = useBackgroundImport();
 
   // Accordion open states per salonId
   const [openAccordionIds, setOpenAccordionIds] = useState<Record<string, boolean>>({});
@@ -128,6 +119,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
   const [custPhonePrefix, setCustPhonePrefix] = useState("+39");
   const [custPhoneBody, setCustPhoneBody] = useState("");
   const [custEmail, setCustEmail] = useState("");
+  const [custBirthDate, setCustBirthDate] = useState("");
   const [custSalonId, setCustSalonId] = useState("");
   const [custNotes, setCustNotes] = useState("");
   const [savingCust, setSavingCust] = useState(false);
@@ -139,13 +131,16 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
   const [customPriceValue, setCustomPriceValue] = useState("");
   const [savingCustomPrice, setSavingCustomPrice] = useState(false);
 
-  // Dynamic monthly report tracking states
+  const isNativeApp = detectIsMobileApp();
+  const planLimit = getPlanLimits(businessSettings?.userPlan).maxReportsPerMonth;
+
+  // Dynamic monthly report tracking states (PER SECTION: customers_list)
   const [monthlyReportCount, setMonthlyReportCount] = useState<number>(0);
   const [loadingReportCount, setLoadingReportCount] = useState<boolean>(true);
 
-  // Subscribe to report history for current calendar month
+  // Subscribe to report history for current calendar month (filtered to customers_list)
   useEffect(() => {
-    if (!ownerId) {
+    if (!ownerId || isOperator) {
       setLoadingReportCount(false);
       return;
     }
@@ -162,7 +157,11 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     const unsub = onSnapshot(
       q,
       (snapshot) => {
-        setMonthlyReportCount(snapshot.size);
+        const sectionCount = snapshot.docs.filter((d) => {
+          const data = d.data();
+          return data.reportType === "customers_list" || data.type === "excel_customers";
+        }).length;
+        setMonthlyReportCount(sectionCount);
         setLoadingReportCount(false);
       },
       (error) => {
@@ -172,7 +171,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     );
 
     return () => unsub();
-  }, [ownerId]);
+  }, [ownerId, isOperator]);
 
   // Initial setup of Accordions
   useEffect(() => {
@@ -185,9 +184,12 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     }
   }, [salons]);
 
-  // Read custom prices for current owner
+  // Read custom prices for current owner (skipped for operator)
   useEffect(() => {
-    if (!ownerId) return;
+    if (!ownerId || isOperator) {
+      setCustomPrices([]);
+      return;
+    }
     const unsub = onSnapshot(
       query(collection(db, "custom_prices"), where("ownerId", "==", ownerId)),
       (snapshot) => {
@@ -199,7 +201,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
       }
     );
     return () => unsub();
-  }, [ownerId]);
+  }, [ownerId, isOperator]);
 
   // Salon map lookup representation
   const salonsMap = useMemo(() => {
@@ -210,7 +212,28 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     return map;
   }, [salons]);
 
-  // Group customers by salon ID
+  // Search filter query state
+  const [searchQuery, setSearchQuery] = useState("");
+
+  // Group customers by salon ID, applying search query filter across allowed fields
+  const normalizedSearch = useMemo(() => searchQuery.trim().toLowerCase(), [searchQuery]);
+
+  const filteredCustomers = useMemo(() => {
+    if (!normalizedSearch) return customers;
+    return customers.filter((c) => {
+      const matchName = (c.name || "").toLowerCase().includes(normalizedSearch);
+      const matchNotes = (c.notes || "").toLowerCase().includes(normalizedSearch);
+      const matchSalon = (salonsMap[c.salonId] || "").toLowerCase().includes(normalizedSearch);
+      if (isOperator) {
+        return matchName || matchNotes || matchSalon;
+      }
+      const matchPhone = (c.phone || "").replace(/\s+/g, "").includes(normalizedSearch.replace(/\s+/g, ""));
+      const matchEmail = (c.email || "").toLowerCase().includes(normalizedSearch);
+      return matchName || matchPhone || matchEmail || matchNotes || matchSalon;
+    });
+  }, [customers, normalizedSearch, salonsMap, isOperator]);
+
+  // Group filtered customers by salon ID
   const groupedCustomers = useMemo(() => {
     const groups: Record<string, Customer[]> = {};
     // initialize empty groups
@@ -219,8 +242,8 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     });
     groups["unassociated"] = [];
 
-    if (Array.isArray(customers)) {
-      customers.forEach(c => {
+    if (Array.isArray(filteredCustomers)) {
+      filteredCustomers.forEach(c => {
         if (c.salonId && groups[c.salonId]) {
           groups[c.salonId].push(c);
         } else {
@@ -229,7 +252,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
       });
     }
     return groups;
-  }, [customers, salons]);
+  }, [filteredCustomers, salons]);
 
   // Active client object lookup
   const activeCustomer = useMemo(() => {
@@ -257,6 +280,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     setCustPhonePrefix("+39");
     setCustPhoneBody("");
     setCustEmail("");
+    setCustBirthDate("");
     setCustSalonId(salons.length > 0 ? salons[0].id : "");
     setCustNotes("");
     setErrorMsgCust("");
@@ -272,6 +296,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     setCustPhonePrefix(parsed.prefix);
     setCustPhoneBody(parsed.number);
     setCustEmail(cust.email || "");
+    setCustBirthDate(normalizeBirthDateInput(cust.birthDate) || "");
     setCustSalonId(cust.salonId || (salons.length > 0 ? salons[0].id : ""));
     setCustNotes(cust.notes || "");
     setErrorMsgCust("");
@@ -286,9 +311,23 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
       setErrorMsgCust("Il nome del cliente è obbligatorio.");
       return;
     }
-    const joinedPhone = `${custPhonePrefix}${custPhoneBody.trim()}`;
-    if (!custPhoneBody.trim()) {
+    const cleanBody = custPhoneBody.replace(/[^0-9]/g, "").trim();
+    if (!cleanBody) {
       setErrorMsgCust("Il recapito telefonico è obbligatorio.");
+      return;
+    }
+    if (salons.length === 0) {
+      setErrorMsgCust(
+        userRole === "owner"
+          ? "Crea prima almeno una sede nella sezione Sedi prima di salvare un cliente."
+          : "Nessuna sede disponibile: chiedi al Titolare di creare e assegnare almeno un salone prima di salvare clienti."
+      );
+      return;
+    }
+    const joinedPhone = `${custPhonePrefix}${cleanBody}`;
+    const effectiveSalonId = custSalonId || selectedCust?.salonId || "";
+    if (!effectiveSalonId || !salons.some((s) => s.id === effectiveSalonId)) {
+      setErrorMsgCust("Seleziona una sede valida a cui associare il cliente.");
       return;
     }
 
@@ -296,32 +335,98 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     setErrorMsgCust("");
 
     try {
+      const normalizedBirth = normalizeBirthDateInput(custBirthDate);
       const payload = {
-        name: custName.trim(),
-        phone: joinedPhone,
-        email: custEmail.trim(),
-        salonId: custSalonId,
-        notes: custNotes.trim(),
+        name: custName.trim().slice(0, 128),
+        phone: joinedPhone.slice(0, 32),
+        email: custEmail.trim().slice(0, 128),
+        birthDate: (normalizedBirth || custBirthDate.trim()).slice(0, 32),
+        salonId: effectiveSalonId,
+        notes: custNotes.trim().slice(0, 1000),
         ownerId: ownerId,
-        updatedAt: new Date()
+        updatedAt: new Date().toISOString()
       };
 
-      const savePromise = selectedCust
-        ? updateDoc(doc(db, "customers", selectedCust.id), payload)
-        : addDoc(collection(db, "customers"), {
-            ...payload,
-            createdAt: new Date()
+      if (selectedCust) {
+        await updateDoc(doc(db, "customers", selectedCust.id), payload);
+
+        // Propagate updated customerName & customerPhone across waitlist, appointments, and product_sales
+        try {
+          const oldNameLower = (selectedCust.name || "").trim().toLowerCase();
+          const oldPhoneDigits = (selectedCust.phone || "").replace(/\D/g, "");
+
+          const [waitlistSnap, apptsSnap, salesSnap] = await Promise.all([
+            getDocs(query(collection(db, "waitlist"), where("ownerId", "==", ownerId))),
+            getDocs(query(collection(db, "appointments"), where("ownerId", "==", ownerId))),
+            getDocs(query(collection(db, "product_sales"), where("ownerId", "==", ownerId)))
+          ]);
+
+          const batch = writeBatch(db);
+          let batchCount = 0;
+
+          const isMatchingRecord = (data: any) => {
+            if (data.customerId === selectedCust.id) return true;
+            // Match manual/legacy entries for same salon by previous name or phone
+            const recNameLower = (data.customerName || "").trim().toLowerCase();
+            const recPhoneDigits = (data.customerPhone || "").replace(/\D/g, "");
+            if (oldNameLower && recNameLower === oldNameLower) return true;
+            if (oldPhoneDigits && oldPhoneDigits.length >= 8 && recPhoneDigits.endsWith(oldPhoneDigits.slice(-8))) return true;
+            return false;
+          };
+
+          waitlistSnap.docs.forEach((wDoc) => {
+            const wData = wDoc.data();
+            if (isMatchingRecord(wData)) {
+              batch.update(wDoc.ref, {
+                customerId: selectedCust.id,
+                customerName: payload.name,
+                customerPhone: payload.phone,
+              });
+              batchCount++;
+            }
           });
 
-      // Se siamo offline, o se la rete impiega più di 800ms,
-      // chiudiamo il modal e lasciamo che la cache locale di Firestore aggiorni la UI.
-      const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 800));
-      await Promise.race([savePromise, timeoutPromise]);
+          apptsSnap.docs.forEach((aDoc) => {
+            const aData = aDoc.data();
+            if (isMatchingRecord(aData)) {
+              batch.update(aDoc.ref, {
+                customerId: selectedCust.id,
+                customerName: payload.name,
+                customerPhone: payload.phone,
+              });
+              batchCount++;
+            }
+          });
+
+          salesSnap.docs.forEach((sDoc) => {
+            const sData = sDoc.data();
+            if (sData.customerId === selectedCust.id || (oldNameLower && (sData.customerName || "").trim().toLowerCase() === oldNameLower)) {
+              batch.update(sDoc.ref, {
+                customerId: selectedCust.id,
+                customerName: payload.name,
+              });
+              batchCount++;
+            }
+          });
+
+          if (batchCount > 0) {
+            await batch.commit();
+          }
+        } catch (syncErr) {
+          console.warn("Cascade customer update warning (non-fatal):", syncErr);
+        }
+      } else {
+        await addDoc(collection(db, "customers"), {
+          ...payload,
+          createdAt: new Date().toISOString()
+        });
+      }
+
       setCustModalOpen(false);
     } catch (err: any) {
       console.error("Error saving customer", err);
+      setErrorMsgCust("Errore nel salvataggio dei dati anagrafici. Riprova.");
       handleFirestoreError(err, selectedCust ? OperationType.UPDATE : OperationType.CREATE, "customers");
-      setErrorMsgCust("Errore nel salvataggio dei dati anagrafici.");
     } finally {
       setSavingCust(false);
     }
@@ -335,7 +440,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
 
   // Execute the actual customer deletion
   const executeDeleteCust = async () => {
-    if (!custToDelete) return;
+    if (!custToDelete || isOperator) return;
     setDeletingCust(true);
     try {
       await deleteDoc(doc(db, "customers", custToDelete.id));
@@ -346,6 +451,27 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
       const pricesToDelete = customPrices.filter(p => p.customerId === custToDelete.id);
       for (const cp of pricesToDelete) {
         await deleteDoc(doc(db, "custom_prices", cp.id));
+      }
+      // Cascade-delete customer's technical sheets history so no orphans remain
+      if (ownerId) {
+        try {
+          const sheetsSnap = await getDocs(
+            query(
+              collection(db, "technical_sheets"),
+              where("ownerId", "==", ownerId),
+              where("customerId", "==", custToDelete.id)
+            )
+          );
+          if (!sheetsSnap.empty) {
+            for (let i = 0; i < sheetsSnap.docs.length; i += 400) {
+              const batch = writeBatch(db);
+              sheetsSnap.docs.slice(i, i + 400).forEach((sDoc) => batch.delete(sDoc.ref));
+              await batch.commit();
+            }
+          }
+        } catch (sheetsErr) {
+          console.warn("Cascade delete technical_sheets warning (non-fatal):", sheetsErr);
+        }
       }
       setCustToDelete(null);
     } catch (err: any) {
@@ -362,12 +488,12 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
     if (!user || !activeCustDetailsId) return;
 
     if (!customPriceServiceId) {
-      alert("Seleziona un servizio valido.");
+      showWarning("Seleziona un servizio valido.");
       return;
     }
     const val = parseFloat(customPriceValue);
     if (isNaN(val) || val <= 0) {
-      alert("Inserisci un prezzo speciale valido.");
+      showWarning("Inserisci un prezzo speciale valido.");
       return;
     }
 
@@ -456,14 +582,26 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
   // EXCEL EXPORT
   const handleExportXLSX = async () => {
     if (!ownerId) return;
+    if (!canExportCustomers) {
+      showWarning(
+        "L'esportazione Excel dell'anagrafica clienti non è abilitata per il tuo account. Chiedi al titolare di attivarla nella scheda Team.",
+        "Esportazione disabilitata"
+      );
+      return;
+    }
 
     try {
-      // 1. Gating check based on current plan limits
-      const planKey = businessSettings?.userPlan || "network";
-      const limit = PLAN_LIMITS[planKey]?.maxReportsPerMonth ?? Infinity;
+      // 1. Gating check based on current plan limits (per section: customers_list)
+      const limit = getPlanLimits(businessSettings?.userPlan).maxReportsPerMonth;
       
       if (limit !== Infinity && monthlyReportCount >= limit) {
-        alert(`Spiacenti! Il tuo piano attuale (${PLAN_LIMITS[planKey]?.name || planKey}) consente un massimo di ${limit} report Excel al mese.\n\nHai già effettuato ${monthlyReportCount} esportazioni questo mese.\n\nAggiorna il tuo abbonamento nel tuo Profilo (scheda Abbonamento) per sbloccare esportazioni illimitate!`);
+        const msg = userRole === "owner"
+          ? isNativeApp
+            ? `Hai già utilizzato il report Excel mensile (${limit}/mese) per la sezione Clienti. Le esportazioni illimitate sono incluse nei profili Pro ed Elite AI.`
+            : `Hai raggiunto il limite di ${limit} report Excel al mese per la sezione Clienti nel piano Gratis. Passa a Pro o Elite AI dal tuo Profilo per esportazioni illimitate!`
+          : `Il salone ha raggiunto il limite di ${limit} report Excel al mese per la sezione Clienti nel piano Gratis. Chiedi al titolare di passare al piano Pro o Elite AI.`;
+        setErrorMsgCust(msg);
+        showWarning(msg, "Limite mensile report Clienti");
         return;
       }
 
@@ -475,10 +613,12 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
         "Nome": c.name,
         "Telefono": c.phone,
         "Email": c.email || "",
+        "Data di Nascita": c.birthDate || "",
         "Sede Associata": salonsMap[c.salonId] || "Tutti / Nessuna",
         "Note Tecniche": c.notes || ""
       }));
 
+      const XLSX = await import("xlsx");
       const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Clienti");
@@ -488,35 +628,38 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
         { wch: 25 }, // Nome
         { wch: 20 }, // Telefono
         { wch: 30 }, // Email
+        { wch: 16 }, // Data di Nascita
         { wch: 25 }, // Sede Associata
         { wch: 45 }  // Note Tecniche
       ];
 
       // File name reflecting whether it's full or filtered
       const suffix = activeSelection.length > 0 ? `Selezionati_${activeSelection.length}` : "Tutti";
-      XLSX.writeFile(wb, `SforbiciaSmart_Clienti_${suffix}_${new Date().toISOString().slice(0,10)}.xlsx`);
+      await exportWorkbookFile(XLSX, wb, `SforbiciaSmart_Clienti_${suffix}_${new Date().toISOString().slice(0,10)}.xlsx`);
 
-      // 3. Log the export in reports_history to increment count
+      // 3. Log the export in reports_history to increment section count
       await addDoc(collection(db, "reports_history"), {
         ownerId,
+        reportType: "customers_list",
         type: "excel_customers",
         createdAt: new Date().toISOString()
       });
 
     } catch (err) {
       console.error("Export failure", err);
-      alert("Errore nella generazione del foglio Excel o nella verifica dei limiti di abbonamento.");
+      showError("Errore nella generazione del foglio Excel o nella verifica dei limiti di abbonamento.");
     }
   };
 
   // EXCEL DOWNLOAD EMPTY TEMPLATE
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     try {
       const rows = [
         {
           "Nome": "Alessia Romano",
           "Telefono": "+39 347 1122334",
           "Email": "alessia.romano@example.com",
+          "Data di Nascita": "1992-05-14",
           "Sede Associata": "Sede Centrale",
           "Note Tecniche": "Colore 7.3 caldo (riflessi dorati), tempo di posa 35min, shampoo barriera"
         },
@@ -524,6 +667,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
           "Nome": "Gianluca Russo",
           "Telefono": "+39 333 9988776",
           "Email": "gianluca.russo@example.com",
+          "Data di Nascita": "1988-11-03",
           "Sede Associata": "Sede Catania",
           "Note Tecniche": "Taglio sfumato medio, cera opaca, cute secca"
         },
@@ -531,11 +675,13 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
           "Nome": "Cristina Esposito",
           "Telefono": "+39 328 5544332",
           "Email": "cristina.esposito@example.com",
+          "Data di Nascita": "1995-02-22",
           "Sede Associata": "Sede Centrale",
           "Note Tecniche": "Schiariture balayage platino, trattamento ricostruttivo alla cheratina"
         }
       ];
 
+      const XLSX = await import("xlsx");
       const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "Modello Clienti");
@@ -545,168 +691,24 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
         { wch: 25 }, // Nome
         { wch: 20 }, // Telefono
         { wch: 30 }, // Email
+        { wch: 16 }, // Data di Nascita
         { wch: 25 }, // Sede Associata
         { wch: 45 }  // Note Tecniche
       ];
 
-      XLSX.writeFile(wb, "Template_Importazione_Clienti.xlsx");
+      await exportWorkbookFile(XLSX, wb, "Template_Importazione_Clienti.xlsx");
     } catch (err) {
       console.error("Template download failure", err);
-      alert("Errore nella generazione del template XLSX.");
+      showError("Errore nella generazione del template XLSX.");
     }
   };
 
-  // EXCEL IMPORT
+  // EXCEL IMPORT (delegato al sistema sicuro in background con deduplicazione/upsert)
   const handleImportXLSX = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !user) return;
-
-    const reader = new FileReader();
-    reader.onload = async (evt) => {
-      try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: "binary" });
-        const wsName = wb.SheetNames[0];
-        const ws = wb.Sheets[wsName];
-        
-        // Parse JSON
-        const rawJson = XLSX.utils.sheet_to_json(ws);
-        if (rawJson.length === 0) {
-          alert("L'Excel importato appare vuoto.");
-          return;
-        }
-
-        let importCount = 0;
-        let activeSalons = [...salons];
-        const skippedSalonNames = new Set<string>();
-
-        const planKey = businessSettings?.userPlan || "network";
-        const limit = PLAN_LIMITS[planKey]?.maxSalons || 6;
-
-        for (let i = 0; i < rawJson.length; i++) {
-          const row = rawJson[i] as any;
-          const nomeClean = row["Nome"] || row["name"] || row["Nome Cliente"];
-          if (!nomeClean || !String(nomeClean).trim()) continue;
-          
-          const phoneClean = row["Telefono"] || row["phone"] || row["Cellulare"] || "0000000";
-          const emailClean = row["Email"] || row["email"] || "";
-          const noteClean = row["Note Tecniche"] || row["notes"] || row["Note"] || "";
-          
-          // Try matching salon ID
-          const parsedSedeName = row["Sede Associata"] || row["Sede"] || row["salon"];
-          let mappedSalonId = "";
-          
-          if (parsedSedeName && String(parsedSedeName).trim()) {
-            const cleanedSedeName = String(parsedSedeName).trim();
-            const lowerSede = cleanedSedeName.toLowerCase();
-            
-            // Deduplicate placeholder / empty salons representing no salon assignment
-            const isPlaceholderSede = 
-              lowerSede === "tutti / nessuna" || 
-              lowerSede === "tutti/nessuna" || 
-              lowerSede === "tutti" || 
-              lowerSede === "nessuna" ||
-              lowerSede === "nessuna sede" ||
-              lowerSede === "tutti i saloni";
-
-            if (!isPlaceholderSede) {
-              const normalizedInput = normalizeSalonName(cleanedSedeName);
-              
-              // Try to find matching salon (exact normalized match first to prevent duplicates!)
-              let foundSalon = activeSalons.find(s => 
-                normalizeSalonName(s.name || "") === normalizedInput
-              );
-              
-              if (!foundSalon && normalizedInput.length >= 3) {
-                // Try finding with moderate includes under normalization
-                foundSalon = activeSalons.find(s => {
-                  const normName = normalizeSalonName(s.name || "");
-                  return normName.includes(normalizedInput) || normalizedInput.includes(normName);
-                });
-              }
-
-              if (!foundSalon) {
-                if (activeSalons.length < limit) {
-                  const finalSedeName = cleanedSedeName.slice(0, 128);
-                  const newSalonPayload = {
-                    name: finalSedeName,
-                    address: "",
-                    phone: "",
-                    hours: "Lunedì, Martedì, Mercoledì, Giovedì, Venerdì, Sabato: 09:00 - 19:00",
-                    ownerId: ownerId,
-                    createdAt: new Date(),
-                    updatedAt: new Date()
-                  };
-                  
-                  let docRef;
-                  try {
-                    docRef = await addDoc(collection(db, "salons"), newSalonPayload);
-                  } catch (salonErr) {
-                    console.error(`Error auto-creating salon "${finalSedeName}" for row #${i + 1}:`, salonErr);
-                    handleFirestoreError(salonErr, OperationType.CREATE, "salons");
-                  }
-
-                  if (docRef) {
-                    const newlyCreatedSalon = {
-                      id: docRef.id,
-                      ...newSalonPayload
-                    };
-                    activeSalons.push(newlyCreatedSalon);
-                    foundSalon = newlyCreatedSalon;
-                  }
-                } else {
-                  skippedSalonNames.add(cleanedSedeName);
-                }
-              }
-
-              if (foundSalon) {
-                mappedSalonId = foundSalon.id;
-              }
-            }
-          }
-
-          if (!mappedSalonId) {
-            mappedSalonId = activeSalons[0]?.id || "";
-          }
-
-           // Create customer payload matching what is validated in firestore.rules
-          const newCustomerPayload = {
-            name: String(nomeClean).trim().slice(0, 128),
-            phone: String(phoneClean).trim().slice(0, 32),
-            email: String(emailClean).trim().slice(0, 128),
-            notes: String(noteClean).trim().slice(0, 1000),
-            salonId: mappedSalonId,
-            ownerId: ownerId,
-            updatedAt: new Date()
-          };
-
-          try {
-            await addDoc(collection(db, "customers"), {
-              ...newCustomerPayload,
-              createdAt: new Date()
-            });
-          } catch (custErr) {
-            console.error(`Error creating customer "${newCustomerPayload.name}" for row #${i + 1}:`, custErr);
-            handleFirestoreError(custErr, OperationType.CREATE, "customers");
-          }
-
-          importCount++;
-        }
-
-        let alertMessage = `Importazione completata! ${importCount} clienti aggiunti con successo.`;
-        if (skippedSalonNames.size > 0) {
-          const namesStr = Array.from(skippedSalonNames).join(", ");
-          alertMessage += `\n\nAttenzione: le seguenti sedi non sono state create perché è stato superato il limite massimo del tuo piano (${PLAN_LIMITS[planKey]?.name || planKey}): ${namesStr}.\nI relativi clienti sono stati associati alla tua prima sede o lasciati senza sede.`;
-        }
-        alert(alertMessage);
-      } catch (err: any) {
-        console.error("Importation error detail:", err);
-        alert(`Errore nell'importazione dei dati:\n${err.message || String(err)}`);
-      }
-    };
-    reader.readAsBinaryString(file);
-    // reset input element
     e.target.value = "";
+    if (!file) return;
+    startImport("customers", file);
   };
 
   if (loading) {
@@ -725,27 +727,30 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-[#1a2035]">
-            Anagrafica Clienti e Schede Tecniche
+            {isOperator ? "Clienti & Schede Tecniche" : "Anagrafica Clienti e Schede Tecniche"}
           </h1>
           <p className="text-slate-500 text-sm mt-1">
-            Visualizza e gestisci le schede dei clienti raggruppate per sede, importa listini, ed assegna prezzi speciali dedicati.
+            {isOperator
+              ? "Consulta la cronologia delle schede tecniche e registra nuove lavorazioni per i clienti delle tue sedi."
+              : "Visualizza e gestisci le schede dei clienti raggruppate per sede, importa listini, ed assegna prezzi speciali dedicati."}
           </p>
         </div>
+        {!isOperator && (
         <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-          {/* Dynamic Monthly Report Limit Indicator */}
+          {/* Dynamic Monthly Report Limit Indicator (per section: Clienti) */}
           {!loadingReportCount && (
             <div className={`px-3.5 py-2 rounded-2xl border flex items-center gap-2.5 shadow-2xs font-medium transition-all ${
-              businessSettings?.userPlan === "solo_pro" && monthlyReportCount >= 3
+              planLimit !== Infinity && monthlyReportCount >= planLimit
                 ? "bg-rose-50/80 border-rose-200 text-rose-800"
                 : "bg-[#eef2ff] border-[#1a3a8f]/15 text-[#1a3a8f]"
             }`}>
-              <FileSpreadsheet className={`w-4 h-4 shrink-0 ${businessSettings?.userPlan === "solo_pro" && monthlyReportCount >= 3 ? "text-rose-500 animate-pulse" : "text-[#1a3a8f]"}`} />
+              <FileSpreadsheet className={`w-4 h-4 shrink-0 ${planLimit !== Infinity && monthlyReportCount >= planLimit ? "text-rose-500 animate-pulse" : "text-[#1a3a8f]"}`} />
               <div className="text-left leading-tight">
-                <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">Report Mensili</span>
+                <span className="block text-[9px] font-bold uppercase tracking-wider text-slate-400">Report Clienti/Mese</span>
                 <span className="text-xs font-semibold">
-                  {businessSettings?.userPlan === "solo_pro" ? (
+                  {planLimit !== Infinity ? (
                     <span>
-                      {monthlyReportCount} / 3 <span className="text-[10px] font-normal text-slate-500">({Math.max(0, 3 - monthlyReportCount)} rimasti)</span>
+                      {monthlyReportCount} / {planLimit} <span className="text-[10px] font-normal text-slate-500">({Math.max(0, planLimit - monthlyReportCount)} rimasto)</span>
                     </span>
                   ) : (
                     <span>
@@ -757,28 +762,67 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
             </div>
           )}
 
-          {/* Export button */}
-          <button
-            onClick={handleExportXLSX}
-            disabled={customers.length === 0}
-            className="flex-1 sm:flex-none border border-slate-200/80 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.98] shadow-2xs disabled:opacity-50"
-            title={selectedCount > 0 ? `Esporta ${selectedCount} clienti selezionati in .XLSX` : "Esporta tutti i clienti in .XLSX"}
-          >
-            <Download className="w-4 h-4" />
-            {selectedCount > 0 ? `Esporta Selezionati (${selectedCount})` : "Esporta Tutti"}
-          </button>
+          {/* Export button (Owner or delegated Receptionist) */}
+          {canExportCustomers && (
+            <button
+              onClick={handleExportXLSX}
+              disabled={customers.length === 0}
+              className="flex-1 sm:flex-none border border-slate-200/80 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.98] shadow-2xs disabled:opacity-50"
+              title={selectedCount > 0 ? `Esporta ${selectedCount} clienti selezionati in .XLSX` : "Esporta tutti i clienti in .XLSX"}
+            >
+              <Download className="w-4 h-4" />
+              {selectedCount > 0 ? `Esporta Selezionati (${selectedCount})` : "Esporta Tutti"}
+            </button>
+          )}
           
-          {/* Import element */}
-          <label className="flex-1 sm:flex-none border border-slate-200/80 bg-white hover:bg-slate-50 text-slate-700 rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.98] shadow-2xs text-center">
-            <Upload className="w-4 h-4" />
-            <span>Importa Excel</span>
-            <input 
-              type="file" 
-              accept=".xlsx, .xls, .csv" 
-              className="hidden" 
-              onChange={handleImportXLSX} 
-            />
-          </label>
+          {/* Import element (Pro+) */}
+          {hasBulkImportAccess(businessSettings?.userPlan) ? (
+            <label
+              className={`flex-1 sm:flex-none border border-slate-200/80 bg-white text-slate-700 rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center justify-center gap-2 transition-all shadow-2xs text-center ${
+                isImporting
+                  ? "opacity-60 pointer-events-none cursor-not-allowed"
+                  : "hover:bg-slate-50 cursor-pointer active:scale-[0.98]"
+              }`}
+              title={isImporting ? "Importazione già in corso in background" : "Importa elenco clienti da file Excel o CSV"}
+            >
+              {isImporting ? <Loader2 className="w-4 h-4 animate-spin text-[#1a3a8f]" /> : <Upload className="w-4 h-4" />}
+              <span>{isImporting ? "Import in corso..." : "Importa Excel"}</span>
+              <input
+                type="file"
+                accept=".xlsx, .xls, .csv"
+                className="hidden"
+                disabled={isImporting}
+                onChange={handleImportXLSX}
+              />
+            </label>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                if (userRole === "owner") {
+                  showWarning(
+                    isNativeApp
+                      ? "L'importazione massiva clienti da Excel è inclusa nei profili Pro ed Elite AI."
+                      : "L'importazione massiva clienti da Excel è inclusa dal piano Pro.",
+                    "Disponibile su Piano Pro"
+                  );
+                  if (!isNativeApp) {
+                    setCurrentTab?.("account_info");
+                  }
+                } else {
+                  showWarning(
+                    "L'importazione massiva clienti da Excel è inclusa nei piani Pro ed Elite AI. Chiedi al titolare di attivarla.",
+                    "Incluso dal Piano Pro"
+                  );
+                }
+              }}
+              className="flex-1 sm:flex-none border border-amber-200/80 bg-amber-50/70 hover:bg-amber-100/70 text-amber-900 rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-[0.98] shadow-2xs text-center"
+              title="Importazione Excel massiva inclusa dal piano Pro"
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>Importa Excel (Pro)</span>
+            </button>
+          )}
 
           <button
             onClick={openCreateModal}
@@ -788,24 +832,29 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
             Nuovo Cliente
           </button>
         </div>
+        )}
       </div>
 
       {/* Alert if Monthly Report Limit is Reached */}
-      {!loadingReportCount && businessSettings?.userPlan === "solo_pro" && monthlyReportCount >= 3 && (
+      {canExportCustomers && !loadingReportCount && planLimit !== Infinity && monthlyReportCount >= planLimit && (
         <div className="bg-amber-50/90 border border-amber-200/80 text-amber-900 rounded-3xl p-4.5 flex items-start gap-3.5 shadow-2xs animate-fadeIn">
           <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-amber-800">Limite Report Mensili Raggiunto</h4>
+            <h4 className="text-xs font-bold uppercase tracking-wider text-amber-800">Report Mensile Sezione Clienti Esaurito ({monthlyReportCount}/{planLimit})</h4>
             <p className="text-xs text-amber-700 leading-relaxed">
-              Hai raggiunto il limite massimo di <strong>3 esportazioni Excel</strong> per questo mese consentite dal tuo piano <strong>Solo Pro</strong>. 
-              Per poter generare ed esportare nuovi report anagrafici, effettua l'upgrade al piano <strong>Network</strong> o <strong>Elite AI</strong>.
+              Hai utilizzato il report Excel mensile ({planLimit}/mese) della sezione <strong>Clienti</strong> incluso nel piano <strong>Gratis</strong>.{" "}
+              {userRole === "owner"
+                ? isNativeApp
+                  ? <>Le esportazioni illimitate sono incluse nei profili Pro ed Elite AI.</>
+                  : <>Per generare ed esportare report illimitati, passa al piano <strong>Pro</strong> o <strong>Elite AI</strong> dal tuo Profilo.</>
+                : <>Chiedi al titolare del salone di passare al piano <strong>Pro</strong> o <strong>Elite AI</strong> per sbloccare esportazioni illimitate.</>}
             </p>
           </div>
         </div>
       )}
 
       {/* Help block explaining customer Excel import structure */}
-      {showImportGuide && (
+      {!isOperator && showImportGuide && (
         <div className="bg-slate-50/90 border border-slate-200/80 rounded-3xl p-5 md:p-6 shadow-2xs relative animate-fadeIn overflow-hidden backdrop-blur-xs">
           <button 
             onClick={() => setShowImportGuide(false)}
@@ -876,9 +925,68 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
       {/* Main Container: Centered full-width list layout */}
       <div className="w-full max-w-4xl mx-auto space-y-4">
         
+        {/* Interactive Search Bar across all salons and customers */}
+        <div className="bg-white border border-slate-200/80 rounded-2xl p-2.5 sm:p-3 shadow-2xs">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div className="relative flex-1">
+              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                <Search className="w-4 h-4 text-[#1a3a8f]" />
+              </div>
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={
+                  isOperator
+                    ? "Cerca cliente per nome, note tecniche o sede..."
+                    : "Cerca cliente per nome, telefono, email, note o sede..."
+                }
+                className="w-full pl-10 pr-9 py-2 bg-slate-50 hover:bg-slate-100/70 focus:bg-white border border-slate-200/80 rounded-xl text-xs sm:text-sm font-medium text-[#1a2035] placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#1a3a8f]/15 focus:border-[#1a3a8f] transition-all"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="absolute inset-y-0 right-0 pr-3 flex items-center text-slate-400 hover:text-slate-600 transition-colors cursor-pointer"
+                  title="Cancella ricerca"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {/* Quick search badge counter */}
+            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 px-1 sm:px-0">
+              <span className={`text-[11px] font-bold px-2.5 py-1.5 rounded-xl border shadow-2xs whitespace-nowrap ${
+                normalizedSearch 
+                  ? "bg-[#eef2ff] border-[#1a3a8f]/15 text-[#1a3a8f]" 
+                  : "bg-slate-50 border-slate-200/80 text-slate-500"
+              }`}>
+                {normalizedSearch ? (
+                  <span>
+                    <strong>{filteredCustomers.length}</strong> su {customers.length} trovati
+                  </span>
+                ) : (
+                  <span><strong>{customers.length}</strong> clienti registrati</span>
+                )}
+              </span>
+
+              {normalizedSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="text-[11px] font-bold text-rose-600 hover:text-rose-700 underline cursor-pointer sm:hidden"
+                >
+                  Azzera
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
         {/* Bulk Selection control bar for Exporting */}
-        {customers.length > 0 && (
-          <div className="bg-slate-50/90 border border-slate-200/80 rounded-3xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs backdrop-blur-xs">
+        {!isOperator && customers.length > 0 && (
+          <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl sm:rounded-3xl p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs backdrop-blur-xs">
             <div className="flex items-center gap-2.5 text-xs font-semibold text-slate-700">
               <div className="bg-[#1a3a8f] text-white px-3 py-1 rounded-full text-[11px] font-bold shadow-2xs">
                 {selectedCount} su {customers.length} selezionati
@@ -926,7 +1034,8 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
         {/* Render regular list grouped dynamically */}
         {salons.map((salon) => {
           const list = groupedCustomers[salon.id] || [];
-          const isOpen = openAccordionIds[salon.id];
+          const isOpen = normalizedSearch ? list.length > 0 : !!openAccordionIds[salon.id];
+          if (normalizedSearch && list.length === 0) return null; // hide empty salons during search
           return (
             <div 
               key={salon.id}
@@ -935,44 +1044,46 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
               {/* Accordion Trigger Header */}
               <div
                 onClick={() => toggleAccordion(salon.id)}
-                className="w-full bg-slate-50/80 hover:bg-slate-100/70 px-6 py-4.5 flex items-center justify-between text-base font-bold text-[#1a2035] tracking-tight transition-all border-b border-slate-100 text-left cursor-pointer select-none backdrop-blur-xs"
+                className="w-full bg-slate-50/80 hover:bg-slate-100/70 px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-sm sm:text-base font-bold text-[#1a2035] tracking-tight transition-all border-b border-slate-100 text-left cursor-pointer select-none backdrop-blur-xs"
               >
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 rounded-xl bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/10 flex items-center justify-center shadow-2xs">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/10 flex items-center justify-center shadow-2xs shrink-0">
                     <Store className="w-4 h-4" />
                   </div>
-                  <span>{salon.name}</span>
-                  <span className="text-xs text-slate-500 bg-white border border-slate-200/70 rounded-full px-2.5 py-0.5 leading-none font-semibold shadow-2xs">
+                  <span className="truncate">{salon.name}</span>
+                  <span className="text-[11px] text-slate-500 bg-white border border-slate-200/70 rounded-full px-2.5 py-0.5 leading-none font-semibold shadow-2xs shrink-0">
                     {list.length} {list.length === 1 ? "cliente" : "clienti"}
                   </span>
                 </div>
-                <div className="flex items-center gap-3">
-                  {list.length > 0 && (
+                <div className="flex items-center gap-2 ml-auto">
+                  {!isOperator && list.length > 0 && (
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         handleSelectAllInSalon(salon.id);
                       }}
-                      className="text-[11px] bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/15 hover:bg-[#e0e7ff] font-bold px-3 py-1 rounded-xl transition-all active:scale-95 cursor-pointer whitespace-nowrap shadow-2xs"
+                      className="text-[11px] bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/15 hover:bg-[#e0e7ff] font-bold px-2.5 sm:px-3 py-1 rounded-xl transition-all active:scale-95 cursor-pointer whitespace-nowrap shadow-2xs"
                     >
-                      {isAllInSalonSelected(salon.id) ? "Deseleziona Negozio" : "Seleziona Tutti"}
+                      {isAllInSalonSelected(salon.id) ? "Deseleziona" : "Seleziona Tutti"}
                     </button>
                   )}
-                  {isOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                  {isOpen ? <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" /> : <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />}
                 </div>
               </div>
 
               {/* Collapsible item list */}
               {isOpen && (
-                <div className="divide-y divide-slate-100 animate-fadeIn">
+                <div className="divide-y divide-slate-100 animate-fadeIn max-h-[540px] overflow-y-auto custom-sidebar-scroll">
                   {list.length === 0 ? (
                     <div className="p-8 text-center text-xs text-slate-400 font-medium">
-                      Nessun cliente registrato a questa sede. Clicca su "Nuovo Cliente" per aggiungerne uno.
+                      {isOperator
+                        ? "Nessun cliente presente in questa sede."
+                        : "Nessun cliente registrato a questa sede. Clicca su \"Nuovo Cliente\" per aggiungerne uno."}
                     </div>
                   ) : (
                     list.map((cust) => {
-                      const count = customPrices.filter(cp => cp.customerId === cust.id).length;
+                      const count = isOperator ? 0 : customPrices.filter(cp => cp.customerId === cust.id).length;
                       return (
                         <div 
                           key={cust.id}
@@ -980,52 +1091,73 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                             setActiveCustDetailsId(cust.id);
                             setShowTechSheetModal(true);
                           }}
-                          className={`p-4 px-6 flex flex-col sm:flex-row sm:items-center justify-between hover:bg-slate-50/70 cursor-pointer duration-75 text-sm gap-4 transition-colors ${
-                            activeCustDetailsId === cust.id && (showTechSheetModal || showCustomPricesModal) ? "bg-[#eef2ff]/40 border-l-4 border-l-[#1a3a8f]" : ""
+                          className={`p-3 sm:p-4 px-4 sm:px-6 flex flex-col md:flex-row md:items-center justify-between hover:bg-slate-50/70 cursor-pointer duration-75 text-sm gap-3 transition-colors ${
+                            activeCustDetailsId === cust.id && (showTechSheetModal || showCustomPricesModal) ? "bg-[#eef2ff]/60 ring-1 ring-inset ring-[#1a3a8f]/20" : ""
                           }`}
                         >
-                          <div className="min-w-0 flex items-center gap-3">
-                            {/* Individual Checkbox */}
-                            <input
-                              type="checkbox"
-                              checked={!!selectedCustIds[cust.id]}
-                              onChange={(e) => {
-                                setSelectedCustIds(prev => ({
-                                  ...prev,
-                                  [cust.id]: !prev[cust.id]
-                                }));
-                              }}
-                              onClick={(e) => e.stopPropagation()}
-                              className="w-4 h-4 rounded text-[#1a3a8f] border-slate-300 focus:ring-[#1a3a8f] cursor-pointer accent-[#1a3a8f] shrink-0"
-                            />
+                          {/* Left Column: Avatar + Full Name + Badges (+ Phone/Email for Owner/Receptionist only) */}
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            {!isOperator && (
+                              <input
+                                type="checkbox"
+                                checked={!!selectedCustIds[cust.id]}
+                                onChange={() => {
+                                  setSelectedCustIds(prev => ({
+                                    ...prev,
+                                    [cust.id]: !prev[cust.id]
+                                  }));
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                                className="w-4 h-4 rounded text-[#1a3a8f] border-slate-300 focus:ring-[#1a3a8f] cursor-pointer accent-[#1a3a8f] shrink-0"
+                              />
+                            )}
                             <div className="w-10 h-10 rounded-2xl bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/10 flex items-center justify-center font-bold text-xs shrink-0 select-none shadow-2xs">
                               {cust.name.slice(0, 2).toUpperCase()}
                             </div>
                             <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <h4 className="font-bold text-[#1a2035] text-sm tracking-tight truncate">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4 className="font-bold text-[#1a2035] text-sm tracking-tight break-words" title={cust.name}>
                                   {cust.name}
                                 </h4>
-                                {count > 0 && (
-                                  <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200/80 text-amber-800 text-[10px] font-semibold px-2.5 py-0.5 rounded-full shadow-2xs" title={`${count} tariffe speciali attive`}>
+                                {!isOperator && isBirthdayToday(cust.birthDate) && (
+                                  <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200/80 text-rose-700 text-[10px] font-bold px-2 py-0.5 rounded-full shadow-2xs shrink-0">
+                                    <Cake className="w-3 h-3 text-rose-600 shrink-0" />
+                                    <span>Compleanno oggi!</span>
+                                  </span>
+                                )}
+                                {!isOperator && count > 0 && (
+                                  <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200/80 text-amber-800 text-[10px] font-semibold px-2 py-0.5 rounded-full shadow-2xs shrink-0" title={`${count} tariffe speciali attive`}>
                                     <Coins className="w-3 h-3 text-amber-600 shrink-0" />
-                                    <span>{count} {count === 1 ? "Tariffa Spec." : "Tariffe Spec."}</span>
+                                    <span>{count} {count === 1 ? "Tariffa Spec." : "Tariffe"}</span>
                                   </span>
                                 )}
                               </div>
-                              <p className="text-xs text-slate-500 font-medium flex items-center gap-1.5 mt-0.5">
-                                <Phone className="w-3 h-3 text-slate-400" />
-                                {cust.phone || "---"}
-                              </p>
+                              {isOperator ? (
+                                <p className="text-xs text-slate-400 font-medium mt-0.5 truncate">
+                                  {cust.notes ? `Note: ${cust.notes}` : "Apri per consultare o aggiungere una scheda tecnica"}
+                                </p>
+                              ) : (
+                                <div className="flex items-center gap-2.5 text-xs text-slate-500 font-medium mt-0.5 flex-wrap">
+                                  <span className="flex items-center gap-1">
+                                    <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+                                    <span>{cust.phone || "---"}</span>
+                                  </span>
+                                  {cust.email && (
+                                    <>
+                                      <span className="text-slate-300 hidden sm:inline">•</span>
+                                      <span className="flex items-center gap-1 text-slate-400 truncate max-w-[200px]" title={cust.email}>
+                                        <Mail className="w-3 h-3 text-slate-400 shrink-0" />
+                                        <span className="truncate">{cust.email}</span>
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0 ml-7 sm:ml-0">
-                            {cust.email && (
-                              <span className="hidden md:inline text-xs text-slate-400 font-medium truncate max-w-[140px] mr-1.5">
-                                {cust.email}
-                              </span>
-                            )}
+                          {/* Right Action Buttons */}
+                          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-7 md:ml-0 self-end md:self-auto">
                             <button
                               type="button"
                               onClick={(e) => {
@@ -1033,43 +1165,47 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                                 setActiveCustDetailsId(cust.id);
                                 setShowTechSheetModal(true);
                               }}
-                              className="p-1 px-3 py-1.5 border border-[#1a3a8f]/15 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                              className="px-3 py-1.5 border border-[#1a3a8f]/15 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
                               title="Apri immediatamente la scheda tecnica"
                             >
-                              <FileText className="w-3.5 h-3.5" />
-                              <span>Scheda</span>
+                              <FileText className="w-3.5 h-3.5 shrink-0" />
+                              <span>{isOperator ? "Scheda Tecnica" : "Scheda"}</span>
                             </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setActiveCustDetailsId(cust.id);
-                                setShowCustomPricesModal(true);
-                              }}
-                              className="p-1 px-3 py-1.5 border border-amber-200/80 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                              title="Gestisci tariffe speciali dedicate"
-                            >
-                              <Coins className="w-3.5 h-3.5 text-amber-600" />
-                              <span>Tariffe</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => openEditModal(cust, e)}
-                              className="p-1 px-3 py-1.5 border border-slate-200/80 bg-white hover:bg-slate-50 text-slate-700 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                              title="Modifica Anagrafica"
-                            >
-                              <Edit2 className="w-3.5 h-3.5 text-slate-500" />
-                              <span>Modifica</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => handleDeleteCust(cust, e)}
-                              className="p-1 px-2.5 py-1.5 border border-red-200/60 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                              title="Elimina definitivo"
-                            >
-                              <Trash2 className="w-3.5 h-3.5 text-red-600" />
-                              <span>Elimina</span>
-                            </button>
+                            {!isOperator && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setActiveCustDetailsId(cust.id);
+                                    setShowCustomPricesModal(true);
+                                  }}
+                                  className="px-2.5 sm:px-3 py-1.5 border border-amber-200/80 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                                  title="Gestisci tariffe speciali dedicate"
+                                >
+                                  <Coins className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                  <span>Tariffe</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => openEditModal(cust, e)}
+                                  className="p-1.5 sm:px-2.5 sm:py-1.5 border border-slate-200/80 bg-white hover:bg-slate-50 text-slate-700 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                                  title="Modifica Anagrafica"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                  <span className="hidden xl:inline">Modifica</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDeleteCust(cust, e)}
+                                  className="p-1.5 sm:px-2 sm:py-1.5 border border-red-200/60 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                                  title="Elimina definitivo"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                                  <span className="hidden xl:inline">Elimina</span>
+                                </button>
+                              </>
+                            )}
                           </div>
                         </div>
                       );
@@ -1082,7 +1218,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
         })}
 
         {/* Unassociated Customers if any exist */}
-        {groupedCustomers["unassociated"]?.length > 0 && (
+        {!isOperator && groupedCustomers["unassociated"]?.length > 0 && (
           <div className="bg-white border border-slate-200/80 rounded-3xl shadow-2xs overflow-hidden">
             <div
               onClick={() => toggleAccordion("unassociated")}
@@ -1109,106 +1245,126 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                 >
                   {isAllInSalonSelected("unassociated") ? "Deseleziona Negozio" : "Seleziona Tutti"}
                 </button>
-                {openAccordionIds["unassociated"] ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                {(normalizedSearch || openAccordionIds["unassociated"]) ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
               </div>
             </div>
 
-            {openAccordionIds["unassociated"] && (
-              <div className="divide-y divide-slate-100 animate-fadeIn">
+            {(normalizedSearch || openAccordionIds["unassociated"]) && (
+              <div className="divide-y divide-slate-100 animate-fadeIn max-h-[540px] overflow-y-auto custom-sidebar-scroll">
                 {groupedCustomers["unassociated"].map((cust) => {
                   const count = customPrices.filter(cp => cp.customerId === cust.id).length;
                   return (
-                    <div 
-                      key={cust.id}
-                      onClick={() => {
-                        setActiveCustDetailsId(cust.id);
-                        setShowTechSheetModal(true);
-                      }}
-                      className={`p-4 px-6 flex flex-col sm:flex-row sm:items-center justify-between hover:bg-slate-50/70 cursor-pointer duration-75 text-sm gap-4 transition-colors ${
-                        activeCustDetailsId === cust.id && (showTechSheetModal || showCustomPricesModal) ? "bg-[#eef2ff]/40 border-l-4 border-l-[#1a3a8f]" : ""
-                      }`}
-                    >
-                      <div className="min-w-0 flex items-center gap-3">
-                        <input
-                          type="checkbox"
-                          checked={!!selectedCustIds[cust.id]}
-                          onChange={(e) => {
-                            setSelectedCustIds(prev => ({
-                              ...prev,
-                              [cust.id]: !prev[cust.id]
-                            }));
-                          }}
-                          onClick={(e) => e.stopPropagation()}
-                          className="w-4 h-4 rounded text-[#1a3a8f] border-slate-300 focus:ring-[#1a3a8f] cursor-pointer accent-[#1a3a8f] shrink-0"
-                        />
-                        <div className="w-10 h-10 rounded-2xl bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center font-bold text-xs shrink-0 select-none shadow-2xs">
-                          {cust.name.slice(0, 2).toUpperCase()}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h4 className="font-bold text-[#1a2035] text-sm tracking-tight truncate">
-                              {cust.name}
-                            </h4>
-                            {count > 0 && (
-                              <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200/80 text-amber-800 text-[10px] font-semibold px-2.5 py-0.5 rounded-full shadow-2xs" title={`${count} tariffe speciali attive`}>
-                                <Coins className="w-3 h-3 text-amber-600 shrink-0" />
-                                <span>{count} {count === 1 ? "Tariffa Spec." : "Tariffe Spec."}</span>
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-slate-500 font-medium flex items-center gap-1.5 mt-0.5">
-                            <Phone className="w-3 h-3 text-slate-400" />
-                            {cust.phone || "---"}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0 ml-7 sm:ml-0">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
+                        <div 
+                          key={cust.id}
+                          onClick={() => {
                             setActiveCustDetailsId(cust.id);
                             setShowTechSheetModal(true);
                           }}
-                          className="p-1 px-3 py-1.5 border border-[#1a3a8f]/15 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                          title="Apri immediatamente la scheda tecnica"
+                          className={`p-3 sm:p-4 px-4 sm:px-6 flex flex-col md:flex-row md:items-center justify-between hover:bg-slate-50/70 cursor-pointer duration-75 text-sm gap-3 transition-colors ${
+                            activeCustDetailsId === cust.id && (showTechSheetModal || showCustomPricesModal) ? "bg-[#eef2ff]/40 border-l-4 border-l-[#1a3a8f]" : ""
+                          }`}
                         >
-                          <FileText className="w-3.5 h-3.5" />
-                          <span>Scheda</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setActiveCustDetailsId(cust.id);
-                            setShowCustomPricesModal(true);
-                          }}
-                          className="p-1 px-3 py-1.5 border border-amber-200/80 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                          title="Gestisci tariffe speciali dedicate"
-                        >
-                          <Coins className="w-3.5 h-3.5 text-amber-600" />
-                          <span>Tariffe</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => openEditModal(cust, e)}
-                          className="p-1 px-3 py-1.5 border border-slate-200/80 bg-white hover:bg-slate-50 text-slate-700 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                          title="Modifica Anagrafica"
-                        >
-                          <Edit2 className="w-3.5 h-3.5 text-slate-500" />
-                          <span>Modifica</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => handleDeleteCust(cust, e)}
-                          className="p-1 px-2.5 py-1.5 border border-red-200/60 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
-                          title="Elimina definitivo"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 text-red-600" />
-                          <span>Elimina</span>
-                        </button>
-                      </div>
-                    </div>
+                          {/* Left Column: Avatar + Full Name + Badges + Phone + Email */}
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={!!selectedCustIds[cust.id]}
+                              onChange={(e) => {
+                                setSelectedCustIds(prev => ({
+                                  ...prev,
+                                  [cust.id]: !prev[cust.id]
+                                }));
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-4 h-4 rounded text-[#1a3a8f] border-slate-300 focus:ring-[#1a3a8f] cursor-pointer accent-[#1a3a8f] shrink-0"
+                            />
+                            <div className="w-10 h-10 rounded-2xl bg-slate-100 border border-slate-200 text-slate-600 flex items-center justify-center font-bold text-xs shrink-0 select-none shadow-2xs">
+                              {cust.name.slice(0, 2).toUpperCase()}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4 className="font-bold text-[#1a2035] text-sm tracking-tight break-words" title={cust.name}>
+                                  {cust.name}
+                                </h4>
+                                {isBirthdayToday(cust.birthDate) && (
+                                  <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200/80 text-rose-700 text-[10px] font-bold px-2 py-0.5 rounded-full shadow-2xs shrink-0">
+                                    <Cake className="w-3 h-3 text-rose-600 shrink-0" />
+                                    <span>Compleanno oggi!</span>
+                                  </span>
+                                )}
+                                {count > 0 && (
+                                  <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200/80 text-amber-800 text-[10px] font-semibold px-2 py-0.5 rounded-full shadow-2xs shrink-0" title={`${count} tariffe speciali attive`}>
+                                    <Coins className="w-3 h-3 text-amber-600 shrink-0" />
+                                    <span>{count} {count === 1 ? "Tariffa Spec." : "Tariffe"}</span>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2.5 text-xs text-slate-500 font-medium mt-0.5 flex-wrap">
+                                <span className="flex items-center gap-1">
+                                  <Phone className="w-3 h-3 text-slate-400 shrink-0" />
+                                  <span>{cust.phone || "---"}</span>
+                                </span>
+                                {cust.email && (
+                                  <>
+                                    <span className="text-slate-300 hidden sm:inline">•</span>
+                                    <span className="flex items-center gap-1 text-slate-400 truncate max-w-[200px]" title={cust.email}>
+                                      <Mail className="w-3 h-3 text-slate-400 shrink-0" />
+                                      <span className="truncate">{cust.email}</span>
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Right Action Buttons */}
+                          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 ml-7 md:ml-0 self-end md:self-auto">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveCustDetailsId(cust.id);
+                                setShowTechSheetModal(true);
+                              }}
+                              className="px-2.5 sm:px-3 py-1.5 border border-[#1a3a8f]/15 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                              title="Apri immediatamente la scheda tecnica"
+                            >
+                              <FileText className="w-3.5 h-3.5 shrink-0" />
+                              <span>Scheda</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setActiveCustDetailsId(cust.id);
+                                setShowCustomPricesModal(true);
+                              }}
+                              className="px-2.5 sm:px-3 py-1.5 border border-amber-200/80 bg-amber-50 hover:bg-amber-100 text-amber-800 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1.5 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                              title="Gestisci tariffe speciali dedicate"
+                            >
+                              <Coins className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                              <span>Tariffe</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => openEditModal(cust, e)}
+                              className="p-1.5 sm:px-2.5 sm:py-1.5 border border-slate-200/80 bg-white hover:bg-slate-50 text-slate-700 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                              title="Modifica Anagrafica"
+                            >
+                              <Edit2 className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span className="hidden xl:inline">Modifica</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteCust(cust, e)}
+                              className="p-1.5 sm:px-2 sm:py-1.5 border border-red-200/60 bg-red-50 hover:bg-red-100 text-red-600 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-1 shrink-0 shadow-2xs text-xs font-semibold active:scale-95"
+                              title="Elimina definitivo"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                              <span className="hidden xl:inline">Elimina</span>
+                            </button>
+                          </div>
+                        </div>
                   );
                 })}
               </div>
@@ -1216,11 +1372,32 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
           </div>
         )}
 
+        {/* Empty state when search query matches 0 customers */}
+        {normalizedSearch && filteredCustomers.length === 0 && (
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-8 sm:p-12 text-center shadow-2xs animate-fadeIn">
+            <div className="w-12 h-12 rounded-2xl bg-slate-50 border border-slate-100 flex items-center justify-center text-slate-400 mx-auto mb-3 shadow-2xs">
+              <Search className="w-5 h-5 text-slate-400" />
+            </div>
+            <h4 className="text-sm font-bold text-[#1a2035]">Nessun cliente trovato</h4>
+            <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+              Nessun risultato corrisponde alla ricerca "<strong>{searchQuery}</strong>". Verifica l'ortografia o prova con un altro termine.
+            </p>
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              className="mt-3.5 inline-flex items-center gap-1.5 bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer shadow-2xs"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Azzera ricerca</span>
+            </button>
+          </div>
+        )}
+
       </div>
 
       {/* Customer Create/Edit Modal in Stile Apple */}
-      {custModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
+      {!isOperator && custModalOpen && typeof document !== "undefined" && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" onClick={() => setCustModalOpen(false)} />
           
           <div className="relative bg-white border border-slate-200/80 w-full max-w-lg rounded-3xl shadow-2xl z-10 overflow-hidden flex flex-col max-h-[85vh] animate-fadeIn">
@@ -1259,7 +1436,7 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                 <input
                   type="text"
                   required
-                  placeholder="Es: Gramegna Emanuele"
+                  placeholder="Es: Rossi Marco"
                   value={custName}
                   onChange={(e) => setCustName(e.target.value)}
                   className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-2.5 text-sm focus:border-[#1a3a8f] focus:bg-white outline-none transition-all placeholder:text-slate-400 font-medium text-[#1a2035]"
@@ -1313,6 +1490,22 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
               </div>
 
               <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5 flex items-center gap-1.5">
+                  <Cake className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Data di Nascita (Compleanno)</span>
+                </label>
+                <input
+                  type="date"
+                  value={custBirthDate}
+                  onChange={(e) => setCustBirthDate(e.target.value)}
+                  className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-2.5 text-sm focus:border-[#1a3a8f] focus:bg-white outline-none transition-all font-medium text-[#1a2035]"
+                />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Facoltativa. Usata per inviare in automatico gli auguri di compleanno via email.
+                </p>
+              </div>
+
+              <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
                   Sede Preferenziale di Riferimento *
                 </label>
@@ -1331,7 +1524,9 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                 </select>
                 {salons.length === 0 && (
                   <p className="text-red-500 text-[10px] font-bold mt-1.5 leading-tight">
-                    Devi configurare almeno un salone prima di poter associare o salvare clienti.
+                    {userRole === "owner"
+                      ? "Devi creare almeno una sede nella sezione Sedi prima di poter salvare clienti."
+                      : "Nessun salone disponibile: chiedi al Titolare di creare e assegnare almeno una sede."}
                   </p>
                 )}
               </div>
@@ -1360,8 +1555,8 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                 </button>
                 <button
                   type="submit"
-                  disabled={savingCust || salons.length === 0}
-                  className="bg-[#1a3a8f] hover:bg-[#152f73] disabled:opacity-50 text-white rounded-2xl px-6 py-2.5 text-xs font-semibold shadow-sm shadow-[#1a3a8f]/20 flex items-center gap-2 transition-all active:scale-[0.98] cursor-pointer"
+                  disabled={savingCust || salons.length === 0 || !custSalonId}
+                  className="bg-[#1a3a8f] hover:bg-[#152f73] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl px-6 py-2.5 text-xs font-semibold shadow-sm shadow-[#1a3a8f]/20 flex items-center gap-2 transition-all active:scale-[0.98] cursor-pointer"
                 >
                   {savingCust ? (
                     <>
@@ -1375,12 +1570,13 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Scheda Tecnica Overlay Modal in Stile Apple */}
-      {showTechSheetModal && activeCustomer && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
+      {showTechSheetModal && activeCustomer && typeof document !== "undefined" && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" onClick={() => setShowTechSheetModal(false)} />
           
           <div className="relative bg-white border border-slate-200/80 w-full max-w-2xl rounded-3xl shadow-2xl z-10 overflow-hidden flex flex-col max-h-[85vh] animate-fadeIn">
@@ -1405,13 +1601,29 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
 
             {/* Scrollable Content */}
             <div className="overflow-y-auto p-6 md:p-8 space-y-6">
+              {!isOperator && (activeCustomer.email || activeCustomer.birthDate) && (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {activeCustomer.email && (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 bg-slate-100 border border-slate-200/80 px-3 py-1 rounded-full">
+                      <Mail className="w-3.5 h-3.5 text-[#1a3a8f]" />
+                      {activeCustomer.email}
+                    </span>
+                  )}
+                  {activeCustomer.birthDate && (
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200/80 px-3 py-1 rounded-full">
+                      <Cake className="w-3.5 h-3.5 text-amber-600" />
+                      Compleanno: {formatBirthDateItalian(activeCustomer.birthDate)}
+                    </span>
+                  )}
+                </div>
+              )}
               
               {/* Formula & Tech Notes Panel with High Contrast and Copy/Quick Save */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-slate-600 uppercase tracking-wider flex items-center gap-2">
                     <FileText className="w-4 h-4 text-[#1a3a8f]" />
-                    Note Tecniche, Formule Capelli & Storico
+                    Note Tecniche Generali
                   </label>
                   {activeCustomer.notes && (
                     <button
@@ -1433,59 +1645,74 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                   )}
                 </div>
 
-                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-md text-slate-100">
+                <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-4 sm:p-5 shadow-2xs text-[#1a2035]">
                   {activeCustomer.notes ? (
-                    <p className="text-sm whitespace-pre-wrap font-mono leading-relaxed select-text font-medium text-slate-100">
+                    <p className="text-xs sm:text-sm whitespace-pre-wrap font-mono leading-relaxed select-text font-semibold text-[#1a2035]">
                       {activeCustomer.notes}
                     </p>
                   ) : (
                     <p className="text-xs italic text-slate-400 font-medium">
-                      Nessuna nota tecnica inserita. Puoi inserirla cliccando su "Modifica" per salvare formule colore o trattamenti specifici.
+                      {isOperator
+                        ? "Nessuna nota generale inserita dal salone. Puoi registrare una nuova scheda lavorazione qui sotto."
+                        : "Nessuna nota tecnica generale inserita. Puoi inserirla cliccando su \"Modifica\" oppure registrare una scheda datata qui sotto."}
                     </p>
                   )}
                 </div>
               </div>
 
-              {/* Reference to Custom Prices */}
+              {/* Cronologia Schede Tecniche per Data (Pro+, Owner / Receptionist / Operator) */}
               <div className="pt-4 border-t border-slate-100">
-                <div className="bg-amber-50/60 border border-amber-200/70 rounded-3xl p-4.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-800 border border-amber-200/80 flex items-center justify-center shrink-0 shadow-2xs">
-                      <Coins className="w-5 h-5" />
-                    </div>
-                    <div className="text-left">
-                      <p className="text-xs font-bold text-slate-800">Tariffe Speciali Personalizzate</p>
-                      <p className="text-[11px] text-slate-500 mt-0.5">Le tariffe concordate e i listini speciali dedicati sono gestibili in modo rapido e indipendente.</p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowTechSheetModal(false);
-                      setShowCustomPricesModal(true);
-                    }}
-                    className="bg-amber-600 hover:bg-amber-700 text-white rounded-2xl px-4 py-2 text-xs font-semibold cursor-pointer transition-all active:scale-[0.98] shrink-0 flex items-center gap-1.5 shadow-2xs"
-                  >
-                    <Coins className="w-3.5 h-3.5" />
-                    Gestisci Tariffe
-                  </button>
-                </div>
+                <TechnicalSheetsHistory
+                  customer={activeCustomer}
+                  setCurrentTab={setCurrentTab}
+                  onCloseParent={() => setShowTechSheetModal(false)}
+                />
               </div>
+
+              {/* Reference to Custom Prices (hidden for Operator) */}
+              {!isOperator && (
+                <div className="pt-4 border-t border-slate-100">
+                  <div className="bg-amber-50/60 border border-amber-200/70 rounded-3xl p-4.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-800 border border-amber-200/80 flex items-center justify-center shrink-0 shadow-2xs">
+                        <Coins className="w-5 h-5" />
+                      </div>
+                      <div className="text-left">
+                        <p className="text-xs font-bold text-slate-800">Tariffe Speciali Personalizzate</p>
+                        <p className="text-[11px] text-slate-500 mt-0.5">Le tariffe concordate e i listini speciali dedicati sono gestibili in modo rapido e indipendente.</p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowTechSheetModal(false);
+                        setShowCustomPricesModal(true);
+                      }}
+                      className="bg-amber-600 hover:bg-amber-700 text-white rounded-2xl px-4 py-2 text-xs font-semibold cursor-pointer transition-all active:scale-[0.98] shrink-0 flex items-center gap-1.5 shadow-2xs"
+                    >
+                      <Coins className="w-3.5 h-3.5" />
+                      Gestisci Tariffe
+                    </button>
+                  </div>
+                </div>
+              )}
 
             </div>
 
             {/* Footer with edit trigger and close */}
-            <div className="px-6 py-4.5 md:px-8 md:py-5 border-t border-slate-100 flex items-center justify-between bg-slate-50/80 backdrop-blur-xs">
-              <button
-                onClick={(e) => {
-                  setShowTechSheetModal(false);
-                  openEditModal(activeCustomer, e);
-                }}
-                className="bg-white hover:bg-slate-100 border text-slate-700 border-slate-200 rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all active:scale-[0.98] shadow-2xs"
-              >
-                <Edit2 className="w-3.5 h-3.5 text-slate-500" />
-                Modifica Anagrafica e Note
-              </button>
+            <div className={`px-6 py-4.5 md:px-8 md:py-5 border-t border-slate-100 flex items-center ${isOperator ? "justify-end" : "justify-between"} bg-slate-50/80 backdrop-blur-xs`}>
+              {!isOperator && (
+                <button
+                  onClick={(e) => {
+                    setShowTechSheetModal(false);
+                    openEditModal(activeCustomer, e);
+                  }}
+                  className="bg-white hover:bg-slate-100 border text-slate-700 border-slate-200 rounded-2xl px-4 py-2.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all active:scale-[0.98] shadow-2xs"
+                >
+                  <Edit2 className="w-3.5 h-3.5 text-slate-500" />
+                  Modifica Anagrafica e Note
+                </button>
+              )}
               
               <button
                 onClick={() => setShowTechSheetModal(false)}
@@ -1495,12 +1722,13 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Tariffe Speciali Dedicated Modal in Stile Apple */}
-      {showCustomPricesModal && activeCustomer && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
+      {!isOperator && showCustomPricesModal && activeCustomer && typeof document !== "undefined" && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" onClick={() => setShowCustomPricesModal(false)} />
           
           <div className="relative bg-white border border-slate-200/80 w-full max-w-xl rounded-3xl shadow-2xl z-10 overflow-hidden flex flex-col max-h-[85vh] animate-fadeIn">
@@ -1538,43 +1766,56 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
                   </p>
                 </div>
 
-                {businessSettings?.userPlan === "solo_pro" ? (
-                  <div className="bg-slate-50/90 border border-slate-200/80 rounded-3xl p-6 text-center shadow-2xs space-y-4 relative overflow-hidden">
-                    <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200/80 flex items-center justify-center text-amber-600 mx-auto shadow-2xs">
+                {!hasCustomPricesAccess(businessSettings?.userPlan) ? (
+                  <div className="bg-amber-50/70 border border-amber-200/80 rounded-3xl p-5 sm:p-6 text-center space-y-3">
+                    <div className="w-12 h-12 rounded-2xl bg-white border border-amber-200 text-amber-600 flex items-center justify-center mx-auto shadow-2xs">
                       <Lock className="w-6 h-6" />
                     </div>
-
-                    <div className="space-y-2">
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 text-amber-800 text-[10px] font-bold uppercase tracking-wider border border-amber-200">
-                        Disponibile nel piano Network
+                    <div className="space-y-1">
+                      <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900">
+                        {detectIsMobileApp()
+                          ? "Disponibile nei profili Pro ed Elite AI"
+                          : "Disponibile da Piano Pro (€20/mese)"}
                       </span>
-                      <h4 className="text-lg font-bold text-[#1a2035] tracking-tight">
-                        Funzionalità Bloccata
+                      <h4 className="text-base font-bold text-[#1a2035]">
+                        Listini VIP &amp; Prezzi Personalizzati
                       </h4>
-                      <p className="text-slate-500 text-xs max-w-sm mx-auto leading-relaxed">
-                        Il tuo piano attuale (<strong>Solo Pro</strong>) non include l'associazione di tariffe speciali o listini prezzi dedicati per i clienti.
+                      <p className="text-xs text-slate-600 max-w-md mx-auto leading-relaxed">
+                        {detectIsMobileApp() ? (
+                          <>Assegna tariffe dedicate ai clienti abituali o VIP e applicale in automatico in Agenda. Funzionalità inclusa nei profili <strong>Pro</strong> ed <strong>Elite AI</strong>.</>
+                        ) : (
+                          <>Assegna tariffe dedicate ai clienti abituali o VIP e applicale in automatico in Agenda. Attiva <strong>Pro (€20/mese)</strong> o <strong>Elite AI (€40/mese)</strong> per sbloccarle.</>
+                        )}
                       </p>
                     </div>
-
-                    {setCurrentTab && (
+                    {detectIsMobileApp() ? (
+                      <p className="text-[11px] font-semibold text-amber-900 bg-white/80 border border-amber-200/70 rounded-xl px-3.5 py-2 inline-block">
+                        Funzionalità non attiva sul profilo attuale del tuo account.
+                      </p>
+                    ) : userRole === "owner" && setCurrentTab ? (
                       <button
                         type="button"
                         onClick={() => {
                           setShowCustomPricesModal(false);
                           setCurrentTab("account_info");
                         }}
-                        className="bg-[#1a3a8f] hover:bg-[#152f73] text-white text-xs font-semibold px-5 py-2.5 rounded-2xl shadow-sm shadow-[#1a3a8f]/20 transition-all active:scale-[0.98] inline-flex items-center gap-1.5 cursor-pointer"
+                        className="bg-[#1a3a8f] hover:bg-[#152f73] text-white rounded-2xl px-6 py-2.5 text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer shadow-xs"
                       >
-                        Sblocca ora <ArrowRight className="w-3.5 h-3.5" />
+                        <span>Scopri Piano Pro</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
                       </button>
+                    ) : (
+                      <p className="text-[11px] font-semibold text-amber-900 bg-white/80 border border-amber-200/70 rounded-xl px-3.5 py-2 inline-block">
+                        Funzione inclusa nel piano Pro o Elite AI — chiedi al titolare di attivarla.
+                      </p>
                     )}
                   </div>
                 ) : (
-                  <>
-                    {/* Subform to add custom price */}
-                    {services.length === 0 ? (
-                      <p className="text-xs text-red-500 italic">Crea almeno un trattamento nei servizi per sbloccare i prezzi speciali.</p>
-                    ) : (
+                <>
+                  {/* Subform to add custom price */}
+                  {services.length === 0 ? (
+                    <p className="text-xs text-red-500 italic">Crea almeno un trattamento nei servizi per sbloccare i prezzi speciali.</p>
+                  ) : (
                       <form onSubmit={handleAddCustomPrice} className="grid grid-cols-1 sm:grid-cols-12 gap-3 bg-slate-50/80 border border-slate-200/80 p-4.5 rounded-3xl shadow-2xs">
                         <div className="sm:col-span-6">
                           <label className="block text-[10px] uppercase font-bold text-slate-500 mb-1.5">Trattamento</label>
@@ -1671,12 +1912,13 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Deletion Confirmation Modal in Stile Apple */}
-      {custToDelete && (
-        <div className="fixed inset-0 z-[100] flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
+      {!isOperator && custToDelete && typeof document !== "undefined" && createPortal(
+        <div className="fixed inset-0 z-[1000] flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" onClick={() => setCustToDelete(null)} />
           <div className="relative bg-white border border-slate-200/80 w-full max-w-md rounded-3xl shadow-2xl z-10 p-6 animate-fadeIn">
             <div className="flex items-start gap-4">
@@ -1717,7 +1959,8 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

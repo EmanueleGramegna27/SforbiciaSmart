@@ -6,30 +6,44 @@ import {
 import { 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
-  GoogleAuthProvider,
-  signInWithPopup,
-  updateProfile
+  updateProfile,
+  sendPasswordResetEmail
 } from "firebase/auth";
 import { 
   doc, 
-  setDoc 
+  setDoc,
+  getDoc
 } from "firebase/firestore";
 import { 
   Scissors, 
   Mail, 
   Lock, 
   ArrowRight, 
-  Loader2,
-  AlertCircle,
-  Shield,
-  User,
-  Store,
-  CheckCircle2,
-  ArrowLeft,
-  X,
-  Printer
+  Loader2, 
+  AlertCircle, 
+  Shield, 
+  User, 
+  Phone,
+  Store, 
+  CheckCircle2, 
+  ArrowLeft, 
+  X, 
+  Printer,
+  Download
 } from "lucide-react";
 import { z } from "zod";
+import { COUNTRY_PREFIXES } from "../lib/validation";
+import { authFetch } from "../lib/api";
+import { exportPdfFile } from "../lib/fileExport";
+import {
+  signInWithAppleAccount,
+  signInWithGoogleAccount,
+  isUserCancelledAuthError,
+  SocialSignInResult,
+} from "../lib/socialAuth";
+import { isValidMobilePhone } from "./auth/SubscriptionGuard";
+import { LEGAL_CONFIG } from "../lib/legalConfig";
+import { detectIsMobileApp } from "../lib/platform";
 
 // Zod validation schemas
 const loginSchema = z.object({
@@ -40,21 +54,21 @@ const loginSchema = z.object({
 const registerSchema = z.object({
   firstName: z.string().min(2, "Il nome deve contenere almeno 2 caratteri"),
   lastName: z.string().min(2, "Il cognome deve contenere almeno 2 caratteri"),
+  phone: z.string().min(8, "Inserisci un numero di cellulare valido (almeno 8 cifre)"),
   email: z.string().email("Inserisci un indirizzo email valido"),
   password: z.string().min(6, "La password deve contenere almeno 6 caratteri"),
-  role: z.enum(["admin", "barbiere"]),
-  tenantId: z.string().optional()
-}).refine(data => {
-  if (data.role === "barbiere") {
-    return !!data.tenantId && data.tenantId.trim().length > 0;
-  }
-  return true;
-}, {
-  message: "Il Codice Negozio è obbligatorio per i collaboratori",
-  path: ["tenantId"]
 });
 
-export default function LoginScreen() {
+interface LoginScreenProps {
+  initialMode?: "login" | "register";
+  onBackToLanding?: () => void;
+}
+
+export default function LoginScreen({ initialMode = "login", onBackToLanding }: LoginScreenProps = {}) {
+  const openLegalPage = (path: "/privacy" | "/termini" | "/dpa") => {
+    window.history.pushState({}, "", path);
+    window.dispatchEvent(new Event("sforbicia:navigate"));
+  };
   // GDPR Erasure Certificate state
   const [gdprCertificate, setGdprCertificate] = useState<{
     userId: string;
@@ -73,13 +87,14 @@ export default function LoginScreen() {
     }
   });
 
-  const [isRegister, setIsRegister] = useState(false);
+  const [isRegister, setIsRegister] = useState(initialMode === "register");
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
+  const [phonePrefix, setPhonePrefix] = useState("+39");
+  const [phoneBody, setPhoneBody] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [role, setRole] = useState<"admin" | "barbiere">("admin");
-  const [tenantId, setTenantId] = useState("");
+  const [acceptedLegal, setAcceptedLegal] = useState(false);
   
   const [loading, setLoading] = useState(false);
   const [errorCode, setErrorCode] = useState("");
@@ -95,7 +110,8 @@ export default function LoginScreen() {
 
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!forgotEmail.trim()) {
+    const targetEmail = forgotEmail.trim().toLowerCase();
+    if (!targetEmail) {
       setForgotError("Inserisci un indirizzo email valido.");
       return;
     }
@@ -105,24 +121,139 @@ export default function LoginScreen() {
     setForgotError("");
 
     try {
-      const response = await fetch("/api/auth/forgot-password", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: forgotEmail.trim() }),
-      });
-
-      const data = await response.json();
-      if (data.success) {
-        setForgotSuccess("Email di ripristino inviata con successo! Controlla la tua casella di posta Zoho Mail o Spam.");
-        setForgotEmail("");
-      } else {
-        setForgotError(data.error || "Impossibile inviare l'email di ripristino.");
-      }
+      auth.languageCode = "it";
+      await sendPasswordResetEmail(auth, targetEmail);
+      setForgotSuccess("Email di ripristino inviata con successo! Controlla la tua casella di posta (e la cartella Spam) e clicca sul link per impostare la nuova password.");
+      setForgotEmail("");
     } catch (err: any) {
-      console.error("Forgot password API error:", err);
-      setForgotError("Errore di connessione col server di ripristino password. Riprova.");
+      console.error("Firebase sendPasswordResetEmail error:", err);
+      if (err?.code === "auth/invalid-email") {
+        setForgotError("L'indirizzo email inserito non è formalmente valido.");
+      } else if (err?.code === "auth/user-not-found") {
+        setForgotError("Nessun account trovato con questo indirizzo email.");
+      } else if (err?.code === "auth/too-many-requests") {
+        setForgotError("Hai effettuato troppi tentativi ravvicinati. Attendi qualche minuto prima di riprovare.");
+      } else {
+        setForgotError("Impossibile inviare l'email di ripristino. Verifica l'indirizzo e riprova.");
+      }
     } finally {
       setForgotLoading(false);
+    }
+  };
+
+  const provisionSocialOwnerProfile = async (res: SocialSignInResult) => {
+    const authUser = res.credential.user;
+    if (!authUser) return;
+
+    const userDocRef = doc(db, "users", authUser.uid);
+    const userSnap = await getDoc(userDocRef);
+
+    // Apple transmits display name only on the very first sign-in: persist it immediately
+    const resolvedName = res.displayNameHint || authUser.displayName || "Titolare";
+    const resolvedEmail = (res.emailHint || authUser.email || "").toLowerCase();
+    const resolvedPhone = authUser.phoneNumber || "";
+
+    if (!authUser.displayName && resolvedName && resolvedName !== "Titolare") {
+      try {
+        await updateProfile(authUser, { displayName: resolvedName });
+      } catch {
+        // Non-blocking profile displayName sync
+      }
+    }
+
+    if (!userSnap.exists()) {
+      const verified = Boolean(authUser.emailVerified || res.provider === "apple");
+
+      const nowIso = new Date().toISOString();
+
+      // 1. Create users/{uid} document
+      await setDoc(userDocRef, {
+        uid: authUser.uid,
+        name: resolvedName,
+        email: resolvedEmail,
+        phone: resolvedPhone,
+        role: "admin",
+        tenant_id: authUser.uid,
+        emailVerified: verified,
+        ...(verified ? { emailVerifiedAt: nowIso } : {}),
+        legalConsentAcceptedAt: nowIso,
+        legalConsentVersion: LEGAL_CONFIG.legalVersion,
+        createdAt: nowIso,
+      });
+
+      // 2. Create team/{uid} document
+      await setDoc(doc(db, "team", authUser.uid), {
+        id: authUser.uid,
+        name: resolvedName,
+        role: "Amministratore",
+        phone: resolvedPhone,
+        email: resolvedEmail,
+        salonIds: [],
+        ownerId: authUser.uid,
+      });
+
+      // 3. Create initial business_settings/{uid} on active Gratis plan
+      await setDoc(doc(db, "business_settings", authUser.uid), {
+        ownerId: authUser.uid,
+        ownerNome: resolvedName,
+        ownerTelefono: resolvedPhone,
+        partitaIvaPrincipale: "",
+        sedeLegale: "",
+        userPlan: "free",
+        subscriptionStatus: "active",
+        updatedAt: new Date().toISOString(),
+      });
+
+      // 4. Send Welcome email via authenticated Zoho Mail API (works also with Apple Private Relay)
+      if (resolvedEmail) {
+        try {
+          await authFetch("/api/auth/send-welcome-email", {
+            method: "POST",
+            body: JSON.stringify({ name: resolvedName }),
+          });
+        } catch (welcomeErr) {
+          console.error(`Failed to send welcome email on ${res.provider} sign-up:`, welcomeErr);
+        }
+      }
+    }
+  };
+
+  const formatSocialAuthError = (err: any, providerLabel: "Apple" | "Google"): string => {
+    const code = String(err?.code || "");
+    if (code === "auth/account-exists-with-different-credential") {
+      return "Esiste già un account registrato con questa email usando un altro metodo di accesso (es. Email e Password o un altro provider). Accedi con il metodo originale.";
+    }
+    if (code === "auth/popup-blocked") {
+      return `Il browser ha bloccato la finestra di accesso ${providerLabel}. Consenti i popup per questo sito e riprova.`;
+    }
+    if (code === "auth/operation-not-allowed") {
+      return `L'accesso con ${providerLabel} non è al momento attivo. Riprova tra qualche istante o usa Email e Password.`;
+    }
+    if (code === "auth/disallowed-useragent" || code === "auth/operation-not-supported-in-this-environment") {
+      return `L'accesso rapido con ${providerLabel} richiede l'app aggiornata o il browser di sistema. Puoi comunque accedere subito con Email e Password qui sotto.`;
+    }
+    if (code === "auth/network-request-failed") {
+      return "Connessione internet assente o instabile. Controlla la rete e riprova.";
+    }
+    return err?.message || `Si è verificato un errore durante l'accesso con ${providerLabel}. Riprova.`;
+  };
+
+  const handleAppleSignIn = async () => {
+    setLoading(true);
+    setErrorCode("");
+    setErrorMessage("");
+    setValidationErrors({});
+    try {
+      const res = await signInWithAppleAccount();
+      await provisionSocialOwnerProfile(res);
+    } catch (err: any) {
+      if (!isUserCancelledAuthError(err)) {
+        console.error("Apple Auth error:", err);
+        setErrorCode(err?.code || "auth/apple-error");
+        setErrorMessage(formatSocialAuthError(err, "Apple"));
+      }
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -132,15 +263,14 @@ export default function LoginScreen() {
     setErrorMessage("");
     setValidationErrors({});
     try {
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({
-        prompt: "select_account"
-      });
-      await signInWithPopup(auth, provider);
+      const res = await signInWithGoogleAccount();
+      await provisionSocialOwnerProfile(res);
     } catch (err: any) {
-      console.error("Google Auth error:", err);
-      setErrorCode(err.code || "auth/unknown");
-      setErrorMessage(err.message || "Si è verificato un errore durante l'accesso con Google. Riprova.");
+      if (!isUserCancelledAuthError(err)) {
+        console.error("Google Auth error:", err);
+        setErrorCode(err?.code || "auth/google-error");
+        setErrorMessage(formatSocialAuthError(err, "Google"));
+      }
     } finally {
       setLoading(false);
     }
@@ -155,16 +285,17 @@ export default function LoginScreen() {
 
     const emailClean = email.trim().toLowerCase();
     const passwordClean = password.trim();
+    const cleanPhoneBody = phoneBody.replace(/\s+/g, "");
+    const fullPhone = cleanPhoneBody ? `${phonePrefix}${cleanPhoneBody}` : "";
 
     // Validate inputs with Zod
     if (isRegister) {
       const result = registerSchema.safeParse({
         firstName,
         lastName,
+        phone: cleanPhoneBody,
         email: emailClean,
         password: passwordClean,
-        role,
-        tenantId: role === "barbiere" ? tenantId : undefined
       });
 
       if (!result.success) {
@@ -175,6 +306,26 @@ export default function LoginScreen() {
         });
         setValidationErrors(errors);
         setErrorMessage("Verifica i campi evidenziati nel modulo.");
+        setLoading(false);
+        return;
+      }
+
+      if (!isValidMobilePhone(phonePrefix, cleanPhoneBody)) {
+        setValidationErrors({
+          phone: phonePrefix === "+39"
+            ? "Inserisci un numero di cellulare italiano valido (prefisso 3xx di 9-10 cifre)"
+            : "Inserisci un numero di cellulare valido"
+        });
+        setErrorMessage("Verifica il numero di cellulare inserito.");
+        setLoading(false);
+        return;
+      }
+
+      if (!acceptedLegal) {
+        setValidationErrors({
+          acceptedLegal: "Devi accettare i Termini di Servizio, il DPA e prendere visione della Privacy Policy per procedere.",
+        });
+        setErrorMessage("Conferma l'accettazione dei Termini di Servizio, del DPA e della Privacy Policy per completare la registrazione.");
         setLoading(false);
         return;
       }
@@ -204,35 +355,51 @@ export default function LoginScreen() {
             displayName: fullName || undefined
           });
 
-          const targetTenant = role === "admin" ? user.uid : tenantId.trim();
+          const nowIso = new Date().toISOString();
 
           // 1. Write document inside the `/users/{userId}` collection
           await setDoc(doc(db, "users", user.uid), {
             uid: user.uid,
             name: fullName,
             email: emailClean,
-            role: role,
-            tenant_id: targetTenant,
-            createdAt: new Date().toISOString()
+            phone: fullPhone,
+            role: "admin",
+            tenant_id: user.uid,
+            legalConsentAcceptedAt: nowIso,
+            legalConsentVersion: LEGAL_CONFIG.legalVersion,
+            createdAt: nowIso
           });
 
-          // 2. Write document inside the `/team/{memberId}` collection so standard staff loading reacts immediately
+          // 2. Write document inside the `/team/{memberId}` collection
           await setDoc(doc(db, "team", user.uid), {
             id: user.uid,
             name: fullName,
-            role: role === "admin" ? "Amministratore" : "Barbiere",
-            phone: "",
+            role: "Amministratore",
+            phone: fullPhone,
             email: emailClean,
             salonIds: [],
-            ownerId: targetTenant
+            ownerId: user.uid
           });
 
-          // Send "Welcome/Completamento Registrazione" email via Zoho Mail API
+          // 3. Write initial document inside `/business_settings/{ownerId}` on active Gratis plan
+          await setDoc(doc(db, "business_settings", user.uid), {
+            ownerId: user.uid,
+            ownerNome: fullName,
+            ownerTelefono: fullPhone,
+            partitaIvaPrincipale: "",
+            sedeLegale: "",
+            userPlan: "free",
+            subscriptionStatus: "active",
+            updatedAt: new Date().toISOString()
+          });
+
+          // Send "Welcome/Completamento Registrazione" email via authenticated Zoho Mail API
           try {
-            await fetch("/api/auth/send-welcome-email", {
+            await authFetch("/api/auth/send-welcome-email", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ email: emailClean, name: fullName }),
+              body: JSON.stringify({
+                name: fullName
+              }),
             });
             console.log("Welcome email request sent successfully.");
           } catch (welcomeErr) {
@@ -266,7 +433,7 @@ export default function LoginScreen() {
           setErrorMessage("Inserisci un indirizzo Email valido.");
           break;
         case "auth/operation-not-allowed":
-          setErrorMessage("L'accesso tramite Email/Password non è ancora abilitato su questa sandbox.");
+          setErrorMessage("Metodo di accesso temporaneamente non disponibile. Riprova tra qualche istante o contatta il supporto.");
           break;
         default:
           setErrorMessage(err.message || "Si è verificato un errore, riprova.");
@@ -338,14 +505,18 @@ export default function LoginScreen() {
                 <span className="text-slate-400 uppercase font-bold tracking-wider text-[10px]">Data e Ora Adempimento (UTC)</span>
                 <span className="font-semibold text-slate-900">{new Date(gdprCertificate.timestamp).toLocaleString("it-IT", { timeZone: "Europe/Rome", dateStyle: "long", timeStyle: "medium" })}</span>
               </div>
-              <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1 border-b border-slate-200/40 pb-2.5">
-                <span className="text-slate-400 uppercase font-bold tracking-wider text-[10px]">ID Sottoscrizione Stripe Disattivata</span>
-                <span className="font-mono text-slate-900 break-all">{gdprCertificate.stripeSubscriptionId}</span>
-              </div>
-              <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1 border-b border-slate-200/40 pb-2.5">
-                <span className="text-slate-400 uppercase font-bold tracking-wider text-[10px]">ID Cliente Stripe Cancellato</span>
-                <span className="font-mono text-slate-900 break-all">{gdprCertificate.stripeCustomerId}</span>
-              </div>
+              {!detectIsMobileApp() && (
+                <>
+                  <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1 border-b border-slate-200/40 pb-2.5">
+                    <span className="text-slate-400 uppercase font-bold tracking-wider text-[10px]">ID Sottoscrizione Stripe Disattivata</span>
+                    <span className="font-mono text-slate-900 break-all">{gdprCertificate.stripeSubscriptionId}</span>
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1 border-b border-slate-200/40 pb-2.5">
+                    <span className="text-slate-400 uppercase font-bold tracking-wider text-[10px]">ID Cliente Stripe Cancellato</span>
+                    <span className="font-mono text-slate-900 break-all">{gdprCertificate.stripeCustomerId}</span>
+                  </div>
+                </>
+              )}
               <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-1">
                 <span className="text-slate-400 uppercase font-bold tracking-wider text-[10px]">Codice Legal-Hash Certificato</span>
                 <span className="font-mono text-emerald-600 bg-emerald-50 border border-emerald-100 px-2.5 py-0.5 rounded font-bold print:bg-transparent print:border-none print:p-0">{gdprCertificate.hash}</span>
@@ -382,11 +553,134 @@ export default function LoginScreen() {
             <div className="flex flex-col sm:flex-row items-center gap-3 justify-end pt-4 no-print">
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={async () => {
+                  try {
+                    const { jsPDF } = await import("jspdf");
+                    const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+                    const formattedDate = new Date(gdprCertificate.timestamp).toLocaleString("it-IT", {
+                      timeZone: "Europe/Rome",
+                      dateStyle: "long",
+                      timeStyle: "medium",
+                    });
+
+                    // Header bar
+                    pdf.setFillColor(26, 58, 143);
+                    pdf.rect(0, 0, 210, 32, "F");
+
+                    pdf.setTextColor(255, 255, 255);
+                    pdf.setFont("helvetica", "bold");
+                    pdf.setFontSize(17);
+                    pdf.text("SforbiciaSmart Privacy - Certificato GDPR", 16, 15);
+                    pdf.setFont("helvetica", "normal");
+                    pdf.setFontSize(9.5);
+                    pdf.text("Adempimento Articolo 17 Regolamento UE 2016/679 (Diritto all'Oblio)", 16, 23);
+
+                    // Title & Intro
+                    pdf.setTextColor(15, 23, 42);
+                    pdf.setFont("helvetica", "bold");
+                    pdf.setFontSize(14);
+                    pdf.text("Certificato di Avvenuta Cancellazione Dati", 16, 46);
+
+                    pdf.setFont("helvetica", "normal");
+                    pdf.setFontSize(9.5);
+                    pdf.setTextColor(71, 85, 105);
+                    const introLines = pdf.splitTextToSize(
+                      "Si certifica con la presente che la richiesta di rimozione totale, definitiva e irreversibile di tutte le informazioni relative all'account registrato e ai saloni ad esso associati e' stata completata ed eseguita con successo.",
+                      178
+                    );
+                    pdf.text(introLines, 16, 54);
+
+                    // Details Box
+                    pdf.setFillColor(248, 250, 252);
+                    pdf.setDrawColor(226, 232, 240);
+                    pdf.roundedRect(16, 66, 178, 56, 3, 3, "FD");
+
+                    const details: Array<[string, string]> = [
+                      ["Identificativo Proprietario (SaaS Owner):", gdprCertificate.userId || "N/A"],
+                      ["Email di Riferimento Account:", gdprCertificate.userEmail || "N/A"],
+                      ["Data e Ora Adempimento:", formattedDate],
+                      ...(!detectIsMobileApp()
+                        ? ([
+                            ["ID Sottoscrizione Stripe Disattivata:", gdprCertificate.stripeSubscriptionId || "N/A"],
+                            ["ID Cliente Stripe Cancellato:", gdprCertificate.stripeCustomerId || "N/A"],
+                          ] as Array<[string, string]>)
+                        : []),
+                      ["Codice Legal-Hash Certificato:", gdprCertificate.hash || "N/A"],
+                    ];
+
+                    let yPos = 75;
+                    details.forEach(([label, val]) => {
+                      pdf.setFont("helvetica", "bold");
+                      pdf.setFontSize(8.5);
+                      pdf.setTextColor(100, 116, 139);
+                      pdf.text(label, 22, yPos);
+
+                      pdf.setFont("helvetica", "bold");
+                      pdf.setFontSize(9);
+                      pdf.setTextColor(15, 23, 42);
+                      pdf.text(String(val), 92, yPos);
+                      yPos += 8.2;
+                    });
+
+                    // Deleted Collections List
+                    yPos = 134;
+                    pdf.setFont("helvetica", "bold");
+                    pdf.setFontSize(10.5);
+                    pdf.setTextColor(15, 23, 42);
+                    pdf.text("Registri e Data Store Cancellati Permanentemente:", 16, yPos);
+
+                    yPos += 8;
+                    pdf.setFont("helvetica", "normal");
+                    pdf.setFontSize(8.5);
+                    pdf.setTextColor(51, 65, 85);
+
+                    gdprCertificate.collections.forEach((col, idx) => {
+                      const colX = idx % 2 === 0 ? 18 : 110;
+                      if (idx % 2 === 0 && idx > 0) {
+                        yPos += 7;
+                      }
+                      pdf.setTextColor(5, 150, 105);
+                      pdf.setFont("helvetica", "bold");
+                      pdf.text("[OK]", colX, yPos);
+                      pdf.setTextColor(51, 65, 85);
+                      pdf.setFont("helvetica", "normal");
+                      pdf.text(String(col), colX + 9, yPos);
+                    });
+
+                    // Footer Notice
+                    yPos += 16;
+                    pdf.setFillColor(254, 243, 199);
+                    pdf.setDrawColor(253, 230, 138);
+                    pdf.roundedRect(16, yPos, 178, 24, 3, 3, "FD");
+                    pdf.setFont("helvetica", "bold");
+                    pdf.setFontSize(8.5);
+                    pdf.setTextColor(146, 64, 14);
+                    pdf.text("Nota per il Titolare (Adempimento GDPR)", 22, yPos + 7);
+                    pdf.setFont("helvetica", "normal");
+                    pdf.setFontSize(8);
+                    const noteLines = pdf.splitTextToSize(
+                      "Conserva questo documento PDF per il tuo registro interno di adempimento GDPR. Tutte le credenziali di accesso e i dati operativi sono stati rimossi in modo definitivo dai sistemi SforbiciaSmart.",
+                      166
+                    );
+                    pdf.text(noteLines, 22, yPos + 13);
+
+                    // Bottom Seal
+                    pdf.setFont("helvetica", "bold");
+                    pdf.setFontSize(8);
+                    pdf.setTextColor(148, 163, 184);
+                    pdf.text("SforbiciaSmart GDPR Compliance Seal - 2026", 105, 285, { align: "center" });
+
+                    const cleanHash = (gdprCertificate.hash || "GDPR").replace(/[^a-zA-Z0-9_-]/g, "");
+                    void exportPdfFile(pdf, `Certificato_GDPR_SforbiciaSmart_${cleanHash}.pdf`);
+                  } catch (pdfErr) {
+                    console.error("Errore generazione PDF GDPR:", pdfErr);
+                    window.print();
+                  }
+                }}
                 className="w-full sm:w-auto bg-[#1a3a8f] hover:bg-[#152f73] text-white rounded-xl px-6 py-3.5 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-blue-950/10"
               >
-                <Printer className="w-4 h-4" />
-                Stampa / Salva PDF Certificato
+                <Download className="w-4 h-4" />
+                Scarica PDF Certificato
               </button>
               
               <button
@@ -413,30 +707,50 @@ export default function LoginScreen() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f0f2f5] flex items-center justify-center py-8 px-4 relative overflow-y-auto font-sans">
-      {/* Decorative Blur Blobs */}
-      <div className="absolute -top-40 -left-40 w-96 h-96 rounded-full bg-[#eef2ff] blur-3xl opacity-70 pointer-events-none" />
-      <div className="absolute -bottom-40 -right-40 w-[420px] h-[420px] rounded-full bg-blue-100 blur-3xl opacity-60 pointer-events-none" />
+    <div className="min-h-[100dvh] bg-[#f0f2f5] flex items-center justify-center py-8 px-4 relative overflow-x-hidden font-sans">
+      {/* Lightweight Decorative Radial Glows (GPU-friendly for iOS Safari) */}
+      <div
+        aria-hidden="true"
+        className="absolute -top-40 -left-40 w-96 h-96 rounded-full pointer-events-none"
+        style={{ background: "radial-gradient(circle, rgba(238,242,255,0.95) 0%, rgba(238,242,255,0) 70%)" }}
+      />
+      <div
+        aria-hidden="true"
+        className="absolute -bottom-40 -right-40 w-[420px] h-[420px] rounded-full pointer-events-none"
+        style={{ background: "radial-gradient(circle, rgba(219,234,254,0.85) 0%, rgba(219,234,254,0) 70%)" }}
+      />
 
       {/* Auth Card wrapper */}
       <div className="w-full max-w-md bg-white border border-gray-100/80 rounded-3xl p-6 md:p-8 shadow-xl shadow-gray-200/50 relative z-10 animate-fadeIn my-auto">
         
-        {/* Back to Login Button */}
-        {isRegister && (
-          <button
-            type="button"
-            onClick={() => {
-              setIsRegister(false);
-              setErrorCode("");
-              setErrorMessage("");
-              setValidationErrors({});
-            }}
-            className="mb-4 inline-flex items-center gap-1.5 text-xs font-bold text-[#1a3a8f] hover:text-[#152f73] transition-all bg-[#eef2ff]/50 hover:bg-[#eef2ff] px-3.5 py-1.5 rounded-xl border border-blue-100/30 cursor-pointer shadow-xs"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            Torna al Login / Accedi
-          </button>
-        )}
+        {/* Top Navigation Row: Back to Landing Page / Back to Login */}
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+          {onBackToLanding && (
+            <button
+              type="button"
+              onClick={onBackToLanding}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-600 hover:text-[#1a3a8f] transition-all bg-slate-100 hover:bg-[#eef2ff] px-3.5 py-1.5 rounded-xl cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Sito Web SforbiciaSmart
+            </button>
+          )}
+          {isRegister && (
+            <button
+              type="button"
+              onClick={() => {
+                setIsRegister(false);
+                setErrorCode("");
+                setErrorMessage("");
+                setValidationErrors({});
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#1a3a8f] hover:text-[#152f73] transition-all bg-[#eef2ff]/50 hover:bg-[#eef2ff] px-3.5 py-1.5 rounded-xl border border-blue-100/30 cursor-pointer shadow-xs"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Torna al Login
+            </button>
+          )}
+        </div>
 
         {/* Brand Header */}
         <div className="flex flex-col items-center mb-4">
@@ -472,20 +786,12 @@ export default function LoginScreen() {
         {errorCode === "auth/operation-not-allowed" && (
           <div className="mb-5 p-4 rounded-2xl bg-blue-50/70 border border-blue-200 text-blue-900 text-xs animate-fadeIn">
             <div className="flex items-center gap-2 mb-2 font-bold text-[#1a3a8f]">
-              <Shield className="w-4 h-4 shrink-0 text-[#1a3a8f] animate-pulse" />
-              <span>Limitazione Sandbox AI Studio</span>
+              <Shield className="w-4 h-4 shrink-0 text-[#1a3a8f]" />
+              <span>Accesso temporaneamente non disponibile</span>
             </div>
-            
-            <p className="mb-2 text-gray-700 font-medium leading-relaxed">
-              Il provider <strong>Email/Password</strong> non può essere abilitato manualmente a causa delle restrizioni del progetto sandbox.
+            <p className="text-gray-700 font-medium leading-relaxed">
+              Il metodo di accesso selezionato non è al momento attivo. Riprova più tardi o scrivi al supporto di SforbiciaSmart.
             </p>
-
-            <div className="bg-white/80 border border-blue-200/50 rounded-xl p-3 text-[11px] leading-relaxed">
-              <span className="font-extrabold text-[#1a3a8f] block mb-1">💡 Soluzione Immediata:</span>
-              <p className="text-gray-600 font-semibold leading-normal">
-                Usa il pulsante <strong className="text-[#1a3a8f] font-extrabold">"Accedi con Google"</strong> qui sotto. Funziona all'istante senza configurazioni aggiuntive!
-              </p>
-            </div>
           </div>
         )}
 
@@ -504,32 +810,67 @@ export default function LoginScreen() {
             <div className="bg-white/80 border border-amber-200/50 rounded-xl p-3 text-[11px] leading-relaxed">
               <span className="font-extrabold text-[#b45309] block mb-1">💡 Soluzione Alternativa Istantanea:</span>
               <p className="text-gray-600 font-semibold leading-normal">
-                Puoi sbloccarti subito cliccando su <strong className="text-[#1a3a8f] font-extrabold">"Accedi subito con Google"</strong> qui sotto. L'accesso tramite Google è abilitato, sicuro e immediato!
+                Puoi accedere subito usando <strong className="text-black font-extrabold">"Accedi con Apple"</strong> o <strong className="text-[#1a3a8f] font-extrabold">"Accedi con Google"</strong> qui sotto, oppure reimpostando la password.
               </p>
             </div>
           </div>
         )}
 
-        {/* Recommended Google Sign-In */}
-        <div className="space-y-2">
+        {/* Social Sign-In Buttons: Apple + Google with equal visual prominence (Apple HIG & Guideline 4.8 compliant) */}
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            onClick={handleAppleSignIn}
+            disabled={loading}
+            className="w-full flex items-center justify-center gap-2.5 border-2 border-black bg-black hover:bg-neutral-900 active:scale-[0.98] text-white font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md transition-all cursor-pointer outline-none disabled:opacity-60"
+          >
+            <svg className="w-4 h-4 shrink-0 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M17.05 20.28c-.98.95-2.05.8-3.08.35-1.09-.46-2.09-.48-3.24 0-1.44.62-2.2.44-3.06-.35C2.79 15.25 3.51 7.59 9.05 7.31c1.35.07 2.29.74 3.08.8 1.18-.24 2.31-.93 3.57-.84 1.51.12 2.65.72 3.4 1.8-3.12 1.87-2.38 5.98.48 7.13-.57 1.5-1.31 2.99-2.54 4.09l.01-.01zM12.03 7.25c-.15-2.23 1.66-4.07 3.74-4.25.29 2.58-2.34 4.5-3.74 4.25z" />
+            </svg>
+            Accedi con Apple
+          </button>
+
           <button
             type="button"
             onClick={handleGoogleSignIn}
             disabled={loading}
-            className="w-full flex items-center justify-center gap-2.5 border-2 border-[#1a3a8f]/10 bg-white hover:bg-[#eef2ff]/30 active:scale-[0.98] text-[#1a2035] font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md hover:border-[#1a3a8f]/30 transition-all cursor-pointer outline-none"
+            className="w-full flex items-center justify-center gap-2.5 border-2 border-[#1a3a8f]/10 bg-white hover:bg-[#eef2ff]/30 active:scale-[0.98] text-[#1a2035] font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md hover:border-[#1a3a8f]/30 transition-all cursor-pointer outline-none disabled:opacity-60"
           >
-            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none">
+            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
               <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
               <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" fill="#FBBC05"/>
               <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.53 12-4.53z" fill="#EA4335"/>
             </svg>
-            Accedi subito con Google
+            Accedi con Google
           </button>
-          
-          <div className="p-2 bg-[#eef2ff]/40 border border-blue-100/50 rounded-xl text-[10px] text-[#1a3a8f] font-semibold text-center leading-relaxed">
-            ✨ Google Sign-In è già pre-configurato e pronto all'uso!
-          </div>
+          <p className="text-[10px] text-gray-400 text-center leading-relaxed px-1 pt-0.5">
+            Accedendo con Apple o Google confermi di accettare i{" "}
+            <button
+              type="button"
+              onClick={() => openLegalPage("/termini")}
+              className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+            >
+              Termini
+            </button>
+            , il{" "}
+            <button
+              type="button"
+              onClick={() => openLegalPage("/dpa")}
+              className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+            >
+              DPA
+            </button>{" "}
+            e la{" "}
+            <button
+              type="button"
+              onClick={() => openLegalPage("/privacy")}
+              className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+            >
+              Privacy Policy
+            </button>
+            .
+          </p>
         </div>
 
         {/* Divider */}
@@ -560,7 +901,7 @@ export default function LoginScreen() {
                       placeholder="Mario"
                       value={firstName}
                       onChange={(e) => setFirstName(e.target.value)}
-                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-[#1a2035] font-medium outline-none transition-all ${
+                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
                         validationErrors.firstName ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
                       }`}
                     />
@@ -584,7 +925,7 @@ export default function LoginScreen() {
                       placeholder="Rossi"
                       value={lastName}
                       onChange={(e) => setLastName(e.target.value)}
-                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-[#1a2035] font-medium outline-none transition-all ${
+                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
                         validationErrors.lastName ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
                       }`}
                     />
@@ -595,48 +936,43 @@ export default function LoginScreen() {
                 </div>
               </div>
 
-              {/* Role Selection */}
+              {/* Phone number with country prefix */}
               <div className="space-y-1 animate-fadeIn">
-                <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                  Tipo di Account / Ruolo
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500 mb-1">
+                  Numero di Telefono / Cellulare *
                 </label>
-                <div className="w-full">
-                  <div className="py-2.5 px-3.5 rounded-xl text-xs font-bold border-2 border-[#1a3a8f] bg-[#eef2ff]/40 text-[#1a3a8f] flex items-center justify-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    Titolare (Admin)
-                  </div>
-                </div>
-              </div>
-
-              {/* Tenant ID input (only if collaborator) */}
-              {role === "barbiere" && (
-                <div className="space-y-1 animate-slideDown">
-                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                    Codice Negozio (Tenant ID) *
-                  </label>
-                  <div className="relative">
+                <div className="flex gap-2">
+                  <select
+                    value={phonePrefix}
+                    onChange={(e) => setPhonePrefix(e.target.value)}
+                    className="bg-gray-50 border border-gray-200 rounded-xl px-2.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-semibold outline-none focus:border-[#1a3a8f] cursor-pointer"
+                  >
+                    {COUNTRY_PREFIXES.map((cp) => (
+                      <option key={cp.code} value={cp.code}>
+                        {cp.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="relative flex-1">
                     <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-gray-400">
-                      <Store className="w-3.5 h-3.5" />
+                      <Phone className="w-3.5 h-3.5" />
                     </span>
                     <input
-                      type="text"
+                      type="tel"
                       required
-                      placeholder="Incolla l'ID fornito dal titolare"
-                      value={tenantId}
-                      onChange={(e) => setTenantId(e.target.value.trim())}
-                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-[#1a2035] font-medium outline-none transition-all ${
-                        validationErrors.tenantId ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
+                      placeholder="333 1234567"
+                      value={phoneBody}
+                      onChange={(e) => setPhoneBody(e.target.value)}
+                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
+                        validationErrors.phone ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
                       }`}
                     />
                   </div>
-                  {validationErrors.tenantId && (
-                    <span className="text-[10px] text-red-500 font-bold block mt-1">{validationErrors.tenantId}</span>
-                  )}
-                  <p className="text-[10px] text-gray-400 leading-normal">
-                    Fatti dare il <strong>Codice Negozio (Tenant ID)</strong> dal proprietario. Lo trova nella sua scheda "Info Account" in SforbiciaSmart.
-                  </p>
                 </div>
-              )}
+                {validationErrors.phone && (
+                  <span className="text-[10px] text-red-500 font-bold mt-1 block">{validationErrors.phone}</span>
+                )}
+              </div>
             </>
           )}
 
@@ -655,7 +991,7 @@ export default function LoginScreen() {
                 placeholder="nome@salone.it"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-[#1a2035] font-medium outline-none transition-all ${
+                className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
                   validationErrors.email ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
                 }`}
               />
@@ -695,7 +1031,7 @@ export default function LoginScreen() {
                 placeholder="Almeno 6 caratteri"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-[#1a2035] font-medium outline-none transition-all ${
+                className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
                   validationErrors.password ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
                 }`}
               />
@@ -704,6 +1040,69 @@ export default function LoginScreen() {
               <span className="text-[10px] text-red-500 font-bold mt-1 block">{validationErrors.password}</span>
             )}
           </div>
+
+          {isRegister && (
+            <div className="pt-1 space-y-1 animate-fadeIn">
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={acceptedLegal}
+                  onChange={(e) => {
+                    setAcceptedLegal(e.target.checked);
+                    if (e.target.checked && validationErrors.acceptedLegal) {
+                      setValidationErrors((prev) => {
+                        const next = { ...prev };
+                        delete next.acceptedLegal;
+                        return next;
+                      });
+                    }
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-gray-300 text-[#1a3a8f] focus:ring-[#1a3a8f] cursor-pointer shrink-0 accent-[#1a3a8f]"
+                />
+                <span className="text-[11px] text-gray-600 leading-relaxed">
+                  Dichiaro di accettare i{" "}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openLegalPage("/termini");
+                    }}
+                    className="text-[#1a3a8f] font-bold hover:underline cursor-pointer"
+                  >
+                    Termini di Servizio
+                  </button>{" "}
+                  e l&apos;
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openLegalPage("/dpa");
+                    }}
+                    className="text-[#1a3a8f] font-bold hover:underline cursor-pointer"
+                  >
+                    Accordo DPA (Art. 28 GDPR)
+                  </button>
+                  , e confermo di aver letto l&apos;
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      openLegalPage("/privacy");
+                    }}
+                    className="text-[#1a3a8f] font-bold hover:underline cursor-pointer"
+                  >
+                    Informativa Privacy
+                  </button>
+                  . *
+                </span>
+              </label>
+              {validationErrors.acceptedLegal && (
+                <span className="text-[10px] text-red-500 font-bold block pl-6">
+                  {validationErrors.acceptedLegal}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Submit Button */}
           <button
@@ -742,11 +1141,31 @@ export default function LoginScreen() {
           >
             {isRegister ? "Ritorna alla schermata di login" : "Crea un account gestore"}
           </button>
-        </div>
-
-        {/* Info Sandbox */}
-        <div className="mt-4 p-2.5 bg-blue-50/40 border border-blue-100/40 rounded-xl text-[10px] text-gray-500 font-medium text-center leading-normal">
-          💡 <strong>Protip:</strong> Puoi inserire un'email fittizia per registrare e testare subito diversi ruoli contemporaneamente!
+          <div className="mt-3 pt-2.5 border-t border-gray-100 w-full flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] text-gray-400 font-medium">
+            <button
+              type="button"
+              onClick={() => openLegalPage("/privacy")}
+              className="hover:text-[#1a3a8f] underline-offset-2 hover:underline cursor-pointer"
+            >
+              Privacy Policy
+            </button>
+            <span aria-hidden="true">•</span>
+            <button
+              type="button"
+              onClick={() => openLegalPage("/termini")}
+              className="hover:text-[#1a3a8f] underline-offset-2 hover:underline cursor-pointer"
+            >
+              Termini di Servizio
+            </button>
+            <span aria-hidden="true">•</span>
+            <button
+              type="button"
+              onClick={() => openLegalPage("/dpa")}
+              className="hover:text-[#1a3a8f] underline-offset-2 hover:underline cursor-pointer"
+            >
+              DPA (Art. 28)
+            </button>
+          </div>
         </div>
 
         {/* FORGOT PASSWORD MODAL */}
@@ -803,7 +1222,7 @@ export default function LoginScreen() {
                       placeholder="es: nome@esempio.com"
                       value={forgotEmail}
                       onChange={(e) => setForgotEmail(e.target.value)}
-                      className="w-full bg-gray-50 border border-gray-200 rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-[#1a2035] font-medium outline-none focus:border-[#1a3a8f] transition-all"
+                      className="w-full bg-gray-50 border border-gray-200 rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none focus:border-[#1a3a8f] transition-all"
                     />
                   </div>
                 </div>

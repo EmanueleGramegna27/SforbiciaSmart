@@ -1,0 +1,3 @@
+# SforbiciaSmart - app-ads.txt per Google AdMob (https://sforbiciasmart.app/app-ads.txt)
+# Dopo l'approvazione dell'account Google AdMob, sostituisci pub-XXXXXXXXXXXXXXXX con il tuo Publisher ID reale e rimuovi il simbolo #:
+# google.com, pub-XXXXXXXXXXXXXXXX, DIRECT, f08c47fec0942fa0

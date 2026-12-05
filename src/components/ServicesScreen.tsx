@@ -1,5 +1,7 @@
 import React, { useState, useMemo } from "react";
+import { createPortal } from "react-dom";
 import { useBusiness } from "../context/BusinessContext";
+import { useNotification } from "../context/NotificationContext";
 import { 
   collection, 
   addDoc, 
@@ -22,17 +24,22 @@ import {
   X,
   AlertCircle,
   Filter,
-  Percent
+  Percent,
+  Search
 } from "lucide-react";
 import { Service, Category } from "../types";
 
 export default function ServicesScreen() {
-  const { user, salons, services, categories, loading, userRole } = useBusiness();
+  const { user, ownerId, salons, services, categories, loading, userRole, receptionistPermissions } = useBusiness();
+  const { showWarning } = useNotification();
+  const isOwner = userRole === "owner";
+  const canManageServices = isOwner || receptionistPermissions.canManageServices;
   
   // Category management inline states
   const [newCatName, setNewCatName] = useState("");
   const [savingCat, setSavingCat] = useState(false);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   // Service modal states
   const [serviceModalOpen, setServiceModalOpen] = useState(false);
@@ -79,12 +86,21 @@ export default function ServicesScreen() {
   // Filtered Services List
   const filteredServices = useMemo(() => {
     if (!services || !Array.isArray(services)) return [];
-    const servs = services.filter((s) => s.name); // anti-crash filter
-    if (selectedCategoryFilter === "all") {
-      return servs;
+    let servs = services.filter((s) => s.name); // anti-crash filter
+    if (selectedCategoryFilter !== "all") {
+      servs = servs.filter((s) => s.categoryId === selectedCategoryFilter);
     }
-    return servs.filter((s) => s.categoryId === selectedCategoryFilter);
-  }, [services, selectedCategoryFilter]);
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase().trim();
+      servs = servs.filter((s) => {
+        const catName = (categoryMap[s.categoryId] || "").toLowerCase();
+        const servName = (s.name || "").toLowerCase();
+        const priceStr = s.price ? s.price.toString() : "";
+        return servName.includes(q) || catName.includes(q) || priceStr.includes(q);
+      });
+    }
+    return servs;
+  }, [services, selectedCategoryFilter, searchQuery, categoryMap]);
 
   // Form Reset
   const openCreateServiceModal = () => {
@@ -114,14 +130,23 @@ export default function ServicesScreen() {
   // Create Category
   const handleCreateCategory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || !ownerId) return;
+    if (salons.length === 0) {
+      showWarning(
+        isOwner
+          ? "Crea prima almeno una sede nella sezione Sedi prima di creare categorie o servizi."
+          : "Nessuna sede attiva: chiedi al Titolare di creare e assegnare almeno un salone prima di creare categorie o servizi.",
+        "Sede obbligatoria"
+      );
+      return;
+    }
     if (!newCatName.trim()) return;
 
     setSavingCat(true);
     try {
       const savePromise = addDoc(collection(db, "categories"), {
         name: newCatName.trim(),
-        ownerId: user.uid,
+        ownerId: ownerId,
         createdAt: new Date()
       });
 
@@ -170,7 +195,7 @@ export default function ServicesScreen() {
   // Save Service
   const handleSaveService = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || !ownerId) return;
 
     if (!serviceName.trim()) {
       setErrorMsg("Il nome del servizio è obbligatorio.");
@@ -200,7 +225,9 @@ export default function ServicesScreen() {
 
     try {
       const catName = categoryMap[serviceCategoryId] || "";
-      const commPercentageNum = Math.max(0, Math.min(100, parseFloat(serviceCommissionPercentage) || 0));
+      const commPercentageNum = isOwner
+        ? Math.max(0, Math.min(100, parseFloat(serviceCommissionPercentage) || 0))
+        : (selectedService?.commissionPercentage ?? 0);
       const payload = {
         name: serviceName.trim(),
         price: priceNum,
@@ -209,7 +236,7 @@ export default function ServicesScreen() {
         categoryName: catName,
         salonIds: selectedSalonIds,
         commissionPercentage: commPercentageNum,
-        ownerId: user.uid,
+        ownerId: ownerId,
         updatedAt: new Date()
       };
 
@@ -268,15 +295,13 @@ export default function ServicesScreen() {
 
   if (loading) {
     return (
-      <div className="space-y-4">
-        <div className="h-8 w-48 bg-slate-200 rounded-2xl animate-pulse" />
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 h-96 skeleton lg:col-span-1 shadow-2xs" />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 lg:col-span-3">
-            {[1, 2, 4].map(n => (
-              <div key={n} className="bg-white border border-slate-200/80 rounded-3xl p-6 h-40 skeleton shadow-2xs" />
-            ))}
-          </div>
+      <div className="space-y-6">
+        <div className="h-8 w-64 bg-slate-200 rounded-2xl animate-pulse" />
+        <div className="h-28 bg-white border border-slate-200/80 rounded-3xl p-5 shadow-2xs animate-pulse" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-5">
+          {[1, 2, 3, 4, 5, 6].map(n => (
+            <div key={n} className="bg-white border border-slate-200/80 rounded-3xl p-6 h-56 shadow-2xs animate-pulse" />
+          ))}
         </div>
       </div>
     );
@@ -286,60 +311,102 @@ export default function ServicesScreen() {
     <div className="space-y-6 animate-pageFade">
       
       {/* Header Panel */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl md:text-3xl font-bold tracking-tight text-[#1a2035]">
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-7 shadow-2xs">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-[#1a3a8f] bg-[#eef2ff] border border-[#1a3a8f]/10 px-2.5 py-0.5 rounded-full shadow-2xs">
+              Listino & Servizi
+            </span>
+          </div>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-[#1a2035]">
             Servizi di Trattamento & Listini
           </h1>
-          <p className="text-slate-500 text-sm mt-1">
-            Definisci i servizi del salone, i prezzi di listino, i tempi di posa e le sedi in cui sono operabili.
+          <p className="text-slate-500 text-xs sm:text-sm leading-relaxed max-w-2xl">
+            Definisci i servizi del salone, i prezzi di listino, i tempi di posa e le sedi operative in cui sono abilitati.
           </p>
         </div>
-        {userRole === "owner" && (
+        {canManageServices && (
           <button
             onClick={openCreateServiceModal}
-            disabled={categories.length === 0}
-            className="bg-[#1a3a8f] hover:bg-[#152f73] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl px-5 py-2.5 text-xs font-semibold shadow-sm shadow-[#1a3a8f]/20 flex items-center gap-2 transition-all active:scale-[0.98] cursor-pointer shrink-0"
+            disabled={categories.length === 0 || salons.length === 0}
+            className="bg-[#1a3a8f] hover:bg-[#132c6e] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl px-5 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all active:scale-[0.98] cursor-pointer shrink-0"
           >
             <Plus className="w-4 h-4" />
-            Nuovo Servizio
+            <span>Nuovo Servizio</span>
           </button>
         )}
       </div>
 
-      {/* Horizontal scrollable categories filter on mobile/tablet */}
-      <div className="lg:hidden bg-white/90 backdrop-blur-xs border border-slate-200/80 rounded-3xl p-4 md:p-5 shadow-2xs mb-4 space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-bold text-[#1a2035] flex items-center gap-2 tracking-tight">
-            <div className="w-7 h-7 rounded-xl bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/10 flex items-center justify-center shadow-2xs">
-              <Tag className="w-3.5 h-3.5" />
-            </div>
-            Categorie Trattamenti
-          </h3>
-          {userRole === "owner" && (
-            <form onSubmit={handleCreateCategory} className="flex gap-1.5 max-w-[170px] sm:max-w-xs w-full min-w-0">
+      {/* Categories & Search Toolbar Card */}
+      <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-6 shadow-2xs space-y-4">
+        {/* Top line: Search Bar + Quick Add Category form */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+          {/* Live Search */}
+          <div className="relative flex-1 min-w-0 max-w-md">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              placeholder="Cerca per nome servizio o categoria..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full pl-9 pr-9 py-2.5 bg-slate-50/80 hover:bg-slate-100/60 focus:bg-white border border-slate-200/80 rounded-2xl text-xs sm:text-sm font-medium text-[#1a2035] placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#1a3a8f]/15 focus:border-[#1a3a8f] transition-all"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 rounded-full cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {/* Quick Add Category (Owner or delegated Receptionist) */}
+          {canManageServices && (
+            <form onSubmit={handleCreateCategory} className="flex items-center gap-2 shrink-0">
               <input
                 type="text"
-                required
-                placeholder="Nuova..."
+                disabled={salons.length === 0}
+                placeholder={salons.length === 0 ? "Crea prima almeno una sede..." : "Nuova categoria (es: Barba, Colore)..."}
                 value={newCatName}
                 onChange={(e) => setNewCatName(e.target.value)}
-                className="w-full min-w-0 bg-slate-50/80 border border-slate-200/80 rounded-xl px-2.5 py-1 text-xs focus:bg-white focus:border-[#1a3a8f] outline-none text-[#1a2035] transition-all"
+                className="w-full sm:w-64 bg-slate-50/80 hover:bg-slate-100/60 focus:bg-white disabled:opacity-60 disabled:cursor-not-allowed border border-slate-200/80 rounded-2xl px-3.5 py-2.5 text-xs sm:text-sm font-medium text-[#1a2035] placeholder:text-slate-400 outline-none focus:ring-2 focus:ring-[#1a3a8f]/15 focus:border-[#1a3a8f] transition-all"
               />
               <button
                 type="submit"
-                disabled={savingCat}
-                className="bg-[#1a3a8f] text-white p-1.5 rounded-xl hover:bg-[#152f73] cursor-pointer shrink-0 flex items-center justify-center transition-all active:scale-95 shadow-2xs"
+                disabled={savingCat || !newCatName.trim() || salons.length === 0}
+                className="bg-[#1a3a8f] hover:bg-[#132c6e] disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-2xl px-4 py-2.5 text-xs font-bold uppercase tracking-wider shadow-2xs flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 shrink-0"
+                title={salons.length === 0 ? "Crea prima almeno una sede nella sezione Sedi" : "Aggiungi Categoria"}
               >
-                {savingCat ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                {savingCat ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+                <span className="hidden xs:inline">Aggiungi</span>
               </button>
             </form>
           )}
         </div>
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-thin select-none">
+
+        {salons.length === 0 && (
+          <div className="p-3 rounded-2xl bg-red-50 border border-red-200/80 text-red-700 text-xs font-semibold flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {isOwner
+                ? "Crea prima almeno una sede nella sezione Sedi per poter creare categorie e servizi di listino."
+                : "Nessuna sede attiva: chiedi al Titolare di creare e assegnare almeno un salone prima di creare categorie o servizi."}
+            </span>
+          </div>
+        )}
+
+        {/* Categories Pills Row */}
+        <div className="pt-3 border-t border-slate-100 flex items-center gap-2 overflow-x-auto pb-1 select-none scrollbar-thin">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0 mr-1 flex items-center gap-1.5">
+            <Filter className="w-3 h-3 text-[#1a3a8f]" />
+            Categorie:
+          </span>
+
           <button
             onClick={() => setSelectedCategoryFilter("all")}
-            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 transition-all active:scale-95 ${
+            className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 transition-all active:scale-95 cursor-pointer ${
               selectedCategoryFilter === "all"
                 ? "bg-[#1a3a8f] text-white shadow-2xs"
                 : "bg-slate-100 text-slate-600 hover:bg-slate-200"
@@ -347,6 +414,7 @@ export default function ServicesScreen() {
           >
             Tutti ({services.length})
           </button>
+
           {categories.map((cat) => {
             const serviceCount = services.filter(s => s.categoryId === cat.id).length;
             const isSelected = selectedCategoryFilter === cat.id;
@@ -354,21 +422,21 @@ export default function ServicesScreen() {
               <div 
                 key={cat.id} 
                 className={`relative flex items-center shrink-0 gap-1 rounded-full pl-3.5 pr-2 py-1 transition-all ${
-                  isSelected ? "bg-[#eef2ff] border border-[#1a3a8f]/20 shadow-2xs" : "bg-slate-100 border border-transparent"
+                  isSelected 
+                    ? "bg-[#eef2ff] border border-[#1a3a8f]/30 text-[#1a3a8f] font-bold shadow-2xs" 
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200/80 border border-transparent font-medium"
                 }`}
               >
                 <button
                   onClick={() => setSelectedCategoryFilter(cat.id)}
-                  className={`text-xs font-semibold whitespace-nowrap transition-all ${
-                    isSelected ? "text-[#1a3a8f] font-bold" : "text-slate-600"
-                  }`}
+                  className="text-xs whitespace-nowrap cursor-pointer"
                 >
                   {cat.name} ({serviceCount})
                 </button>
-                {userRole === "owner" && (
+                {canManageServices && (
                   <button
                     onClick={() => handleDeleteCategory(cat.id)}
-                    className="p-1 text-slate-400 hover:text-red-500 rounded-full hover:bg-red-50 transition-all active:scale-95 cursor-pointer"
+                    className="p-1 text-slate-400 hover:text-red-500 rounded-full hover:bg-red-50 transition-all active:scale-95 cursor-pointer ml-0.5"
                     title="Cancella Categoria"
                   >
                     <X className="w-3 h-3" />
@@ -380,107 +448,8 @@ export default function ServicesScreen() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-        
-        {/* Categories panel (Left 1 Col) - Hidden on mobile, shown on large screens */}
-        <div className="hidden lg:block space-y-6 lg:col-span-1">
-          {/* Create Category form card */}
-          <div className="bg-white border border-slate-200/80 rounded-3xl p-5 shadow-2xs space-y-4">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/10 flex items-center justify-center shadow-2xs">
-                <Tag className="w-4 h-4" />
-              </div>
-              <h3 className="text-base font-bold text-[#1a2035] tracking-tight">
-                Categorie Trattamenti
-              </h3>
-            </div>
-
-            {userRole === "owner" ? (
-              <form onSubmit={handleCreateCategory} className="flex gap-2 w-full min-w-0">
-                <input
-                  type="text"
-                  required
-                  placeholder="Es: Taglio, Colore..."
-                  value={newCatName}
-                  onChange={(e) => setNewCatName(e.target.value)}
-                  className="flex-1 min-w-0 bg-slate-50/80 border border-slate-200/80 rounded-2xl px-3.5 py-2 text-xs focus:bg-white focus:border-[#1a3a8f] outline-none w-full text-[#1a2035] transition-all placeholder:text-slate-400 font-medium"
-                />
-                <button
-                  type="submit"
-                  disabled={savingCat}
-                  className="bg-[#1a3a8f] text-white p-2 rounded-2xl hover:bg-[#152f73] cursor-pointer shrink-0 flex items-center justify-center transition-all active:scale-95 shadow-2xs"
-                >
-                  {savingCat ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-                </button>
-              </form>
-            ) : (
-              <div className="bg-slate-50 border border-slate-200/70 rounded-2xl p-2.5 text-center text-[10px] font-semibold text-slate-400">
-                Sola lettura (Accesso limitato)
-              </div>
-            )}
-
-            {/* List and Selector filters combined */}
-            <div className="pt-2 border-t border-slate-100 space-y-1">
-              <label className="block text-[9px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                Filtra / Gestisci
-              </label>
-              
-              <button
-                onClick={() => setSelectedCategoryFilter("all")}
-                className={`w-full flex items-center justify-between px-3.5 py-2 rounded-2xl text-xs font-semibold text-left transition-all active:scale-[0.98] ${
-                  selectedCategoryFilter === "all"
-                    ? "bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/15 shadow-2xs font-bold"
-                    : "text-slate-600 hover:bg-slate-50 border border-transparent"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Filter className="w-3.5 h-3.5" />
-                  Mostra Tutti
-                </span>
-                <span className="bg-white px-2 py-0.5 rounded-full text-[10px] text-slate-600 border border-slate-200/80 font-bold min-w-5 text-center shadow-2xs">
-                  {services.length}
-                </span>
-              </button>
-
-              {categories.map((cat) => {
-                const serviceCount = services.filter(s => s.categoryId === cat.id).length;
-                const isSelected = selectedCategoryFilter === cat.id;
-                return (
-                  <div key={cat.id} className="group/cat flex items-center justify-between rounded-2xl hover:bg-slate-50 transition-colors">
-                    <button
-                      onClick={() => setSelectedCategoryFilter(cat.id)}
-                      className={`flex-1 flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-left rounded-2xl transition-all ${
-                        isSelected
-                          ? "bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/15 shadow-2xs font-bold"
-                          : "text-slate-600 border border-transparent"
-                      }`}
-                    >
-                      <Tag className="w-3 h-3 text-slate-400 shrink-0" />
-                      <span className="truncate">{cat.name}</span>
-                    </button>
-                    <div className="flex items-center gap-1 pr-2">
-                      <span className="bg-white px-2 py-0.5 rounded-full text-[9px] text-slate-500 border border-slate-200/80 font-bold min-w-5 text-center shadow-2xs">
-                        {serviceCount}
-                      </span>
-                      {userRole === "owner" && (
-                        <button
-                          onClick={() => handleDeleteCategory(cat.id)}
-                          className="p-1.5 text-slate-400 hover:text-red-500 rounded-xl hover:bg-red-50 transition-all text-center cursor-pointer opacity-0 group-hover/cat:opacity-100 active:scale-95"
-                          title="Cancella Categoria"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* Services List (Right 3 Cols) */}
-        <div className="lg:col-span-3 space-y-4">
+      {/* Main Services Full-Width Area */}
+      <div className="space-y-4">
           
           {categories.length === 0 && (
             <div className="p-4.5 rounded-3xl bg-amber-50/90 border border-amber-200/80 text-amber-800 text-xs font-semibold flex items-start gap-3 shadow-2xs">
@@ -496,33 +465,45 @@ export default function ServicesScreen() {
 
           {filteredServices.length === 0 ? (
             <div className="bg-white border border-slate-200/80 rounded-3xl p-12 text-center shadow-2xs">
-              <div className="w-14 h-14 rounded-2xl bg-slate-100 border border-slate-200/60 flex items-center justify-center mx-auto mb-4 text-slate-400 shadow-2xs">
+              <div className="w-14 h-14 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/10 flex items-center justify-center mx-auto mb-4 text-[#1a3a8f] shadow-2xs">
                 <Scissors className="w-6 h-6" />
               </div>
               <h3 className="text-lg font-bold text-[#1a2035] tracking-tight mb-1">
-                Nessun servizio in questa categoria
+                {searchQuery ? "Nessun servizio corrisponde alla ricerca" : "Nessun servizio in questa categoria"}
               </h3>
               <p className="text-slate-500 text-xs max-w-xs mx-auto mb-5 leading-relaxed">
-                Utilizza il pulsante in alto a destra "Nuovo Servizio" per inserire la prima voce di listino.
+                {searchQuery 
+                  ? `Nessun risultato per "${searchQuery}". Prova con altri termini o azzera il filtro.` 
+                  : "Utilizza il pulsante in alto a destra \"Nuovo Servizio\" per inserire la prima voce di listino."}
               </p>
-              {categories.length > 0 && (
+              {searchQuery ? (
                 <button
-                  onClick={openCreateServiceModal}
-                  className="bg-[#1a3a8f] text-white rounded-2xl text-xs font-semibold shadow-sm shadow-[#1a3a8f]/20 px-5 py-2.5 hover:bg-[#152f73] transition-all active:scale-[0.98] cursor-pointer"
+                  type="button"
+                  onClick={() => setSearchQuery("")}
+                  className="bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl text-xs font-semibold px-5 py-2.5 transition-all cursor-pointer"
                 >
-                  Crea Servizio
+                  Azzera ricerca
                 </button>
+              ) : (
+                canManageServices && categories.length > 0 && (
+                  <button
+                    onClick={openCreateServiceModal}
+                    className="bg-[#1a3a8f] hover:bg-[#132c6e] text-white rounded-2xl text-xs font-bold uppercase tracking-wider shadow-2xs px-5 py-2.5 transition-all active:scale-[0.98] cursor-pointer"
+                  >
+                    Crea Servizio
+                  </button>
+                )
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 md:gap-5 max-h-[580px] overflow-y-auto custom-sidebar-scroll pr-1 pb-1">
               {filteredServices.map((service) => (
                 <div 
                   key={service.id}
                   className="bg-white border border-slate-200/80 rounded-3xl p-5 md:p-6 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between group relative"
                 >
                   {/* Actions inside card */}
-                  {userRole === "owner" && (
+                  {canManageServices && (
                     <div className="absolute top-4.5 right-4.5 flex items-center gap-1 opacity-80 group-hover:opacity-100 transition-opacity">
                       <button
                         onClick={() => openEditServiceModal(service)}
@@ -562,7 +543,7 @@ export default function ServicesScreen() {
                         <Clock className="w-3.5 h-3.5 shrink-0 text-slate-400" />
                         <span>{service.duration} Min</span>
                       </div>
-                      {service.commissionPercentage !== undefined && service.commissionPercentage > 0 && (
+                      {isOwner && service.commissionPercentage !== undefined && service.commissionPercentage > 0 && (
                         <div className="flex items-center gap-1 bg-[#eef2ff] border border-[#1a3a8f]/15 text-[#1a3a8f] px-3 py-1 rounded-full shadow-2xs">
                           <Percent className="w-3.5 h-3.5 shrink-0 text-[#1a3a8f]" />
                           <span>Provv: {service.commissionPercentage}%</span>
@@ -605,11 +586,10 @@ export default function ServicesScreen() {
             </div>
           )}
         </div>
-      </div>
 
       {/* Service create/edit modal */}
-      {serviceModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
+      {serviceModalOpen && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-12 md:pt-20 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" onClick={() => setServiceModalOpen(false)} />
           
           <div className="relative bg-white border border-slate-200/80 w-full max-w-lg rounded-3xl shadow-2xl z-10 overflow-hidden animate-fadeIn flex flex-col max-h-[85vh]">
@@ -690,29 +670,31 @@ export default function ServicesScreen() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                  Percentuale Collaboratore (%)
-                </label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="1"
-                    placeholder="Es: 10"
-                    value={serviceCommissionPercentage}
-                    onChange={(e) => setServiceCommissionPercentage(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-2.5 text-sm focus:border-[#1a3a8f] focus:bg-white outline-none transition-all placeholder:text-slate-400 font-medium text-[#1a2035] pr-10"
-                  />
-                  <div className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
-                    <Percent className="w-4 h-4" />
+              {isOwner && (
+                <div>
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                    Percentuale Collaboratore (%)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="1"
+                      placeholder="Es: 10"
+                      value={serviceCommissionPercentage}
+                      onChange={(e) => setServiceCommissionPercentage(e.target.value)}
+                      className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-2.5 text-sm focus:border-[#1a3a8f] focus:bg-white outline-none transition-all placeholder:text-slate-400 font-medium text-[#1a2035] pr-10"
+                    />
+                    <div className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none">
+                      <Percent className="w-4 h-4" />
+                    </div>
                   </div>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    La percentuale di provvigione spettante al collaboratore che esegue questo servizio.
+                  </p>
                 </div>
-                <p className="text-[10px] text-slate-400 mt-1">
-                  La percentuale di provvigione spettante al collaboratore che esegue questo servizio.
-                </p>
-              </div>
+              )}
 
               <div>
                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-600 mb-1.5">
@@ -803,11 +785,12 @@ export default function ServicesScreen() {
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
       {/* Custom delete confirmation modal */}
-      {deleteTarget && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
+      {deleteTarget && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" onClick={() => setDeleteTarget(null)} />
           
           <div className="relative bg-white border border-slate-200/80 w-full max-w-md rounded-3xl shadow-2xl z-10 overflow-hidden p-6 animate-fadeIn">
@@ -887,7 +870,8 @@ export default function ServicesScreen() {
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

@@ -1,15 +1,52 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { collection, query, where, onSnapshot, doc, getDoc, setDoc } from "firebase/firestore";
-import { onAuthStateChanged, User } from "firebase/auth";
+import { onAuthStateChanged, signOut, User } from "firebase/auth";
 import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
-import { Salon, Service, Category, Customer, BusinessSettings } from "../types";
+import { authFetch } from "../lib/api";
+import { getPlanLimits } from "../lib/plans";
+import { Salon, Service, Category, Customer, BusinessSettings, UserProfile, ReceptionistPermissions } from "../types";
+
+export interface ResolvedReceptionistPermissions {
+  canExportExcel: boolean;
+  canManageInventory: boolean;
+  canManageServices: boolean;
+  canUseLookStudio: boolean;
+}
+
+const ALL_PERMISSIONS_GRANTED: ResolvedReceptionistPermissions = {
+  canExportExcel: true,
+  canManageInventory: true,
+  canManageServices: true,
+  canUseLookStudio: true,
+};
+
+const DEFAULT_RECEPTIONIST_PERMISSIONS: ResolvedReceptionistPermissions = {
+  canExportExcel: false,
+  canManageInventory: false,
+  canManageServices: false,
+  canUseLookStudio: false,
+};
+
+function resolvePermissions(raw?: ReceptionistPermissions | null): ResolvedReceptionistPermissions {
+  return {
+    canExportExcel: Boolean(raw?.canExportExcel),
+    canManageInventory: Boolean(raw?.canManageInventory),
+    canManageServices: Boolean(raw?.canManageServices),
+    canUseLookStudio: Boolean(raw?.canUseLookStudio),
+  };
+}
 
 interface BusinessContextType {
   user: User | null;
+  userProfile: UserProfile | null;
   ownerId: string | null;
-  userRole: "owner" | "receptionist";
+  userRole: "owner" | "receptionist" | "operator";
+  currentTeamMemberName: string | null;
+  receptionistPermissions: ResolvedReceptionistPermissions;
   loading: boolean;
   salons: Salon[];
+  allSalons: Salon[];
+  pausedSalonsCount: number;
   services: Service[];
   categories: Category[];
   customers: Customer[];
@@ -17,14 +54,23 @@ interface BusinessContextType {
   resetPermissionError: () => void;
   userSalonIds: string[] | null;
   businessSettings: BusinessSettings | null;
+  isEmailVerified: boolean;
+  verificationDaysRemaining: number;
+  isVerificationGracePeriodExpired: boolean;
+  sendVerificationEmail: () => Promise<{ success: boolean; message: string; simulated?: boolean }>;
 }
 
 const BusinessContext = createContext<BusinessContextType>({
   user: null,
+  userProfile: null,
   ownerId: null,
   userRole: "owner",
+  currentTeamMemberName: null,
+  receptionistPermissions: ALL_PERMISSIONS_GRANTED,
   loading: true,
   salons: [],
+  allSalons: [],
+  pausedSalonsCount: 0,
   services: [],
   categories: [],
   customers: [],
@@ -32,37 +78,180 @@ const BusinessContext = createContext<BusinessContextType>({
   resetPermissionError: () => {},
   userSalonIds: null,
   businessSettings: null,
+  isEmailVerified: true,
+  verificationDaysRemaining: 3,
+  isVerificationGracePeriodExpired: false,
+  sendVerificationEmail: async () => ({ success: false, message: "" }),
 });
 
 export function BusinessProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [ownerId, setOwnerId] = useState<string | null>(null);
-  const [userRole, setUserRole] = useState<"owner" | "receptionist">("owner");
+  const [userRole, setUserRole] = useState<"owner" | "receptionist" | "operator">("owner");
+  const [currentTeamMemberName, setCurrentTeamMemberName] = useState<string | null>(null);
+  const [receptionistPermissions, setReceptionistPermissions] = useState<ResolvedReceptionistPermissions>(ALL_PERMISSIONS_GRANTED);
   const [userSalonIds, setUserSalonIds] = useState<string[] | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [salons, setSalons] = useState<Salon[]>([]);
+  const [authReady, setAuthReady] = useState(false);
+  const [roleReady, setRoleReady] = useState(false);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const [allSalons, setAllSalons] = useState<Salon[]>([]);
   const [services, setServices] = useState<Service[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
 
-  const resetPermissionError = () => setPermissionError(null);
+  const resetPermissionError = React.useCallback(() => setPermissionError(null), []);
+
+  const setStableSalonIds = React.useCallback((next: string[] | null) => {
+    setUserSalonIds((prev) => {
+      if (prev === next) return prev;
+      if (prev === null || next === null) return next;
+      if (prev.length === next.length && prev.every((id, idx) => id === next[idx])) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const setStablePermissions = React.useCallback((next: ResolvedReceptionistPermissions) => {
+    setReceptionistPermissions((prev) => {
+      const keys = Object.keys(next) as Array<keyof ResolvedReceptionistPermissions>;
+      if (keys.every((k) => prev[k] === next[k])) return prev;
+      return next;
+    });
+  }, []);
+
+  // Listen to Firestore /users/{uid} document for profile and email verification status
+  useEffect(() => {
+    if (!user) {
+      setUserProfile(null);
+      return;
+    }
+
+    const unsubUser = onSnapshot(doc(db, "users", user.uid), (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as UserProfile;
+        setUserProfile(data);
+      } else {
+        setUserProfile(null);
+      }
+    }, (err) => {
+      console.warn("Could not read users doc:", err);
+    });
+
+    return () => unsubUser();
+  }, [user]);
+
+  // Email verification status: verified via Firestore flag OR trusted Auth provider (e.g. Google Sign-In)
+  const isEmailVerified = Boolean(userProfile?.emailVerified || user?.emailVerified);
+
+  // Calculate 3-day (72 hours) grace period from account creation
+  const { verificationDaysRemaining, isVerificationGracePeriodExpired } = React.useMemo(() => {
+    if (!user || isEmailVerified) {
+      return { verificationDaysRemaining: 3, isVerificationGracePeriodExpired: false };
+    }
+
+    const rawCreatedAt = userProfile?.createdAt || user.metadata?.creationTime;
+    if (!rawCreatedAt) {
+      return { verificationDaysRemaining: 3, isVerificationGracePeriodExpired: false };
+    }
+
+    const createdMs = new Date(rawCreatedAt).getTime();
+    if (isNaN(createdMs)) {
+      return { verificationDaysRemaining: 3, isVerificationGracePeriodExpired: false };
+    }
+
+    const gracePeriodMs = 3 * 24 * 60 * 60 * 1000; // 72 hours
+    const expiresMs = createdMs + gracePeriodMs;
+    const nowMs = Date.now();
+    const diffMs = expiresMs - nowMs;
+
+    if (diffMs <= 0) {
+      return { verificationDaysRemaining: 0, isVerificationGracePeriodExpired: true };
+    }
+
+    const daysRemaining = Math.max(1, Math.ceil(diffMs / (24 * 60 * 60 * 1000)));
+    return { verificationDaysRemaining: daysRemaining, isVerificationGracePeriodExpired: false };
+  }, [user, userProfile?.createdAt, isEmailVerified]);
+
+  // Send verification email via backend
+  const sendVerificationEmail = React.useCallback(async () => {
+    if (!user || !user.email) {
+      return { success: false, message: "Utente non autenticato." };
+    }
+
+    try {
+      const response = await authFetch("/api/auth/send-verification-email", {
+        method: "POST",
+        body: JSON.stringify({
+          email: user.email,
+          uid: user.uid,
+          name: userProfile?.name || user.displayName || "Professionista",
+          appUrl: window.location.origin
+        })
+      });
+
+      const data = await response.json();
+      if (data.success) {
+        try {
+          await setDoc(
+            doc(db, "users", user.uid),
+            {
+              verificationSentAt: data.sentAt || new Date().toISOString()
+            },
+            { merge: true }
+          );
+        } catch (fsErr) {
+          console.warn("Could not save verificationSentAt on client:", fsErr);
+        }
+      }
+
+      return {
+        success: Boolean(data.success),
+        message: data.message || (data.success ? "Email di verifica inviata con successo!" : "Errore durante l'invio dell'email."),
+        simulated: Boolean(data.simulated)
+      };
+    } catch (err: any) {
+      console.error("Error calling send-verification-email API:", err);
+      return {
+        success: false,
+        message: "Errore di connessione col server. Riprova tra poco."
+      };
+    }
+  }, [user, userProfile?.name]);
 
   useEffect(() => {
     const unsubscribeAuth = onAuthStateChanged(auth, (firebaseUser) => {
       setUser(firebaseUser);
+      setAuthReady(true);
+      try {
+        if (firebaseUser) {
+          localStorage.setItem("sm_has_session", "1");
+        } else {
+          localStorage.removeItem("sm_has_session");
+        }
+      } catch {
+        // Ignore storage errors in private browsing modes
+      }
       if (!firebaseUser) {
         setOwnerId(null);
         setUserRole("owner");
+        setCurrentTeamMemberName(null);
+        setReceptionistPermissions(ALL_PERMISSIONS_GRANTED);
         setUserSalonIds(null);
-        setSalons([]);
+        setAllSalons([]);
         setServices([]);
         setCategories([]);
         setCustomers([]);
         setPermissionError(null);
         setBusinessSettings(null);
-        setLoading(false);
+        setRoleReady(true);
+        setSettingsReady(true);
+      } else {
+        setRoleReady(false);
+        setSettingsReady(false);
       }
     });
     return () => unsubscribeAuth();
@@ -75,8 +264,10 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     // Default values
     setOwnerId(user.uid);
     setUserRole("owner");
-    setUserSalonIds(null);
-    setLoading(true);
+    setCurrentTeamMemberName(null);
+    setStablePermissions(ALL_PERMISSIONS_GRANTED);
+    setStableSalonIds(null);
+    setRoleReady(false);
 
     const emailKey = user.email ? user.email.toLowerCase() : "";
     const altEmailKey = emailKey.endsWith("@gmail.com") 
@@ -90,48 +281,83 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     let docByAltEmail: any = null;
     let docByEmailQuery: any = null;
     let docByAltEmailQuery: any = null;
+    let wasActiveReceptionist = false;
+    let loadedUid = false;
+    let loadedEmail = !emailKey;
+    let loadedEmailQuery = !emailKey;
 
     const updateState = () => {
       // Email-based is the source of truth (written by the owner)
       const sourceOfTruth = docByEmail || docByAltEmail || docByEmailQuery || docByAltEmailQuery;
       const activeDoc = sourceOfTruth || docByUid;
 
+      const isTeamMemberDoc = Boolean(
+        activeDoc &&
+        activeDoc.ownerId &&
+        activeDoc.ownerId !== user.uid
+      );
+
       if (activeDoc && (
-        activeDoc.role === "Receptionist" || 
-        activeDoc.role === "receptionist" || 
-        activeDoc.role === "Barbiere" || 
-        activeDoc.role === "barbiere" ||
-        (activeDoc.ownerId && activeDoc.ownerId !== user.uid)
+        isTeamMemberDoc ||
+        activeDoc.role === "Receptionist" ||
+        activeDoc.role === "receptionist" ||
+        activeDoc.accountType === "operator" ||
+        activeDoc.accountType === "receptionist"
       )) {
-        setUserRole("receptionist");
+        wasActiveReceptionist = true;
+        const isOperatorRole =
+          activeDoc.accountType === "operator" ||
+          String(activeDoc.role || "").trim().toLowerCase() !== "receptionist";
+        const resolvedRole: "receptionist" | "operator" = isOperatorRole ? "operator" : "receptionist";
+        const resolvedPerms = isOperatorRole
+          ? DEFAULT_RECEPTIONIST_PERMISSIONS
+          : resolvePermissions(activeDoc.permissions);
+
+        setUserRole(resolvedRole);
+        setCurrentTeamMemberName(typeof activeDoc.name === "string" && activeDoc.name.trim() ? activeDoc.name.trim() : null);
+        setStablePermissions(resolvedPerms);
         setOwnerId(activeDoc.ownerId || user.uid);
-        setUserSalonIds(activeDoc.salonIds || null);
+        setStableSalonIds(activeDoc.salonIds || null);
 
         // Self-heal / Sync: Clone/Sync this team member document into /team/{user.uid}
         // so that Firestore security rules can run instantly and flawlessly using exists(/team/uid)
         if (sourceOfTruth) {
-          const needsSync = !docByUid || 
+          const sourcePerms = isOperatorRole
+            ? DEFAULT_RECEPTIONIST_PERMISSIONS
+            : resolvePermissions(sourceOfTruth.permissions);
+          const uidPerms = resolvePermissions(docByUid?.permissions);
+          const needsSync = !docByUid ||
             docByUid.name !== sourceOfTruth.name ||
             docByUid.role !== sourceOfTruth.role ||
             docByUid.ownerId !== sourceOfTruth.ownerId ||
-            JSON.stringify(docByUid.salonIds) !== JSON.stringify(sourceOfTruth.salonIds);
+            (docByUid.accountType || "") !== (sourceOfTruth.accountType || "") ||
+            Boolean(docByUid.portalAccess) !== Boolean(sourceOfTruth.portalAccess) ||
+            JSON.stringify(docByUid.salonIds) !== JSON.stringify(sourceOfTruth.salonIds) ||
+            JSON.stringify(uidPerms) !== JSON.stringify(sourcePerms);
 
           if (needsSync) {
             const uidDocRef = doc(db, "team", user.uid);
-            const syncPayload = {
+            const syncPayload: Record<string, any> = {
               name: sourceOfTruth.name || "",
-              role: sourceOfTruth.role || "Receptionist",
+              role: sourceOfTruth.role || (isOperatorRole ? "Operatore" : "Receptionist"),
               phone: sourceOfTruth.phone || "",
               email: sourceOfTruth.email || "",
               salonIds: sourceOfTruth.salonIds || [],
               ownerId: sourceOfTruth.ownerId || "",
               uid: user.uid,
+              permissions: sourcePerms,
               updatedAt: new Date().toISOString()
             };
-            
+            if (sourceOfTruth.accountType === "receptionist" || sourceOfTruth.accountType === "operator") {
+              syncPayload.accountType = sourceOfTruth.accountType;
+            }
+            if (typeof sourceOfTruth.portalAccess === "boolean") {
+              syncPayload.portalAccess = sourceOfTruth.portalAccess;
+            }
+
             // To avoid infinite loops or state lag, we optimistically update our local variable
             docByUid = { ...syncPayload, id: user.uid };
-            
+
             setDoc(uidDocRef, syncPayload).then(() => {
               console.log("Self-healing: Synchronized team document to UID:", user.uid);
             }).catch((err) => {
@@ -140,19 +366,29 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } else {
+        // If this session was an active staff member and all team docs were just deleted/revoked, sign out immediately
+        if (wasActiveReceptionist && loadedUid && loadedEmail && loadedEmailQuery) {
+          wasActiveReceptionist = false;
+          signOut(auth).catch(() => {});
+          return;
+        }
         setUserRole("owner");
+        setCurrentTeamMemberName(null);
+        setStablePermissions(ALL_PERMISSIONS_GRANTED);
         setOwnerId(user.uid);
-        setUserSalonIds(null);
+        setStableSalonIds(null);
       }
-      setLoading(false);
+      setRoleReady(true);
     };
 
     // 1. Listen to doc by UID
     const unsubUid = onSnapshot(doc(db, "team", user.uid), (snap) => {
       docByUid = snap.exists() ? snap.data() : null;
+      loadedUid = true;
       updateState();
     }, (err) => {
       docByUid = null;
+      loadedUid = true;
       updateState();
     });
 
@@ -161,9 +397,11 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     if (emailKey) {
       unsubEmailDoc = onSnapshot(doc(db, "team", emailKey), (snap) => {
         docByEmail = snap.exists() ? snap.data() : null;
+        loadedEmail = true;
         updateState();
       }, (err) => {
         docByEmail = null;
+        loadedEmail = true;
         updateState();
       });
     }
@@ -186,9 +424,11 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       const q = query(collection(db, "team"), where("email", "==", emailKey));
       unsubEmailQuery = onSnapshot(q, (snap) => {
         docByEmailQuery = !snap.empty ? snap.docs[0].data() : null;
+        loadedEmailQuery = true;
         updateState();
       }, (err) => {
         docByEmailQuery = null;
+        loadedEmailQuery = true;
         updateState();
       });
     }
@@ -238,54 +478,70 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       (snapshot) => {
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })) as Salon[];
         let filtered = data.filter(s => s.name);
-        if (userRole === "receptionist") {
+        if (userRole === "receptionist" || userRole === "operator") {
           const allowedIds = userSalonIds || [];
           filtered = filtered.filter(s => allowedIds.includes(s.id));
         }
-        setSalons(filtered.sort((a, b) => a.name.localeCompare(b.name)));
+        setAllSalons(filtered.sort((a, b) => a.name.localeCompare(b.name)));
       },
       (error) => {
         handleLocalError(error, "salons");
       }
     );
 
-    const unsubscribeServices = onSnapshot(
-      query(collection(db, "services"), where("ownerId", "==", ownerId)),
-      (snapshot) => {
-        const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })) as Service[];
-        let filtered = data.filter(s => s.name);
-        if (userRole === "receptionist") {
-          const allowedIds = userSalonIds || [];
-          filtered = filtered.filter(s => 
-            !s.salonIds || s.salonIds.length === 0 || s.salonIds.some(id => allowedIds.includes(id))
-          );
+    let unsubscribeServices = () => {};
+    let unsubscribeCategories = () => {};
+    if (userRole !== "operator") {
+      unsubscribeServices = onSnapshot(
+        query(collection(db, "services"), where("ownerId", "==", ownerId)),
+        (snapshot) => {
+          const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })) as Service[];
+          let filtered = data.filter(s => s.name);
+          if (userRole === "receptionist") {
+            const allowedIds = userSalonIds || [];
+            filtered = filtered.filter(s =>
+              !s.salonIds || s.salonIds.length === 0 || s.salonIds.some(id => allowedIds.includes(id))
+            );
+          }
+          setServices(filtered.sort((a, b) => a.name.localeCompare(b.name)));
+        },
+        (error) => {
+          handleLocalError(error, "services");
         }
-        setServices(filtered.sort((a, b) => a.name.localeCompare(b.name)));
-      },
-      (error) => {
-        handleLocalError(error, "services");
-      }
-    );
+      );
 
-    const unsubscribeCategories = onSnapshot(
-      query(collection(db, "categories"), where("ownerId", "==", ownerId)),
-      (snapshot) => {
-        const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })) as Category[];
-        setCategories(data.filter(c => c.name).sort((a, b) => a.name.localeCompare(b.name)));
-      },
-      (error) => {
-        handleLocalError(error, "categories");
-      }
-    );
+      unsubscribeCategories = onSnapshot(
+        query(collection(db, "categories"), where("ownerId", "==", ownerId)),
+        (snapshot) => {
+          const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })) as Category[];
+          setCategories(data.filter(c => c.name).sort((a, b) => a.name.localeCompare(b.name)));
+        },
+        (error) => {
+          handleLocalError(error, "categories");
+        }
+      );
+    } else {
+      setServices([]);
+      setCategories([]);
+    }
 
     const unsubscribeCustomers = onSnapshot(
       query(collection(db, "customers"), where("ownerId", "==", ownerId)),
       (snapshot) => {
         const data = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() })) as Customer[];
         let filtered = data.filter(c => c.name);
-        if (userRole === "receptionist") {
+        if (userRole === "receptionist" || userRole === "operator") {
           const allowedIds = userSalonIds || [];
           filtered = filtered.filter(c => allowedIds.includes(c.salonId));
+        }
+        // Strict privacy for Operator accounts: strip customer phone, email & birthDate before entering client state
+        if (userRole === "operator") {
+          filtered = filtered.map((c) => ({
+            ...c,
+            phone: "",
+            email: undefined,
+            birthDate: undefined,
+          }));
         }
         setCustomers(filtered.sort((a, b) => a.name.localeCompare(b.name)));
       },
@@ -301,33 +557,31 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
           const data = snap.data() as BusinessSettings;
           setBusinessSettings(data);
         } else {
-          // Auto-initialize trial parameters for Owner
+          // Auto-initialize Gratis plan for Owner (no trial expiration needed)
           if (userRole === "owner") {
-            const trialStart = new Date();
-            const trialEnd = new Date(trialStart.getTime() + 14 * 24 * 60 * 60 * 1000);
             const newSettings: BusinessSettings = {
               ownerId: ownerId,
               partitaIvaPrincipale: "",
               sedeLegale: "",
-              userPlan: "network",
-              subscriptionStatus: "trialing",
-              trialStartDate: trialStart.toISOString(),
-              trialEndDate: trialEnd.toISOString(),
+              userPlan: "free",
+              subscriptionStatus: "active",
               updatedAt: new Date().toISOString()
             };
             try {
               await setDoc(doc(db, "business_settings", ownerId), newSettings);
               setBusinessSettings(newSettings);
             } catch (err) {
-              console.error("Error auto-initializing free trial settings:", err);
+              console.error("Error auto-initializing default free plan settings:", err);
             }
           } else {
             setBusinessSettings(null);
           }
         }
+        setSettingsReady(true);
       },
       (error) => {
         handleLocalError(error, "business_settings");
+        setSettingsReady(true);
       }
     );
 
@@ -340,8 +594,78 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     };
   }, [user, ownerId, userRole, userSalonIds]);
 
+  const { salons, pausedSalonsCount } = React.useMemo(() => {
+    const maxSalons = getPlanLimits(businessSettings?.userPlan).maxSalons;
+    const activeSalons = Number.isFinite(maxSalons) ? allSalons.slice(0, maxSalons) : allSalons;
+    return {
+      salons: activeSalons,
+      pausedSalonsCount: Math.max(0, allSalons.length - activeSalons.length),
+    };
+  }, [allSalons, businessSettings?.userPlan]);
+
+  const loading = !authReady || (Boolean(user) && (!roleReady || !settingsReady));
+
+  const resolvedReceptionistPerms = React.useMemo(
+    () =>
+      userRole === "owner"
+        ? ALL_PERMISSIONS_GRANTED
+        : userRole === "operator"
+        ? DEFAULT_RECEPTIONIST_PERMISSIONS
+        : receptionistPermissions || DEFAULT_RECEPTIONIST_PERMISSIONS,
+    [userRole, receptionistPermissions]
+  );
+
+  const contextValue = React.useMemo(
+    () => ({
+      user,
+      userProfile,
+      ownerId,
+      userRole,
+      currentTeamMemberName,
+      receptionistPermissions: resolvedReceptionistPerms,
+      loading,
+      salons,
+      allSalons,
+      pausedSalonsCount,
+      services,
+      categories,
+      customers,
+      permissionError,
+      resetPermissionError,
+      userSalonIds,
+      businessSettings,
+      isEmailVerified,
+      verificationDaysRemaining,
+      isVerificationGracePeriodExpired,
+      sendVerificationEmail,
+    }),
+    [
+      user,
+      userProfile,
+      ownerId,
+      userRole,
+      currentTeamMemberName,
+      resolvedReceptionistPerms,
+      loading,
+      salons,
+      allSalons,
+      pausedSalonsCount,
+      services,
+      categories,
+      customers,
+      permissionError,
+      resetPermissionError,
+      userSalonIds,
+      businessSettings,
+      isEmailVerified,
+      verificationDaysRemaining,
+      isVerificationGracePeriodExpired,
+      sendVerificationEmail,
+    ]
+  );
+
   return (
-    <BusinessContext.Provider value={{ user, ownerId, userRole, loading, salons, services, categories, customers, permissionError, resetPermissionError, userSalonIds, businessSettings }}>
+    <BusinessContext.Provider value={contextValue}>
       {children}
     </BusinessContext.Provider>
   );

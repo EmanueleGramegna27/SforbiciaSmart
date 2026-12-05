@@ -23,18 +23,25 @@ import {
   Inbox,
   ArrowRight,
   Sparkles,
-  Trash2
+  Trash2,
+  BellRing,
+  RefreshCw,
+  ShieldCheck
 } from "lucide-react";
+import EmailRemindersPanel from "./EmailRemindersPanel";
 import { BusinessSettings } from "../types";
-import { PLAN_LIMITS } from "../lib/plans";
-import { COUNTRY_PREFIXES, splitPhoneNumber } from "./CustomersScreen";
-
-// Luhn-like validation for Italian Partita IVA
-export function isValidPartitaIva(piva: string): boolean {
-  if (!piva) return false;
-  const cleaned = piva.replace(/\s+/g, "");
-  return cleaned.length === 11 && /^\d+$/.test(cleaned);
-}
+import { PLAN_LIMITS, isElitePlan, normalizePlanKey, hasLookStudioAccess, getPlanLimits } from "../lib/plans";
+import { authFetch } from "../lib/api";
+import { openExternalUrl } from "../lib/navigation";
+import { useNotification } from "../context/NotificationContext";
+import { COUNTRY_PREFIXES, splitPhoneNumber, isValidPartitaIva } from "../lib/validation";
+import { detectIsMobileApp } from "../lib/platform";
+import {
+  reauthenticateAppleForDeletion,
+  reauthenticateGoogleForDeletion,
+  isUserCancelledAuthError,
+} from "../lib/socialAuth";
+export { isValidPartitaIva, detectIsMobileApp };
 
 // Simple email/PEC validation helper
 function isValidEmail(email: string): boolean {
@@ -59,34 +66,52 @@ export function isValidCodiceFiscale(cf: string): boolean {
   return cleaned.length === 16 || cleaned.length === 11;
 }
 
-export function detectIsMobileApp(): boolean {
-  // 1. Check query parameter
-  const params = new URLSearchParams(window.location.search);
-  if (params.get("platform") === "mobile" || params.get("app") === "true") {
-    return true;
-  }
-  
-  // 2. Check for hybrid shell indicators
-  if (
-    (window as any).Capacitor ||
-    (window as any).cordova ||
-    (window as any).ReactNativeWebView ||
-    (window as any).webkit?.messageHandlers ||
-    (window as any).AndroidBridge
-  ) {
-    return true;
-  }
-
-  // 3. Inspect user agent for webviews/embedded apps
-  const ua = navigator.userAgent || navigator.vendor || (window as any).opera || "";
-  return /wv|WebView|FBAN|FBAV|Instagram|embedded/i.test(ua);
-}
-
 export default function AccountInfoScreen() {
-  const { user, userRole, ownerId, salons } = useBusiness();
+  const { 
+    user, 
+    userRole, 
+    ownerId, 
+    salons, 
+    allSalons,
+    isEmailVerified, 
+    verificationDaysRemaining, 
+    sendVerificationEmail 
+  } = useBusiness();
+  const { showWarning, showInfo, showSuccess, showError, confirm } = useNotification();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [activeTab, setActiveTab] = useState<"profilo" | "fatturazione" | "abbonamento" | "email">("profilo");
+  const [activeTab, setActiveTab] = useState<"profilo" | "fatturazione" | "automazioni" | "abbonamento">("profilo");
+  const [copiedTenantId, setCopiedTenantId] = useState(false);
+  
+  // Email Verification States
+  const [verificationSending, setVerificationSending] = useState(false);
+  const [verificationFeedback, setVerificationFeedback] = useState<{ success: boolean; message: string } | null>(null);
+
+  const handleSendVerificationEmail = async () => {
+    setVerificationSending(true);
+    setVerificationFeedback(null);
+    try {
+      const result = await sendVerificationEmail();
+      if (result.success) {
+        setVerificationFeedback({
+          success: true,
+          message: result.message || "Email di verifica inviata! Controlla la tua casella di posta (incluso Spam).",
+        });
+      } else {
+        setVerificationFeedback({
+          success: false,
+          message: result.message || "Impossibile inviare l'email. Riprova tra poco.",
+        });
+      }
+    } catch {
+      setVerificationFeedback({
+        success: false,
+        message: "Errore durante l'invio. Verifica la connessione e riprova.",
+      });
+    } finally {
+      setVerificationSending(false);
+    }
+  };
   
   // Tab Profilo States
   const [ownerNome, setOwnerNome] = useState("");
@@ -105,37 +130,19 @@ export default function AccountInfoScreen() {
   const [sdi, setSdi] = useState("");
   const [pec, setPec] = useState("");
 
-
-  
   // SaaS Subscription States
-  const [userPlan, setUserPlan] = useState("network");
+  const [userPlan, setUserPlan] = useState("free");
   const [subscriptionStatus, setSubscriptionStatus] = useState("trialing");
   const [trialStartDate, setTrialStartDate] = useState("");
   const [trialEndDate, setTrialEndDate] = useState("");
   const [stripeCustomerId, setStripeCustomerId] = useState("");
   const [stripeSubscriptionId, setStripeSubscriptionId] = useState("");
+  const [activeBillingCycle, setActiveBillingCycle] = useState<"monthly" | "yearly" | "">("");
+  const [cancelAtPeriodEnd, setCancelAtPeriodEnd] = useState(false);
+  const [currentPeriodEnd, setCurrentPeriodEnd] = useState("");
   const [isYearlyBilling, setIsYearlyBilling] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
-
-  // Custom Stripe keys input states
-  const [stripeApiKey, setStripeApiKey] = useState("");
-  const [stripePublishableKey, setStripePublishableKey] = useState("");
-  const [stripeEnvironment, setStripeEnvironment] = useState("sandbox");
-  const [stripeWebhookSecret, setStripeWebhookSecret] = useState("");
-  const [stripeKeysSaving, setStripeKeysSaving] = useState(false);
-  const [stripeTestResult, setStripeTestResult] = useState<any>(null);
-  const [stripeTesting, setStripeTesting] = useState(false);
-
-  // Custom SMTP configuration states
-  const [smtpHost, setSmtpHost] = useState("");
-  const [smtpPort, setSmtpPort] = useState("465");
-  const [smtpUsername, setSmtpUsername] = useState("");
-  const [smtpPassword, setSmtpPassword] = useState("");
-  const [smtpFromName, setSmtpFromName] = useState("");
-  const [smtpFromAddr, setSmtpFromAddr] = useState("");
-  const [smtpSaving, setSmtpSaving] = useState(false);
-  const [smtpTesting, setSmtpTesting] = useState(false);
-  const [smtpTestResult, setSmtpTestResult] = useState<{ success: boolean; message: string; advice?: string } | null>(null);
+  const [syncingStripe, setSyncingStripe] = useState(false);
 
   // Password Change States
   const [currentPasswordForChange, setCurrentPasswordForChange] = useState("");
@@ -147,7 +154,6 @@ export default function AccountInfoScreen() {
   
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
-  const [showStripeGuide, setShowStripeGuide] = useState(false);
 
   // GDPR Account Deletion States
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
@@ -155,47 +161,43 @@ export default function AccountInfoScreen() {
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+  const [churnReason, setChurnReason] = useState("");
 
-  const [seedingLoading, setSeedingLoading] = useState(false);
-  const [seedingSuccess, setSeedingSuccess] = useState(false);
-  const [seedingError, setSeedingError] = useState("");
+  // Platform Owner-only Store Reviewer Demo provisioning states
+  const isPlatformOwner = (user?.email || "").trim().toLowerCase() === "emanuelegramegna27@gmail.com";
+  const [reviewerPassword, setReviewerPassword] = useState("");
+  const [reviewerProvisioning, setReviewerProvisioning] = useState(false);
+  const [reviewerFeedback, setReviewerFeedback] = useState<{ success: boolean; message: string } | null>(null);
 
-  const handleGenerateTestData = async () => {
-    setSeedingLoading(true);
-    setSeedingSuccess(false);
-    setSeedingError("");
+  const handleProvisionReviewerDemo = async () => {
+    setReviewerFeedback(null);
+    if (reviewerPassword.trim() && reviewerPassword.trim().length < 8) {
+      setReviewerFeedback({ success: false, message: "La password deve contenere almeno 8 caratteri." });
+      return;
+    }
+    setReviewerProvisioning(true);
     try {
-      const batch = writeBatch(db);
-
-      // We'll generate a few mock records directly linked to the current ownerId that perfectly match security rules schemas
-      const testRecords = [
-        { col: "salons", data: { name: "Salone di Test GDPR", address: "Via Roma 10, Milano", phone: "+39012345678", hours: "09:00 - 18:00", ownerId } },
-        { col: "team", data: { name: "Collaboratore Demo GDPR", email: "test-staff@example.com", phone: "+39098765432", role: "collaborator", salonIds: ["mock_salon_id"], ownerId } },
-        { col: "customers", data: { name: "Mario Rossi (Test GDPR)", email: "mario-test@example.com", phone: "+39111222333", salonId: "mock_salon_id", notes: "Cliente finto per verifica diritto all'oblio", ownerId } },
-        { col: "categories", data: { name: "Taglio", ownerId } },
-        { col: "services", data: { name: "Taglio & Piega Demo", price: 25, duration: 30, categoryId: "mock_cat_id", categoryName: "Taglio", salonIds: ["mock_salon_id"], ownerId } },
-        { col: "inventory", data: { name: "Shampoo Idratante Demo", brand: "L'Oréal", category: "Shampoo", quantity: 15, minQuantity: 5, price: 18.5, ownerId } },
-        { col: "appointments", data: { customerId: "mock_customer_id", customerName: "Mario Rossi (Test GDPR)", serviceId: "mock_service_id", serviceName: "Taglio & Piega Demo", salonId: "mock_salon_id", staffName: "Collaboratore Demo GDPR", date: "2026-08-15", time: "10:30", duration: 30, price: 25, status: "confirmed", ownerId } },
-        { col: "custom_prices", data: { customerId: "mock_customer_id", serviceId: "mock_service_id", serviceName: "Taglio & Piega Demo", price: 20, ownerId } },
-        { col: "reports_history", data: { generatedAt: new Date().toISOString(), type: "monthly_revenue", totalAmount: 1500, ownerId } },
-        { col: "campaigns", data: { name: "Campagna Promozionale Demo", type: "sms", targetGroup: "Tutti i clienti", sentDate: "2026-07-13", deliveryRate: "100%", openRate: "95%", bookingsCount: 3, text: "Sconto speciale del 20%!", ownerId } },
-        { col: "product_sales", data: { appointmentId: "mock_appointment_id", customerId: "mock_customer_id", customerName: "Mario Rossi (Test GDPR)", salonId: "mock_salon_id", salonName: "Salone di Test GDPR", productId: "mock_product_id", productName: "Shampoo Idratante Demo", price: 18.5, quantity: 2, total: 37, staffName: "Collaboratore Demo GDPR", date: "2026-07-13", time: "11:00", paymentMethod: "contanti", ownerId } },
-        { col: "reserved_slots", data: { booked: true, appointmentId: "mock_appointment_id", salonId: "mock_salon_id", date: "2026-08-15", time: "12:00", staffName: "Collaboratore Demo GDPR", ownerId } }
-      ];
-
-      for (const item of testRecords) {
-        const docRef = doc(collection(db, item.col));
-        batch.set(docRef, item.data);
+      const resp = await authFetch("/api/admin/seed-reviewer-demo", {
+        method: "POST",
+        body: JSON.stringify({
+          password: reviewerPassword.trim() || undefined,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.success) {
+        throw new Error(data.error || "Errore durante l'attivazione dell'account demo revisori.");
       }
-
-      await batch.commit();
-      setSeedingSuccess(true);
-      console.log("[GDPR Test] Dati di test generati con successo su Firestore!");
+      setReviewerFeedback({
+        success: true,
+        message: `${data.message} Email: ${data.demoEmail || "reviewer@sforbiciasmart.app"}`,
+      });
     } catch (err: any) {
-      console.error("[GDPR Test] Errore durante la generazione dei dati di test:", err);
-      setSeedingError(err.message || "Impossibile generare i dati demo di test.");
+      setReviewerFeedback({
+        success: false,
+        message: err?.message || "Impossibile configurare l'account demo revisori.",
+      });
     } finally {
-      setSeedingLoading(false);
+      setReviewerProvisioning(false);
     }
   };
 
@@ -213,7 +215,11 @@ export default function AccountInfoScreen() {
       return;
     }
 
-    const isEmailUser = auth.currentUser?.providerData.some(p => p.providerId === "password") || false;
+    const providers = auth.currentUser?.providerData || [];
+    const isEmailUser = providers.some(p => p.providerId === "password");
+    const isAppleUser = providers.some(p => p.providerId === "apple.com");
+    const isGoogleUser = providers.some(p => p.providerId === "google.com");
+
     if (isEmailUser && !deletePassword) {
       setDeleteError("Inserisci la tua password attuale per autorizzare la cancellazione sicura dell'account.");
       return;
@@ -222,8 +228,12 @@ export default function AccountInfoScreen() {
     setDeletingAccount(true);
     setDeleteError("");
 
+    let appleAuthorizationCode: string | undefined;
+    let appleRedirectUri: string | undefined;
+    let appleClientType: "ios" | "web" = detectIsMobileApp() ? "ios" : "web";
+
     try {
-      // 1. Esegui la riautenticazione preventiva lato client se utente Email/Password
+      // 1. Riautenticazione preventiva lato client (Email/Password, Apple o Google)
       if (auth.currentUser && isEmailUser) {
         try {
           const credential = EmailAuthProvider.credential(auth.currentUser.email || "", deletePassword);
@@ -239,98 +249,60 @@ export default function AccountInfoScreen() {
           }
           throw new Error(userFriendlyMsg);
         }
-      }
-
-      // 1.5. Eseguiamo la pulizia dei dati in Firestore direttamente dal Client (dove abbiamo pieni permessi ABAC)
-      console.log("[GDPR Client] Avvio rimozione dati da Firestore...");
-      const collectionsToClean = [
-        "salons",
-        "team",
-        "customers",
-        "services",
-        "inventory",
-        "appointments",
-        "custom_prices",
-        "reports_history",
-        "campaigns",
-        "product_sales",
-        "categories",
-        "reserved_slots"
-      ];
-
-      for (const colName of collectionsToClean) {
+      } else if (auth.currentUser && isAppleUser) {
         try {
-          const q = query(collection(db, colName), where("ownerId", "==", ownerId));
-          const snapshot = await getDocs(q);
-          if (!snapshot.empty) {
-            // Proviamo prima in batch atomico
-            try {
-              const batch = writeBatch(db);
-              snapshot.docs.forEach((docSnap) => {
-                batch.delete(docSnap.ref);
-              });
-              await batch.commit();
-              console.log(`[GDPR Client] Pulizia in batch completata con successo per la collezione: ${colName}`);
-            } catch (batchErr) {
-              console.warn(`[GDPR Client] Batch fallito per ${colName}, provo eliminazione individuale:`, batchErr);
-              // Fallback individuale resiliente
-              for (const docSnap of snapshot.docs) {
-                try {
-                  await deleteDoc(docSnap.ref);
-                } catch (singleErr) {
-                  console.error(`[GDPR Client] Impossibile eliminare doc ${docSnap.id} in ${colName}:`, singleErr);
-                }
-              }
-            }
+          const appleReauth = await reauthenticateAppleForDeletion();
+          appleAuthorizationCode = appleReauth.authorizationCode;
+          appleRedirectUri = appleReauth.redirectUri;
+          appleClientType = appleReauth.clientType;
+          console.log("[GDPR] Riautenticazione Apple completata per revoca token e cancellazione.");
+        } catch (appleReauthErr: any) {
+          if (isUserCancelledAuthError(appleReauthErr)) {
+            throw new Error("Conferma con Apple annullata. Nessun dato è stato eliminato.");
           }
-        } catch (colErr) {
-          console.error(`[GDPR Client] Errore nella rimozione della collezione ${colName}:`, colErr);
+          console.error("Errore durante la riautenticazione Apple:", appleReauthErr);
+          throw new Error("Impossibile verificare l'identità con Apple prima della cancellazione. Riprova.");
+        }
+      } else if (auth.currentUser && isGoogleUser) {
+        try {
+          await reauthenticateGoogleForDeletion();
+          console.log("[GDPR] Riautenticazione Google completata.");
+        } catch (googleReauthErr: any) {
+          if (isUserCancelledAuthError(googleReauthErr)) {
+            throw new Error("Conferma con Google annullata. Nessun dato è stato eliminato.");
+          }
+          console.warn("[GDPR] Riautenticazione Google non completata, proseguo con verifica sessione:", googleReauthErr);
         }
       }
 
-      // Eliminiamo anche gli utenti secondari della collezione "users" dove tenant_id == ownerId
-      try {
-        const qUsers = query(collection(db, "users"), where("tenant_id", "==", ownerId));
-        const snapshotUsers = await getDocs(qUsers);
-        if (!snapshotUsers.empty) {
-          for (const docSnap of snapshotUsers.docs) {
-            try {
-              await deleteDoc(docSnap.ref);
-            } catch (userDelErr) {
-              console.error(`[GDPR Client] Impossibile eliminare utente secondario ${docSnap.id}:`, userDelErr);
-            }
-          }
-        }
-      } catch (usersErr) {
-        console.error("[GDPR Client] Errore nella rimozione degli utenti secondari:", usersErr);
+      // 2. Chiamata immediata al backend: registra eventuale micro-sondaggio, elimina in parallelo tutte le 16 collezioni Firestore,
+      // cancella Stripe, revoca il token Apple, rimuove Receptionist + Titolare da Auth e invia email GDPR.
+      if (churnReason.trim()) {
+        await authFetch("/api/feedback/churn", {
+          method: "POST",
+          body: JSON.stringify({
+            actionType: "account_delete",
+            reason: churnReason.trim(),
+            previousPlan: userPlan,
+          }),
+        }).catch(() => {});
       }
-
-      // Eliminiamo anche il documento utente diretto del proprietario in "users"
-      try {
-        await deleteDoc(doc(db, "users", ownerId));
-        console.log("[GDPR Client] Utente proprietario in 'users' rimosso con successo.");
-      } catch (ownerUserErr) {
-        console.error("[GDPR Client] Errore non bloccante nella rimozione del proprietario da 'users':", ownerUserErr);
-      }
-
-      // Eliminiamo anche il documento business_settings diretto dell'ownerId
-      try {
-        await deleteDoc(doc(db, "business_settings", ownerId));
-        console.log("[GDPR Client] business_settings rimosso con successo.");
-      } catch (settingsErr) {
-        console.error("[GDPR Client] Errore non bloccante nella rimozione di business_settings:", settingsErr);
-      }
-
-      // 2. Chiamata API al backend per eliminare tutti i dati da Stripe e inviare l'email Zoho Mail
       const userEmail = auth.currentUser?.email || "";
-      const response = await fetch("/api/account/delete", {
+      const response = await authFetch("/api/account/delete", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ 
           userId: ownerId, 
           email: userEmail, 
           stripeCustomerId,
-          stripeSubscriptionId
+          stripeSubscriptionId,
+          ...(isAppleUser
+            ? {
+                isAppleUser: true,
+                appleAuthorizationCode,
+                appleRedirectUri,
+                appleClientType,
+              }
+            : {}),
         })
       });
 
@@ -339,10 +311,85 @@ export default function AccountInfoScreen() {
         throw new Error(data.error || "Impossibile completare l'eliminazione dei dati aziendali dal database.");
       }
 
+      // 2.5. Fallback client-side IN PARALLELO solo se il backend non aveva accesso diretto a Firestore (es. ambiente dev senza Service Account)
+      if (!data.backendFirestoreCleaned) {
+        console.log("[GDPR Client Fallback] Avvio rimozione parallela dati da Firestore...");
+        const deleteDocsInChunks = async (docs: { ref: any; id: string }[], label: string) => {
+          const CHUNK_SIZE = 400;
+          for (let i = 0; i < docs.length; i += CHUNK_SIZE) {
+            const chunk = docs.slice(i, i + CHUNK_SIZE);
+            try {
+              const batch = writeBatch(db);
+              chunk.forEach((docSnap) => batch.delete(docSnap.ref));
+              await batch.commit();
+            } catch (batchErr) {
+              console.warn(`[GDPR Client] Batch fallito per ${label} (chunk ${i}), provo eliminazione individuale:`, batchErr);
+              await Promise.all(
+                chunk.map((docSnap) =>
+                  deleteDoc(docSnap.ref).catch((singleErr) => {
+                    console.error(`[GDPR Client] Impossibile eliminare doc ${docSnap.id} in ${label}:`, singleErr);
+                  })
+                )
+              );
+            }
+          }
+        };
+
+        const collectionsToClean = [
+          "salons",
+          "team",
+          "customers",
+          "services",
+          "inventory",
+          "appointments",
+          "custom_prices",
+          "reports_history",
+          "campaigns",
+          "product_sales",
+          "categories",
+          "reserved_slots",
+          "salon_expenses",
+          "waitlist",
+          "winback_promos",
+          "technical_sheets"
+        ];
+
+        await Promise.all([
+          ...collectionsToClean.map(async (colName) => {
+            try {
+              const q = query(collection(db, colName), where("ownerId", "==", ownerId));
+              const snapshot = await getDocs(q);
+              if (!snapshot.empty) {
+                await deleteDocsInChunks(snapshot.docs, colName);
+              }
+            } catch (colErr) {
+              console.error(`[GDPR Client] Errore nella rimozione della collezione ${colName}:`, colErr);
+            }
+          }),
+          (async () => {
+            try {
+              const qUsers = query(collection(db, "users"), where("tenant_id", "==", ownerId));
+              const snapshotUsers = await getDocs(qUsers);
+              if (!snapshotUsers.empty) {
+                await deleteDocsInChunks(snapshotUsers.docs, "users");
+              }
+            } catch (usersErr) {
+              console.error("[GDPR Client] Errore nella rimozione degli utenti secondari:", usersErr);
+            }
+          })(),
+          deleteDoc(doc(db, "users", ownerId)).catch((ownerUserErr) => {
+            console.error("[GDPR Client] Errore non bloccante nella rimozione del proprietario da 'users':", ownerUserErr);
+          }),
+          deleteDoc(doc(db, "business_settings", ownerId)).catch((settingsErr) => {
+            console.error("[GDPR Client] Errore non bloccante nella rimozione di business_settings:", settingsErr);
+          }),
+        ]);
+      }
+
       // Salva il Certificato di Erasure GDPR in localStorage per mostrarlo nella schermata di Login
       const gdprReceipt = {
         userId: ownerId,
-        userEmail: userEmail || "proprietario@sforbiciasmart.it",
+        userEmail: userEmail || "proprietario@sforbiciasmart.app",
         timestamp: new Date().toISOString(),
         hash: "SM-GDPR-" + Math.random().toString(36).substring(2, 10).toUpperCase() + "-" + Date.now().toString().slice(-4),
         stripeCustomerId: stripeCustomerId || "Nessuno (nessun pagamento effettuato)",
@@ -360,26 +407,35 @@ export default function AccountInfoScreen() {
           "product_sales (Registri di Cassa Vendite)",
           "categories (Gruppi Listino)",
           "reserved_slots (Orari Chiusura)",
+          "salon_expenses (Spese e Costi Gestione)",
+          "waitlist (Lista d'Attesa & Magic Link)",
+          "winback_promos (Promozioni Recupero Clienti)",
+          "technical_sheets (Cronologia Schede Tecniche)",
+          "online_booking_configs (Configurazioni Prenotazioni Online)",
+          "online_booking_requests (Richieste Prenotazioni Online)",
           "business_settings (Fatturazione Elettronica & Profilo)",
-          "users (Accessi Multi-Tenant e Staff)",
-          "stripe (Record di pagamento e sincronizzazioni)"
+          "users (Accessi Multi-Tenant, Account Receptionist e Operatore)",
+          ...(detectIsMobileApp() ? [] : ["stripe (Record di pagamento e abbonamenti)"]),
+          ...(isAppleUser ? ["apple.com (Revoca collegamento Sign in with Apple)"] : []),
         ]
       };
       localStorage.setItem("gdpr_erasure_certificate", JSON.stringify(gdprReceipt));
 
-      // 3. Elimina definitivamente l'utente da Firebase Authentication lato client
+      // 3. Elimina definitivamente l'utente da Firebase Authentication lato client (se non già rimosso dal backend)
       if (auth.currentUser) {
         try {
           await deleteUser(auth.currentUser);
           console.log("Account utente rimosso da Firebase Authentication con successo.");
         } catch (authErr: any) {
-          console.error("Errore durante l'eliminazione dell'account da Firebase Authentication:", authErr);
-          throw new Error(`I tuoi dati sono stati rimossi, ma non è stato possibile rimuovere le credenziali di accesso: ${authErr.message || authErr}`);
+          if (authErr?.code !== "auth/user-not-found" && authErr?.code !== "auth/user-token-expired") {
+            console.error("Errore durante l'eliminazione dell'account da Firebase Authentication:", authErr);
+            throw new Error(`I tuoi dati sono stati rimossi, ma non è stato possibile rimuovere le credenziali di accesso: ${authErr.message || authErr}`);
+          }
         }
       }
 
       // 4. Logout definitivo
-      await signOut(auth);
+      await signOut(auth).catch(() => {});
     } catch (err: any) {
       console.error("Errore durante l'eliminazione dell'account:", err);
       setDeleteError(err.message || "Si è verificato un errore durante la procedura di rimozione dei dati.");
@@ -388,9 +444,9 @@ export default function AccountInfoScreen() {
     }
   };
 
-  // Guard: receptionist users cannot access billing or subscription tabs
+  // Guard: non-owner staff (receptionist/operator) cannot access billing or subscription tabs
   useEffect(() => {
-    if (userRole === "receptionist" && activeTab !== "profilo") {
+    if (userRole !== "owner" && activeTab !== "profilo") {
       setActiveTab("profilo");
     }
   }, [userRole, activeTab]);
@@ -425,22 +481,15 @@ export default function AccountInfoScreen() {
         setProvincia(data.provincia || "");
         setSdi(data.sdi || "");
         setPec(data.pec || "");
-        setUserPlan(data.userPlan || "network");
+        setUserPlan(normalizePlanKey(data.userPlan));
         setSubscriptionStatus(data.subscriptionStatus || "trialing");
         setTrialStartDate(data.trialStartDate || "");
         setTrialEndDate(data.trialEndDate || "");
         setStripeCustomerId(data.stripeCustomerId || "");
         setStripeSubscriptionId(data.stripeSubscriptionId || "");
-        setStripeApiKey(data.stripeApiKey || "");
-        setStripePublishableKey(data.stripePublishableKey || "");
-        setStripeEnvironment(data.stripeEnvironment || "sandbox");
-        setStripeWebhookSecret(data.stripeWebhookSecret || "");
-        setSmtpHost(data.smtpHost || "");
-        setSmtpPort(data.smtpPort || "465");
-        setSmtpUsername(data.smtpUsername || "");
-        setSmtpPassword(data.smtpPassword || "");
-        setSmtpFromName(data.smtpFromName || "SforbiciaSmart");
-        setSmtpFromAddr(data.smtpFromAddr || "");
+        setActiveBillingCycle(data.billingCycle === "yearly" ? "yearly" : data.billingCycle === "monthly" ? "monthly" : "");
+        setCancelAtPeriodEnd(Boolean(data.cancelAtPeriodEnd));
+        setCurrentPeriodEnd(data.currentPeriodEnd || "");
       }
       setLoading(false);
     }, (err) => {
@@ -449,6 +498,49 @@ export default function AccountInfoScreen() {
     });
 
     return () => unsubscribe();
+  }, [ownerId, userRole]);
+
+  // Auto-open Abbonamento tab & live-sync Stripe state when returning from Stripe Customer Portal
+  useEffect(() => {
+    if (userRole !== "owner" || !ownerId) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const isPortalReturn = params.get("portal_return") === "true";
+      if (isPortalReturn) {
+        setActiveTab("abbonamento");
+        window.history.replaceState({}, document.title, window.location.pathname);
+        (async () => {
+          setSyncingStripe(true);
+          try {
+            const resp = await authFetch("/api/stripe/sync-subscription", { method: "POST" });
+            const data = await resp.json();
+            if (resp.ok && data.success && data.synced) {
+              setUserPlan(data.userPlan || "free");
+              setSubscriptionStatus(data.subscriptionStatus || "active");
+              setStripeCustomerId(data.stripeCustomerId || "");
+              setStripeSubscriptionId(data.stripeSubscriptionId || "");
+              setActiveBillingCycle(data.billingCycle || "");
+              setCancelAtPeriodEnd(Boolean(data.cancelAtPeriodEnd));
+              setCurrentPeriodEnd(data.currentPeriodEnd || "");
+              if (data.cancelledDuplicatesCount > 0) {
+                showSuccess(
+                  `Stato Stripe sincronizzato e ${data.cancelledDuplicatesCount} abbonament${data.cancelledDuplicatesCount === 1 ? "o duplicato chiuso" : "i duplicati chiusi"} automaticamente.`,
+                  "Abbonamento Sincronizzato"
+                );
+              } else {
+                showSuccess("Stato abbonamento sincronizzato in tempo reale con Stripe.", "Abbonamento Aggiornato");
+              }
+            }
+          } catch (syncErr) {
+            console.error("[Stripe Portal Return Sync] Errore:", syncErr);
+          } finally {
+            setSyncingStripe(false);
+          }
+        })();
+      }
+    } catch {
+      // ignore URL parsing errors
+    }
   }, [ownerId, userRole]);
 
   // Fetch collaborator/receptionist details if the logged in user is a receptionist
@@ -695,7 +787,7 @@ export default function AccountInfoScreen() {
 
       const joinedPhone = ownerPhoneBody.trim() ? `${ownerPhonePrefix}${ownerPhoneBody.trim()}` : "";
 
-      const payload: BusinessSettings = {
+      const payload: Partial<BusinessSettings> = {
         ownerId,
         partitaIvaPrincipale: partitaIva.replace(/\s+/g, ""),
         sedeLegale: assembledSedeLegale || via.trim(), // fallback
@@ -709,21 +801,11 @@ export default function AccountInfoScreen() {
         provincia: provincia.trim().toUpperCase(),
         sdi: sdi.trim().toUpperCase(),
         pec: pec.trim().toLowerCase(),
-        userPlan,
-        subscriptionStatus,
-        trialStartDate,
-        trialEndDate,
-        stripeCustomerId,
-        stripeSubscriptionId,
-        stripeApiKey: stripeApiKey.trim(),
-        stripePublishableKey: stripePublishableKey.trim(),
-        stripeEnvironment: stripeEnvironment.trim(),
-        stripeWebhookSecret: stripeWebhookSecret.trim(),
         updatedAt: new Date().toISOString()
       };
 
       const docRef = doc(db, "business_settings", ownerId);
-      await setDoc(docRef, payload);
+      await setDoc(docRef, payload, { merge: true });
       
       setSuccessMsg("Impostazioni salvate con successo!");
       setTimeout(() => setSuccessMsg(""), 4000);
@@ -751,8 +833,35 @@ export default function AccountInfoScreen() {
     if (!ownerId) return;
 
     if (detectIsMobileApp()) {
-      alert("Il tuo periodo di prova o cambio piano è gestito esclusivamente da Web per sicurezza. Visita il sito web di SforbiciaSmart dal browser per attivare il tuo piano e sbloccare di nuovo tutte le funzionalità.");
+      showWarning(
+        "Le modifiche al piano non sono disponibili all'interno dell'app mobile.",
+        "Piano non modificabile in app"
+      );
       return;
+    }
+
+    if (planKey === "free") {
+      const currentNormalized = normalizePlanKey(userPlan);
+      if (currentNormalized !== "free" || stripeSubscriptionId) {
+        const currentPlanName = getPlanLimits(userPlan).name;
+        const extraSalonsCount = Math.max(0, allSalons.length - 1);
+        const extraSalonsNotice =
+          extraSalonsCount > 0
+            ? ` Hai ${allSalons.length} sedi registrate: passando al Piano Gratis resterà operativa la tua sede principale (${allSalons[0]?.name || "Sede 1"}), mentre ${extraSalonsCount === 1 ? "l'altra sede verrà messa" : `le altre ${extraSalonsCount} sedi verranno messe`} in pausa (senza alcuna perdita di dati).`
+            : "";
+
+        const confirmed = await confirm({
+          title: `Passare da ${currentPlanName} al Piano Gratis?`,
+          message: `Il tuo eventuale abbonamento ricorrente su Stripe verrà annullato immediatamente per evitare addebiti futuri.${extraSalonsNotice} Inoltre il limite export Excel passerà a 1 al mese per sezione, le funzioni Pro / Elite AI (inclusi Prenotazioni Online 24/7, Prenotazione Vocale AI ed eventuali account Receptionist e Operatore) verranno messe in pausa e saranno visibili i banner pubblicitari discreti.`,
+          confirmLabel: "Conferma e Passa a Gratis",
+          cancelLabel: "Mantieni il mio piano",
+          tone: "warning"
+        });
+
+        if (!confirmed) {
+          return;
+        }
+      }
     }
 
     setSaving(true);
@@ -760,23 +869,98 @@ export default function AccountInfoScreen() {
     setSuccessMsg("");
 
     try {
-      // Di default nel pannello account il ciclo è mensile
-      let priceId = "";
-      if (planKey === "solo_pro") {
-        priceId = (import.meta as any).env.VITE_STRIPE_PRICE_SOLO_M;
-      } else if (planKey === "network") {
-        priceId = (import.meta as any).env.VITE_STRIPE_PRICE_NET_M;
-      } else if (planKey === "elite_ai") {
-        priceId = (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_M;
+      if (planKey === "free") {
+        if (churnReason.trim()) {
+          await authFetch("/api/feedback/churn", {
+            method: "POST",
+            body: JSON.stringify({
+              actionType: "plan_downgrade",
+              reason: churnReason.trim(),
+              previousPlan: userPlan,
+            }),
+          }).catch(() => {});
+        }
+        const response = await authFetch("/api/stripe/cancel-subscription", {
+          method: "POST",
+          body: JSON.stringify({
+            ownerId,
+            subscriptionId: stripeSubscriptionId || undefined
+          })
+        });
+        const data = await response.json();
+
+        if (!response.ok || !data.success) {
+          throw new Error(data.error || "Impossibile completare il passaggio al Piano Gratis.");
+        }
+
+        setUserPlan("free");
+        setSubscriptionStatus("cancelled");
+        setStripeSubscriptionId("");
+        setActiveBillingCycle("");
+        setCancelAtPeriodEnd(false);
+        setCurrentPeriodEnd("");
+        const msg = data.message || "Abbonamento ricorrente annullato e Piano Gratis attivato con successo.";
+        setSuccessMsg(msg);
+        showSuccess(msg, "Piano Gratis Attivo");
+        setSaving(false);
+        return;
       }
 
-      // Richiede la sessione di checkout Stripe al backend
-      const response = await fetch("/api/stripe/create-checkout-session", {
+      // If switching between paid plans (or billing cycle / reactivating) with an active Stripe subscription,
+      // ask for clear confirmation before executing the immediate in-place switch (Opzione A with proration)
+      const currentNormalized = normalizePlanKey(userPlan);
+      const hasExistingPaidSub =
+        Boolean(stripeSubscriptionId && !stripeSubscriptionId.startsWith("sub_mock_")) ||
+        (currentNormalized !== "free" && currentNormalized !== "unlimited");
+
+      if (hasExistingPaidSub) {
+        const targetPlanName = planKey === "elite_ai" ? "Elite AI" : "Pro";
+        const targetCycleLabel = isYearlyBilling ? "Annuale" : "Mensile";
+        const isReactivatingSamePlan =
+          currentNormalized === planKey &&
+          cancelAtPeriodEnd &&
+          (!activeBillingCycle || activeBillingCycle === (isYearlyBilling ? "yearly" : "monthly"));
+
+        const extraSalonsWarning =
+          planKey === "pro" && allSalons.length > PLAN_LIMITS.pro.maxSalons
+            ? ` Attenzione: hai ${allSalons.length} sedi registrate e il Piano Pro ne supporta fino a ${PLAN_LIMITS.pro.maxSalons} attive.`
+            : "";
+
+        const confirmed = await confirm({
+          title: isReactivatingSamePlan
+            ? `Riattivare il Piano ${targetPlanName} (${targetCycleLabel})?`
+            : `Passare subito a ${targetPlanName} (${targetCycleLabel})?`,
+          message: isReactivatingSamePlan
+            ? `La disdetta programmata verrà rimossa dal tuo abbonamento attivo su Stripe e il piano continuerà regolarmente senza interruzioni.`
+            : `Il cambio verrà applicato immediatamente sul tuo unico abbonamento Stripe esistente (senza creare alcun doppio abbonamento). Stripe calcolerà automaticamente l'accredito o la differenza proporzionale per i giorni rimanenti del periodo in corso.${extraSalonsWarning}`,
+          confirmLabel: isReactivatingSamePlan ? "Conferma Riattivazione" : `Passa Subito a ${targetPlanName}`,
+          cancelLabel: "Annulla",
+          tone: "primary",
+        });
+
+        if (!confirmed) {
+          setSaving(false);
+          return;
+        }
+      }
+
+      let priceId = "";
+      if (planKey === "pro") {
+        priceId = isYearlyBilling
+          ? (import.meta as any).env.VITE_STRIPE_PRICE_PRO_Y
+          : (import.meta as any).env.VITE_STRIPE_PRICE_PRO_M;
+      } else if (planKey === "elite_ai") {
+        priceId = isYearlyBilling
+          ? (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_Y
+          : (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_M;
+      }
+
+      // Richiede la sessione di checkout Stripe (oppure cambio piano immediato in-place se già abbonato)
+      const response = await authFetch("/api/stripe/create-checkout-session", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           planKey,
-          billingCycle: "monthly", // Default monthly from account settings billing modal
+          billingCycle: isYearlyBilling ? "yearly" : "monthly",
           ownerId,
           customerEmail: auth.currentUser?.email,
           priceId: priceId || undefined,
@@ -785,9 +969,33 @@ export default function AccountInfoScreen() {
       });
       const data = await response.json();
 
-      if (data.success && data.url) {
-        // Apriamo direttamente l'URL di checkout esterno (Stripe Hosted Checkout) in una nuova scheda
-        window.open(data.url, "_blank");
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossibile completare la richiesta Stripe");
+      }
+
+      if (data.switchedInPlace) {
+        setUserPlan(data.userPlan || planKey);
+        setSubscriptionStatus(data.subscriptionStatus || "active");
+        if (data.stripeCustomerId) setStripeCustomerId(data.stripeCustomerId);
+        if (data.stripeSubscriptionId) setStripeSubscriptionId(data.stripeSubscriptionId);
+        setActiveBillingCycle(data.billingCycle || (isYearlyBilling ? "yearly" : "monthly"));
+        setCancelAtPeriodEnd(Boolean(data.cancelAtPeriodEnd));
+        setCurrentPeriodEnd(data.currentPeriodEnd || "");
+        const msg =
+          data.message ||
+          "Piano aggiornato immediatamente sul tuo abbonamento attivo su Stripe.";
+        setSuccessMsg(msg);
+        showSuccess(msg, data.alreadyActive ? "Piano Già Attivo" : "Piano Aggiornato");
+        return;
+      }
+
+      if (data.url) {
+        openExternalUrl(data.url);
+        showInfo(
+          "Se la scheda di pagamento non si è aperta automaticamente, clicca sul link diretto.",
+          "Checkout Stripe pronto",
+          { label: "Apri Checkout Stripe", href: data.url }
+        );
       } else {
         throw new Error(data.error || "Impossibile completare la richiesta di checkout");
       }
@@ -796,6 +1004,45 @@ export default function AccountInfoScreen() {
       setErrorMsg("Errore durante l'attivazione del piano: " + (err.message || err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSyncStripeSubscription = async () => {
+    if (userRole !== "owner" || !ownerId) return;
+    setSyncingStripe(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+    try {
+      const response = await authFetch("/api/stripe/sync-subscription", {
+        method: "POST",
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Impossibile sincronizzare lo stato con Stripe.");
+      }
+      if (data.synced) {
+        setUserPlan(data.userPlan || "free");
+        setSubscriptionStatus(data.subscriptionStatus || "active");
+        setStripeCustomerId(data.stripeCustomerId || "");
+        setStripeSubscriptionId(data.stripeSubscriptionId || "");
+        setActiveBillingCycle(data.billingCycle || "");
+        setCancelAtPeriodEnd(Boolean(data.cancelAtPeriodEnd));
+        setCurrentPeriodEnd(data.currentPeriodEnd || "");
+        const dupNotice =
+          data.cancelledDuplicatesCount > 0
+            ? ` Rimossi automaticamente ${data.cancelledDuplicatesCount} abbonamenti duplicati.`
+            : "";
+        const msg = `Stato sincronizzato con Stripe.${dupNotice}`;
+        setSuccessMsg(msg);
+        showSuccess(msg, "Stato Stripe Aggiornato");
+      } else {
+        showInfo(data.message || "Nessun abbonamento Stripe attivo da sincronizzare.", "Sincronizzazione Stripe");
+      }
+    } catch (err: any) {
+      console.error("Error syncing Stripe subscription:", err);
+      setErrorMsg(err.message || "Errore durante la sincronizzazione con Stripe.");
+    } finally {
+      setSyncingStripe(false);
     }
   };
 
@@ -808,9 +1055,8 @@ export default function AccountInfoScreen() {
     setSuccessMsg("");
 
     try {
-      const response = await fetch("/api/stripe/create-portal-session", {
+      const response = await authFetch("/api/stripe/create-portal-session", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           ownerId,
           customerId: stripeCustomerId
@@ -819,8 +1065,12 @@ export default function AccountInfoScreen() {
       const data = await response.json();
 
       if (data.success && data.url) {
-        // Apriamo direttamente l'URL del Portale Stripe Hosted in una nuova scheda
-        window.open(data.url, "_blank");
+        openExternalUrl(data.url);
+        showInfo(
+          "Se il portale fatturazione non si è aperto automaticamente, clicca sul link diretto.",
+          "Portale Stripe pronto",
+          { label: "Apri Portale Fatturazione", href: data.url }
+        );
       } else {
         throw new Error(data.error || "Impossibile aprire il portale di fatturazione.");
       }
@@ -829,118 +1079,6 @@ export default function AccountInfoScreen() {
       setErrorMsg("Errore durante l'apertura del portale di fatturazione: " + (err.message || err));
     } finally {
       setPortalLoading(false);
-    }
-  };
-
-  const handleSaveStripeKeys = async () => {
-    if (userRole !== "owner" || !ownerId) return;
-    setStripeKeysSaving(true);
-    setErrorMsg("");
-    setSuccessMsg("");
-    try {
-      const docRef = doc(db, "business_settings", ownerId);
-      await setDoc(docRef, {
-        stripeApiKey: stripeApiKey.trim(),
-        stripePublishableKey: stripePublishableKey.trim(),
-        stripeEnvironment: stripeEnvironment,
-        stripeWebhookSecret: stripeWebhookSecret.trim()
-      }, { merge: true });
-      setSuccessMsg("Chiavi API di Stripe salvate con successo!");
-      setTimeout(() => setSuccessMsg(""), 4000);
-    } catch (err: any) {
-      console.error("Error saving stripe keys:", err);
-      setErrorMsg("Errore durante il salvataggio delle chiavi di Stripe: " + (err.message || err));
-    } finally {
-      setStripeKeysSaving(false);
-    }
-  };
-
-  const handleTestStripeKeys = async () => {
-    if (!ownerId) return;
-    setStripeTesting(true);
-    setStripeTestResult(null);
-    try {
-      setStripeTestResult({
-        success: true,
-        isCustomSecretsActive: !!stripeApiKey,
-        stripeEnvironment,
-        finalKeyUsedMasked: stripeApiKey ? stripeApiKey.substring(0, 7) + "..." : "MOCK",
-        publishableKeyMasked: stripePublishableKey ? stripePublishableKey.substring(0, 7) + "..." : "MOCK"
-      });
-    } catch (err: any) {
-      console.error("Error testing stripe keys:", err);
-      setStripeTestResult({ success: false, error: err.message || err });
-    } finally {
-      setStripeTesting(false);
-    }
-  };
-
-
-  const handleSaveSmtpSettings = async () => {
-    if (userRole !== "owner" || !ownerId) return;
-    setSmtpSaving(true);
-    setErrorMsg("");
-    setSuccessMsg("");
-    try {
-      const docRef = doc(db, "business_settings", ownerId);
-      await setDoc(docRef, {
-        smtpHost: smtpHost.trim(),
-        smtpPort: smtpPort,
-        smtpUsername: smtpUsername.trim(),
-        smtpPassword: smtpPassword.trim(),
-        smtpFromName: smtpFromName.trim(),
-        smtpFromAddr: smtpFromAddr.trim()
-      }, { merge: true });
-      setSuccessMsg("Configurazione SMTP salvata con successo!");
-      setTimeout(() => setSuccessMsg(""), 4000);
-    } catch (err: any) {
-      console.error("Error saving SMTP settings:", err);
-      setErrorMsg("Errore durante il salvataggio della configurazione SMTP: " + (err.message || err));
-    } finally {
-      setSmtpSaving(false);
-    }
-  };
-
-  const handleTestSmtpConnection = async () => {
-    setSmtpTesting(true);
-    setSmtpTestResult(null);
-    try {
-      const response = await fetch("/api/smtp/test", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          smtpHost,
-          smtpPort,
-          smtpUsername,
-          smtpPassword,
-          smtpFromName,
-          smtpFromAddr,
-          toEmail: user?.email || smtpUsername
-        })
-      });
-      const data = await response.json();
-      if (data.success) {
-        setSmtpTestResult({
-          success: true,
-          message: data.message
-        });
-      } else {
-        setSmtpTestResult({
-          success: false,
-          message: data.error || "Impossibile completare la connessione SMTP.",
-          advice: data.advice
-        });
-      }
-    } catch (err: any) {
-      console.error("Error testing SMTP connection:", err);
-      setSmtpTestResult({
-        success: false,
-        message: err.message || "Errore sconosciuto di rete durante la connessione al server backend."
-      });
-    } finally {
-      setSmtpTesting(false);
     }
   };
 
@@ -986,102 +1124,139 @@ export default function AccountInfoScreen() {
   const pecIsEnteringValid = pec.trim().length > 0 ? isValidEmail(pec.trim()) : null;
 
   return (
-    <div className="space-y-6 animate-pageFade w-full max-w-6xl mx-auto pb-12">
-      {/* Apple Style Top Header Banner */}
-      <div className="bg-white/80 backdrop-blur-md border border-slate-200/80 rounded-3xl p-6 sm:p-7 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="space-y-5 sm:space-y-6 animate-pageFade w-full max-w-6xl mx-auto pb-12">
+      {/* Top Header Banner */}
+      <div className="bg-white/90 backdrop-blur-md border border-slate-200/80 rounded-3xl p-5 sm:p-7 shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1.5 min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <span className="text-[9px] sm:text-[10px] font-bold uppercase tracking-widest text-[#1a3a8f] bg-[#eef2ff] border border-[#1a3a8f]/15 px-2.5 py-0.5 rounded-full shadow-2xs">
-              {userRole === "receptionist" ? "Profilo Operativo" : "Configurazione Aziendale & Billing"}
+              {userRole !== "owner"
+                ? "Profilo Operativo"
+                : detectIsMobileApp()
+                ? "Impostazioni & Profilo"
+                : "Impostazioni, Azienda & Piani"}
             </span>
           </div>
-          <h1 className="text-xl sm:text-2xl md:text-3xl font-bold tracking-tight text-[#1a2035]">
-            {userRole === "receptionist" ? "Impostazioni Profilo Collaboratore" : "Impostazioni Account & Fatturazione SaaS"}
+          <h1 className="text-lg sm:text-2xl md:text-3xl font-bold tracking-tight text-[#1a2035]">
+            {userRole === "operator"
+              ? "Profilo Operatore"
+              : userRole === "receptionist"
+              ? "Profilo Collaboratore"
+              : detectIsMobileApp()
+              ? "Account & Profilo Azienda"
+              : "Account, Profilo Azienda & Piani"}
           </h1>
-          <p className="text-slate-500 text-xs sm:text-sm">
-            {userRole === "receptionist" 
+          <p className="text-slate-500 text-xs sm:text-sm leading-relaxed">
+            {userRole !== "owner"
               ? "Gestisci le informazioni personali del tuo profilo e controlla le tue sedi operative."
-              : "Gestisci le informazioni del tuo profilo, i dati fiscali aziendali italiani e controlla lo stato dell'abbonamento attivo."}
+              : detectIsMobileApp()
+              ? "Gestisci il tuo profilo personale, i dati fiscali aziendali e le impostazioni del tuo account."
+              : "Gestisci il tuo profilo personale, i dati fiscali aziendali e il piano di abbonamento attivo."}
           </p>
         </div>
 
         <div className="flex items-center gap-2 self-start md:self-center shrink-0">
-          <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-emerald-700 text-xs font-bold shadow-2xs">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            Account Verificato
-          </span>
+          {isEmailVerified ? (
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200/80 text-emerald-700 text-xs font-bold shadow-2xs">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              Account Verificato
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-50 border border-amber-200/80 text-amber-700 text-xs font-bold shadow-2xs">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span>Verifica Richiesta ({verificationDaysRemaining} {verificationDaysRemaining === 1 ? "g rimasto" : "gg rimasti"})</span>
+            </span>
+          )}
         </div>
       </div>
 
-      {/* iOS Segmented Pill Tabs Navigation */}
-      <div className="bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/60 shadow-2xs flex flex-wrap sm:flex-nowrap gap-1">
+      {/* Responsive Segmented Pill Tabs Navigation */}
+      <div className={`bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/60 shadow-2xs grid gap-1.5 ${
+        userRole !== "owner" ? "grid-cols-1" : "grid-cols-2 lg:grid-cols-4"
+      }`}>
         <button
+          type="button"
           onClick={() => {
             setActiveTab("profilo");
             setErrorMsg("");
             setSuccessMsg("");
           }}
-          className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
+          className={`flex items-center justify-center gap-1.5 sm:gap-2 py-2.5 sm:py-3 px-2 sm:px-4 text-[11px] sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
             activeTab === "profilo"
               ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
               : "text-slate-500 hover:text-slate-800 hover:bg-white/50"
           }`}
         >
-          <User className="w-4 h-4" />
-          <span>Profilo Personale</span>
+          <User className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+          <span className="truncate">
+            <span className="sm:hidden">Profilo</span>
+            <span className="hidden sm:inline">Profilo & Sedi</span>
+          </span>
         </button>
 
-        {userRole !== "receptionist" && (
+        {userRole === "owner" && (
           <button
+            type="button"
             onClick={() => {
               setActiveTab("fatturazione");
               setErrorMsg("");
               setSuccessMsg("");
             }}
-            className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
+            className={`flex items-center justify-center gap-1.5 sm:gap-2 py-2.5 sm:py-3 px-2 sm:px-4 text-[11px] sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
               activeTab === "fatturazione"
                 ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
                 : "text-slate-500 hover:text-slate-800 hover:bg-white/50"
             }`}
           >
-            <Building2 className="w-4 h-4" />
-            <span>Dati Fatturazione</span>
+            <Building2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">
+              <span className="sm:hidden">Azienda</span>
+              <span className="hidden sm:inline">Azienda & Fatturazione</span>
+            </span>
           </button>
         )}
 
-        {userRole !== "receptionist" && (
+        {userRole === "owner" && (
           <button
+            type="button"
+            onClick={() => {
+              setActiveTab("automazioni");
+              setErrorMsg("");
+              setSuccessMsg("");
+            }}
+            className={`flex items-center justify-center gap-1.5 sm:gap-2 py-2.5 sm:py-3 px-2 sm:px-4 text-[11px] sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
+              activeTab === "automazioni"
+                ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
+                : "text-slate-500 hover:text-slate-800 hover:bg-white/50"
+            }`}
+          >
+            <BellRing className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">
+              <span className="sm:hidden">Email Auto</span>
+              <span className="hidden sm:inline">Email Automatiche</span>
+            </span>
+          </button>
+        )}
+
+        {userRole === "owner" && (
+          <button
+            type="button"
             onClick={() => {
               setActiveTab("abbonamento");
               setErrorMsg("");
               setSuccessMsg("");
             }}
-            className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
+            className={`flex items-center justify-center gap-1.5 sm:gap-2 py-2.5 sm:py-3 px-2 sm:px-4 text-[11px] sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
               activeTab === "abbonamento"
                 ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
                 : "text-slate-500 hover:text-slate-800 hover:bg-white/50"
             }`}
           >
-            <CreditCard className="w-4 h-4" />
-            <span>Abbonamento SaaS</span>
-          </button>
-        )}
-
-        {userRole !== "receptionist" && (
-          <button
-            onClick={() => {
-              setActiveTab("email");
-              setErrorMsg("");
-              setSuccessMsg("");
-            }}
-            className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 text-xs sm:text-sm font-bold rounded-xl transition-all cursor-pointer select-none active:scale-[0.98] ${
-              activeTab === "email"
-                ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
-                : "text-slate-500 hover:text-slate-800 hover:bg-white/50"
-            }`}
-          >
-            <Mail className="w-4 h-4" />
-            <span>Configurazione Email</span>
+            <CreditCard className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">
+              <span className="sm:hidden">{detectIsMobileApp() ? "Account" : "Piani"}</span>
+              <span className="hidden sm:inline">{detectIsMobileApp() ? "Stato Account" : "Piani & Abbonamento"}</span>
+            </span>
           </button>
         )}
       </div>
@@ -1105,102 +1280,147 @@ export default function AccountInfoScreen() {
         </div>
       )}
 
-      {/* Main Grid split */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-        
-        {/* Left Column - Card Profile Overview (Common to all tabs) */}
-        <div className="lg:col-span-1 space-y-6">
-          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-7 shadow-2xs flex flex-col items-center text-center">
-            {/* Avatar Circle in Apple Rounded Style */}
-            <div className="w-20 h-20 rounded-3xl bg-[#eef2ff] border border-[#1a3a8f]/15 flex items-center justify-center text-[#1a3a8f] font-bold text-2xl shadow-2xs mb-4">
-              {ownerNome ? ownerNome.slice(0, 2).toUpperCase() : user?.email?.slice(0, 2).toUpperCase()}
-            </div>
-
-            <h3 className="text-lg font-bold text-[#1a2035] break-all max-w-full tracking-tight">
-              {ownerNome || "Utente SforbiciaSmart"}
-            </h3>
-
-            {userRole === "owner" ? (
-              <span className="inline-block mt-2 px-3 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200/80 text-[10px] font-bold uppercase tracking-wider shadow-2xs">
-                Proprietario (Owner)
-              </span>
-            ) : (
-              <span className="inline-block mt-2 px-3 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold uppercase tracking-wider shadow-2xs">
-                Receptionist / Staff
-              </span>
-            )}
-
-            <div className="w-full border-t border-slate-100 my-5" />
-
-            {/* Quick Stats list */}
-            <div className="w-full space-y-2.5 text-left text-xs">
-              <div className="flex justify-between items-center py-1 border-b border-slate-100">
-                <span className="text-slate-400 font-medium">Stato Account:</span>
-                <span className="font-bold text-emerald-600 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block animate-pulse"></span>
-                  Attivo
-                </span>
-              </div>
-              <div className="flex justify-between items-center py-1 border-b border-slate-100">
-                <span className="text-slate-400 font-medium">Saloni Gestiti:</span>
-                <span className="font-bold text-[#1a2035]">{salons.length}</span>
-              </div>
-              <div className="flex justify-between items-center py-1 border-b border-slate-100">
-                <span className="text-slate-400 font-medium">Piano Attivo:</span>
-                <span className="font-bold text-[#1a3a8f]">{PLAN_LIMITS[userPlan]?.name || "Nessuno"}</span>
-              </div>
-              {user?.metadata?.creationTime && (
-                <div className="flex justify-between items-center py-1">
-                  <span className="text-slate-400 font-medium">Membro dal:</span>
-                  <span className="font-semibold text-slate-700">{formatDate(user.metadata.creationTime)}</span>
+      {/* ===================================================================
+          TAB 1: PROFILO PERSONALE & SEDI (Full-Width Balanced Layout for Tablet & PC)
+          =================================================================== */}
+      {activeTab === "profilo" && (
+        <div className="space-y-6">
+          {/* Row 1: Profile Overview Card (Vertical on Smartphone, Sleek Horizontal on Tablet & PC) */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-7 shadow-2xs">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
+              {/* Identity Block */}
+              <div className="flex flex-col sm:flex-row items-center sm:items-start md:items-center gap-4 text-center sm:text-left min-w-0">
+                <div className="w-18 h-18 sm:w-20 sm:h-20 rounded-3xl bg-[#eef2ff] border border-[#1a3a8f]/15 flex items-center justify-center text-[#1a3a8f] font-bold text-xl sm:text-2xl shadow-2xs shrink-0">
+                  {ownerNome ? ownerNome.slice(0, 2).toUpperCase() : user?.email?.slice(0, 2).toUpperCase()}
                 </div>
-              )}
+
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-wrap justify-center sm:justify-start">
+                    <h3 className="text-base sm:text-xl font-bold text-[#1a2035] break-words tracking-tight">
+                      {ownerNome || "Utente SforbiciaSmart"}
+                    </h3>
+                    {userRole === "owner" ? (
+                      <span className="inline-block px-3 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200/80 text-[10px] font-bold uppercase tracking-wider shadow-2xs self-center sm:self-auto">
+                        Proprietario (Owner)
+                      </span>
+                    ) : userRole === "operator" ? (
+                      <span className="inline-block px-3 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200/80 text-[10px] font-bold uppercase tracking-wider shadow-2xs self-center sm:self-auto">
+                        Operatore
+                      </span>
+                    ) : (
+                      <span className="inline-block px-3 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[10px] font-bold uppercase tracking-wider shadow-2xs self-center sm:self-auto">
+                        Receptionist / Staff
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs sm:text-sm text-slate-400 truncate max-w-full">{user?.email}</p>
+                  <div className="flex items-center justify-center sm:justify-start gap-3 pt-1 text-xs">
+                    <span className="font-bold text-emerald-600 flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block animate-pulse"></span>
+                      Account Attivo
+                    </span>
+                    <span className="text-slate-300">•</span>
+                    <span className="text-slate-500 font-medium">
+                      Piano: <strong className="text-[#1a3a8f]">{PLAN_LIMITS[userPlan]?.name || "Gratis"}</strong>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Quick Meta + Store Code (Right side on Tablet/PC) */}
+              <div className="w-full md:w-auto md:min-w-[290px] lg:min-w-[340px] border-t md:border-t-0 md:border-l border-slate-100 pt-5 md:pt-0 md:pl-6 space-y-3.5">
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="p-2.5 bg-slate-50/80 rounded-2xl border border-slate-200/60">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Saloni Gestiti
+                    </span>
+                    <span className="text-sm font-bold text-[#1a2035] mt-0.5 block">{salons.length}</span>
+                  </div>
+                  <div className="p-2.5 bg-slate-50/80 rounded-2xl border border-slate-200/60">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                      Membro dal
+                    </span>
+                    <span className="text-xs font-semibold text-slate-700 mt-1 block truncate">
+                      {user?.metadata?.creationTime ? formatDate(user.metadata.creationTime) : "—"}
+                    </span>
+                  </div>
+                </div>
+
+                {ownerId && (
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        Codice Negozio (Collaboratori)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(ownerId || "");
+                          setCopiedTenantId(true);
+                          setTimeout(() => setCopiedTenantId(false), 2500);
+                        }}
+                        className="text-[10px] text-[#1a3a8f] bg-[#eef2ff] hover:bg-[#e0e7ff] px-2.5 py-1 rounded-lg font-bold cursor-pointer transition-all active:scale-95"
+                      >
+                        {copiedTenantId ? "Copiato ✓" : "Copia"}
+                      </button>
+                    </div>
+                    <div className="px-3 py-2 bg-slate-50 rounded-xl border border-slate-200/70">
+                      <code className="font-mono text-[11px] text-[#1a3a8f] font-bold select-all break-all block">
+                        {ownerId}
+                      </code>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* Sedi operative card */}
-          <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-7 shadow-2xs">
-            <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-4 flex items-center gap-2">
-              <Building className="w-4 h-4 text-[#1a3a8f]" />
-              Sedi Saloni ({salons.length})
-            </h4>
+          {/* Row 2: Sedi Operative Grid Card (Zero clipping, readable addresses on Tablet & PC) */}
+          <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-7 shadow-2xs">
+            <div className="flex items-center justify-between mb-4">
+              <h4 className="text-xs sm:text-sm font-bold uppercase tracking-wider text-slate-600 flex items-center gap-2">
+                <Building className="w-4 h-4 text-[#1a3a8f] shrink-0" />
+                <span>Le Tue Sedi ({salons.length})</span>
+              </h4>
+            </div>
 
             {salons.length === 0 ? (
               <p className="text-xs text-slate-400 italic">Nessun salone presente nell'account.</p>
             ) : (
-              <div className="space-y-2.5 max-h-52 overflow-y-auto pr-1">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
                 {salons.map((salon) => (
-                  <div key={salon.id} className="p-3 bg-slate-50/80 rounded-2xl border border-slate-200/60 flex flex-col gap-0.5 shadow-2xs">
-                    <span className="text-xs font-bold text-[#1a2035] truncate">{salon.name}</span>
-                    <span className="text-[10px] text-slate-400 truncate">{salon.address}</span>
+                  <div
+                    key={salon.id}
+                    className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/60 flex flex-col gap-1 shadow-2xs hover:border-[#1a3a8f]/25 transition-colors"
+                  >
+                    <span className="text-xs sm:text-sm font-bold text-[#1a2035]">{salon.name}</span>
+                    <span className="text-[11px] sm:text-xs text-slate-500 leading-snug break-words">
+                      {salon.address || "Indirizzo non specificato"}
+                    </span>
                   </div>
                 ))}
               </div>
             )}
           </div>
-        </div>
 
-        {/* Right Column - Dynamic Tab Contents (2 columns wide) */}
-        <div className="lg:col-span-2 space-y-6 min-w-0 w-full">
-          
-          {/* TAB 1: PROFILO PERSONALE */}
-          {activeTab === "profilo" && (
-            <div className="space-y-6">
-              <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-2xs">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
-                <h3 className="text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
-                  <User className="w-5 h-5 text-[#1a3a8f]" />
-                  Informazioni del Profilo
+          {/* Row 3: Personal Information Card (Full Width) */}
+          <div className="space-y-6 min-w-0 w-full">
+            {/* Personal Information Card */}
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
+                <h3 className="text-base sm:text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
+                  <User className="w-5 h-5 text-[#1a3a8f] shrink-0" />
+                  <span>Informazioni del Profilo</span>
                 </h3>
                 {userRole !== "owner" && (
-                  <span className="flex items-center gap-1.5 text-xs text-slate-400 bg-slate-50 border border-slate-200/80 px-3 py-1 rounded-full font-bold">
+                  <span className="flex items-center gap-1.5 text-xs text-slate-400 bg-slate-50 border border-slate-200/80 px-3 py-1 rounded-full font-bold shrink-0">
                     <Lock className="w-3 h-3" /> Sola Lettura
                   </span>
                 )}
               </div>
 
               <form onSubmit={handleSave} className="space-y-6">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 sm:gap-6">
                   {/* Nome Completo */}
                   <div>
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
@@ -1227,7 +1447,8 @@ export default function AccountInfoScreen() {
                         disabled={userRole !== "owner"}
                         value={ownerPhonePrefix}
                         onChange={(e) => setOwnerPhonePrefix(e.target.value)}
-                        className="bg-slate-50/80 border border-slate-200/80 rounded-2xl px-3 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all font-medium shrink-0 disabled:bg-slate-100 disabled:cursor-not-allowed shadow-2xs"
+                        aria-label="Prefisso telefonico"
+                        className="w-24 sm:w-28 bg-slate-50/80 border border-slate-200/80 rounded-2xl px-2.5 py-3 text-xs sm:text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all font-medium shrink-0 disabled:bg-slate-100 disabled:cursor-not-allowed shadow-2xs truncate"
                       >
                         {COUNTRY_PREFIXES.map((pref) => (
                           <option key={pref.code} value={pref.code}>
@@ -1252,7 +1473,7 @@ export default function AccountInfoScreen() {
                   </div>
 
                   {/* Email (Disabilitata) */}
-                  <div className="md:col-span-2">
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
                       Indirizzo Email (Protetto)
                     </label>
@@ -1268,40 +1489,79 @@ export default function AccountInfoScreen() {
                       </div>
                     </div>
                     <p className="text-slate-400 text-[11px] mt-1.5">
-                      L'indirizzo email è protetto ed è collegato alle tue credenziali di autenticazione protetta Firebase.
+                      L'indirizzo email è collegato alle credenziali di autenticazione protetta del tuo account.
                     </p>
                   </div>
-                </div>
 
-                <div className="border-t border-slate-100 pt-6 space-y-4">
-                  <h4 className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Dettagli Tecnici Account & Multi-Tenant
-                  </h4>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                    <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/70 shadow-2xs">
-                      <span className="text-slate-400 font-medium block mb-1">Codice Negozio (Tenant ID)</span>
-                      <div className="flex items-center justify-between gap-2">
-                        <code className="font-mono text-[#1a3a8f] font-bold select-all break-all">{ownerId}</code>
-                        <button 
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(ownerId || "");
-                            alert("Codice Negozio copiato negli appunti! Condividilo con i collaboratori in fase di registrazione.");
-                          }}
-                          className="text-[10px] text-[#1a3a8f] bg-[#eef2ff] hover:bg-[#e0e7ff] px-2.5 py-1 rounded-xl font-bold cursor-pointer transition-all active:scale-95 shadow-2xs"
-                        >
-                          Copia
-                        </button>
+                  {/* Dedicated Email Verification Section in Profile */}
+                  <div className={`sm:col-span-2 p-4 sm:p-5 rounded-2xl border transition-all shadow-2xs ${
+                    isEmailVerified
+                      ? "bg-emerald-50/70 border-emerald-200/80"
+                      : "bg-amber-50/70 border-amber-200/80"
+                  }`}>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-start gap-3.5 min-w-0">
+                        <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 shadow-2xs ${
+                          isEmailVerified
+                            ? "bg-emerald-100 text-emerald-700 border border-emerald-200/60"
+                            : "bg-amber-100 text-amber-700 border border-amber-200/60"
+                        }`}>
+                          {isEmailVerified ? <CheckCircle className="w-5 h-5" /> : <Mail className="w-5 h-5" />}
+                        </div>
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-sm font-bold text-slate-900">
+                              {isEmailVerified ? "Verifica Account Completata" : "Verifica dell'Account Richiesta"}
+                            </h4>
+                            <span className={`text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full ${
+                              isEmailVerified
+                                ? "bg-emerald-100 text-emerald-800 border border-emerald-200/80"
+                                : "bg-amber-100 text-amber-800 border border-amber-200/80"
+                            }`}>
+                              {isEmailVerified ? "Confermato ✅" : `${verificationDaysRemaining} ${verificationDaysRemaining === 1 ? "giorno rimasto" : "giorni rimasti"}`}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            {isEmailVerified
+                              ? `L'indirizzo ${user?.email} è verificato. Il tuo account rispetta tutte le norme di sicurezza e non ha alcuna restrizione di utilizzo.`
+                              : `Per continuare a utilizzare SforbiciaSmart dopo il periodo iniziale di 3 giorni, invia l'email di verifica all'indirizzo ${user?.email || "del tuo account"} e clicca sul link di conferma.`}
+                          </p>
+                        </div>
                       </div>
+
+                      {!isEmailVerified && (
+                        <div className="shrink-0 w-full sm:w-auto">
+                          <button
+                            type="button"
+                            disabled={verificationSending}
+                            onClick={handleSendVerificationEmail}
+                            className="w-full sm:w-auto justify-center bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-xl px-4 py-2.5 text-xs font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                          >
+                            {verificationSending ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Mail className="w-4 h-4" />
+                            )}
+                            <span>{verificationSending ? "Invio in corso..." : "Invia Email di Verifica"}</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/70 shadow-2xs">
-                      <span className="text-slate-400 font-medium block mb-1">UID Account</span>
-                      <code className="font-mono text-slate-700 break-all">{user?.uid}</code>
-                    </div>
-                    <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/70 shadow-2xs md:col-span-2">
-                      <span className="text-slate-400 font-medium block mb-1">Metodo Autenticazione</span>
-                      <span className="font-semibold text-slate-800">Firebase Auth (Email/Password)</span>
-                    </div>
+
+                    {verificationFeedback && (
+                      <div className={`mt-3.5 p-3 rounded-xl text-xs font-semibold flex items-center gap-2 animate-fadeIn ${
+                        verificationFeedback.success
+                          ? "bg-emerald-100/90 text-emerald-800 border border-emerald-300/80"
+                          : "bg-rose-100/90 text-rose-800 border border-rose-300/80"
+                      }`}>
+                        {verificationFeedback.success ? (
+                          <CheckCircle className="w-4 h-4 shrink-0 text-emerald-700" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0 text-rose-700" />
+                        )}
+                        <span>{verificationFeedback.message}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1311,7 +1571,7 @@ export default function AccountInfoScreen() {
                     <button
                       type="submit"
                       disabled={saving}
-                      className="bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
+                      className="w-full sm:w-auto justify-center bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
                     >
                       {saving ? (
                         <>
@@ -1330,99 +1590,102 @@ export default function AccountInfoScreen() {
               </form>
             </div>
 
-            {/* PASSWORD CHANGE SECTION */}
-            <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-2xs">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
-                <h3 className="text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
-                  <Lock className="w-5 h-5 text-[#1a3a8f]" />
-                  Sicurezza & Cambio Password
-                </h3>
-              </div>
-
-              <form onSubmit={handlePasswordChange} className="space-y-4">
-                {passwordChangeSuccess && (
-                  <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-xs font-bold flex items-center gap-2 shadow-2xs animate-fadeIn">
-                    <CheckCircle className="w-4 h-4 text-emerald-500 shrink-0" />
-                    <span>{passwordChangeSuccess}</span>
+            {/* Row 4: Security & GDPR balanced 2-column grid on PC, full-width on Smartphone & Tablet */}
+            <div className={`grid grid-cols-1 gap-6 items-stretch ${userRole === "owner" ? "xl:grid-cols-2" : ""}`}>
+              {/* PASSWORD CHANGE SECTION */}
+              <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
+                    <h3 className="text-base sm:text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
+                      <Lock className="w-5 h-5 text-[#1a3a8f] shrink-0" />
+                      <span>Sicurezza & Cambio Password</span>
+                    </h3>
                   </div>
-                )}
 
-                {passwordChangeError && (
-                  <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200/80 text-rose-800 text-xs font-bold flex items-center gap-2 shadow-2xs animate-fadeIn">
-                    <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
-                    <span>{passwordChangeError}</span>
-                  </div>
-                )}
+                  <form id="password-change-form" onSubmit={handlePasswordChange} className="space-y-4">
+                    {passwordChangeSuccess && (
+                      <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-xs font-bold flex items-center gap-2 shadow-2xs animate-fadeIn">
+                        <CheckCircle className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span>{passwordChangeSuccess}</span>
+                      </div>
+                    )}
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Current Password */}
-                  <div className="md:col-span-2">
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Password Attuale *
-                    </label>
-                    <div className="relative">
-                      <input
-                        type="password"
-                        placeholder="Inserisci la password attuale (richiesta per conferma sicurezza)"
-                        value={currentPasswordForChange}
-                        onChange={(e) => setCurrentPasswordForChange(e.target.value)}
-                        className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
-                      />
-                      <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
-                        <Lock className="w-4 h-4" />
+                    {passwordChangeError && (
+                      <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200/80 text-rose-800 text-xs font-bold flex items-center gap-2 shadow-2xs animate-fadeIn">
+                        <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                        <span>{passwordChangeError}</span>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      {/* Current Password */}
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                          Password Attuale *
+                        </label>
+                        <div className="relative">
+                          <input
+                            type="password"
+                            placeholder="Inserisci la tua password attuale"
+                            value={currentPasswordForChange}
+                            onChange={(e) => setCurrentPasswordForChange(e.target.value)}
+                            className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
+                          />
+                          <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
+                            <Lock className="w-4 h-4" />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* New Password */}
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                          Nuova Password *
+                        </label>
+                        <div className="relative">
+                          <input
+                            type="password"
+                            required
+                            placeholder="Minimo 6 caratteri"
+                            value={newPassword}
+                            onChange={(e) => setNewPassword(e.target.value)}
+                            className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
+                          />
+                          <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
+                            <Lock className="w-4 h-4" />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Confirm New Password */}
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                          Conferma Nuova Password *
+                        </label>
+                        <div className="relative">
+                          <input
+                            type="password"
+                            required
+                            placeholder="Ripeti la nuova password"
+                            value={confirmNewPassword}
+                            onChange={(e) => setConfirmNewPassword(e.target.value)}
+                            className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
+                          />
+                          <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
+                            <Lock className="w-4 h-4" />
+                          </div>
+                        </div>
                       </div>
                     </div>
-                    <p className="text-slate-400 text-[11px] mt-1.5">
-                      Per cambiare la password, Firebase richiede di confermare la tua identità reinserendo la tua password attuale.
-                    </p>
-                  </div>
-
-                  {/* New Password */}
-                  <div>
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Nuova Password *
-                    </label>
-                    <div className="relative">
-                      <input
-                        type="password"
-                        required
-                        placeholder="Minimo 6 caratteri"
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
-                      />
-                      <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
-                        <Lock className="w-4 h-4" />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Confirm New Password */}
-                  <div>
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Conferma Nuova Password *
-                    </label>
-                    <div className="relative">
-                      <input
-                        type="password"
-                        required
-                        placeholder="Ripeti la nuova password"
-                        value={confirmNewPassword}
-                        onChange={(e) => setConfirmNewPassword(e.target.value)}
-                        className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
-                      />
-                      <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
-                        <Lock className="w-4 h-4" />
-                      </div>
-                    </div>
-                  </div>
+                  </form>
                 </div>
 
-                <div className="pt-4 border-t border-slate-100 flex justify-end">
+                <div className="pt-5 mt-5 border-t border-slate-100 flex justify-end">
                   <button
                     type="submit"
+                    form="password-change-form"
                     disabled={passwordChangeLoading}
-                    className="bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
+                    className="w-full sm:w-auto justify-center bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
                   >
                     {passwordChangeLoading ? (
                       <>
@@ -1437,96 +1700,75 @@ export default function AccountInfoScreen() {
                     )}
                   </button>
                 </div>
-              </form>
-            </div>
+              </div>
 
-            {/* GDPR ACCOUNT DELETION SECTION */}
-            {userRole === "owner" && (
-              <div className="bg-white border border-rose-100 rounded-3xl p-6 sm:p-8 shadow-2xs space-y-6">
-                <div className="flex items-center justify-between border-b border-rose-100 pb-4">
-                  <h3 className="text-lg font-bold text-rose-700 flex items-center gap-2.5 tracking-tight">
-                    <Trash2 className="w-5 h-5 text-rose-600" />
-                    Eliminazione Account & Diritto all'Oblio (GDPR)
-                  </h3>
-                  <span className="flex items-center gap-1 text-[10px] text-rose-700 bg-rose-50 border border-rose-200/80 px-3 py-1 rounded-full font-bold uppercase tracking-wider shadow-2xs">
-                    Azione Irreversibile
-                  </span>
-                </div>
-
-                <div className="space-y-4">
-                  <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                    In adempimento all'<strong>Articolo 17 del Regolamento UE 2016/679 (GDPR)</strong> sul <em>Diritto all'Oblio</em>, puoi richiedere l'eliminazione completa, automatica e permanente di tutti i tuoi dati e della tua identità digitale.
-                  </p>
-
-                  <div className="bg-rose-50/60 border border-rose-200/70 rounded-2xl p-4 text-xs text-rose-900 space-y-2 shadow-2xs">
-                    <p className="font-bold uppercase tracking-wider text-[10px] text-rose-700 flex items-center gap-1.5">
-                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-                      Cosa succede quando elimini l'account?
-                    </p>
-                    <ul className="list-disc list-inside space-y-1 pl-1 text-rose-800">
-                      <li>La configurazione di tutti i tuoi saloni verrà rimossa in modo definitivo.</li>
-                      <li>Tutti i collaboratori, agenda, appuntamenti e prestazioni verranno eliminati in modo irreversibile.</li>
-                      <li>La lista clienti, magazzino prodotti, report storici e percentuali saranno distrutti.</li>
-                      <li>Qualsiasi <strong>abbonamento o cliente Stripe attivo</strong> ad esso collegato verrà revocato per prevenire futuri addebiti.</li>
-                      <li>La tua identità digitale verrà cancellata da Firebase Authentication e non potrai più effettuare l'accesso.</li>
-                    </ul>
-                  </div>
-
-                  {/* STRUMENTI DI TEST GDPR (SVILUPPO) */}
-                  <div className="bg-[#eef2ff] border border-[#1a3a8f]/15 rounded-2xl p-4 space-y-3 shadow-2xs">
-                    <p className="font-bold uppercase tracking-wider text-[10px] text-[#1a3a8f] flex items-center gap-1.5">
-                      <Sparkles className="w-4 h-4 shrink-0 text-[#1a3a8f] animate-pulse" />
-                      Strumento di Test & Verifica GDPR (Consigliato per Sviluppatori)
-                    </p>
-                    <p className="text-xs text-slate-700 leading-normal">
-                      Per evitare di creare manualmente saloni, staff, clienti, listini e appuntamenti da capo (che richiede molto tempo), puoi usare questo simulatore per popolare istantaneamente il database con record collegati al tuo account. Successivamente potrai premere il pulsante rosso di eliminazione per verificare che vengano distrutti istantaneamente.
-                    </p>
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        disabled={seedingLoading}
-                        onClick={handleGenerateTestData}
-                        className="bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] disabled:opacity-50 text-white rounded-2xl px-4 py-2.5 text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs"
-                      >
-                        {seedingLoading ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            Generazione dati di test...
-                          </>
-                        ) : (
-                          <>
-                            <Sparkles className="w-3.5 h-3.5" />
-                            Popola Dati di Test istantaneamente (13 collezioni)
-                          </>
-                        )}
-                      </button>
-
-                      {seedingSuccess && (
-                        <span className="text-xs text-emerald-800 font-bold flex items-center gap-1 animate-fadeIn bg-emerald-50 px-3 py-1 rounded-xl border border-emerald-200 shadow-2xs">
-                          <Check className="w-3.5 h-3.5 text-emerald-600" /> Dati generati! Verifica ora su Firestore o nell'agenda.
-                        </span>
-                      )}
-
-                      {seedingError && (
-                        <span className="text-xs text-rose-700 font-bold flex items-center gap-1 animate-fadeIn bg-rose-50 px-3 py-1 rounded-xl border border-rose-200 shadow-2xs">
-                          <AlertCircle className="w-3.5 h-3.5 text-rose-500" /> {seedingError}
-                        </span>
-                      )}
+              {/* GDPR ACCOUNT DELETION SECTION */}
+              {userRole === "owner" && (
+                <div className="bg-white border border-rose-100 rounded-3xl p-5 sm:p-8 shadow-2xs flex flex-col justify-between space-y-5">
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-100 pb-4">
+                      <h3 className="text-base sm:text-lg font-bold text-rose-700 flex items-center gap-2.5 tracking-tight">
+                        <Trash2 className="w-5 h-5 text-rose-600 shrink-0" />
+                        <span>Eliminazione Account & GDPR</span>
+                      </h3>
+                      <span className="flex items-center gap-1 text-[10px] text-rose-700 bg-rose-50 border border-rose-200/80 px-3 py-1 rounded-full font-bold uppercase tracking-wider shadow-2xs">
+                        Azione Irreversibile
+                      </span>
                     </div>
-                  </div>
 
-                  <div className="space-y-4 pt-2">
-                    <div className="space-y-2">
-                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        Per confermare, digita <span className="font-mono text-rose-600 font-extrabold select-all">ELIMINA DEFINITIVAMENTE</span> nel campo sottostante:
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="Digita la frase di sicurezza per sbloccare"
-                        value={deleteConfirmText}
-                        onChange={(e) => setDeleteConfirmText(e.target.value)}
-                        className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-rose-500 outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium font-mono shadow-2xs"
-                      />
+                    <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                      In adempimento all'<strong>Articolo 17 del Regolamento UE 2016/679 (GDPR)</strong> sul <em>Diritto all'Oblio</em>, puoi richiedere l'eliminazione completa, automatica e permanente di tutti i tuoi dati aziendali e del tuo account.
+                    </p>
+
+                    <div className="bg-rose-50/60 border border-rose-200/70 rounded-2xl p-4 text-xs text-rose-900 space-y-2 shadow-2xs">
+                      <p className="font-bold uppercase tracking-wider text-[10px] text-rose-700 flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                        Cosa succede quando elimini l'account?
+                      </p>
+                      <ul className="list-disc list-inside space-y-1 pl-1 text-rose-800">
+                        <li>Tutti i saloni, collaboratori, account dello staff, appuntamenti, clienti, schede tecniche e magazzino verranno rimossi in modo definitivo.</li>
+                        <li>
+                          {detectIsMobileApp() ? (
+                            <>Qualsiasi <strong>abbonamento attivo</strong> collegato all&apos;account verrà revocato automaticamente.</>
+                          ) : (
+                            <>Qualsiasi <strong>abbonamento Stripe attivo</strong> collegato verrà revocato automaticamente per prevenire futuri addebiti.</>
+                          )}
+                        </li>
+                        <li>Le tue credenziali di accesso verranno cancellate e riceverai il certificato di cancellazione GDPR.</li>
+                      </ul>
+                    </div>
+
+                    <div className="space-y-3 pt-1">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Motivo principale (Opzionale — ci aiuta a migliorare):
+                        </label>
+                        <select
+                          value={churnReason}
+                          onChange={(e) => setChurnReason(e.target.value)}
+                          className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-2.5 text-xs sm:text-sm focus:bg-white focus:border-rose-500 outline-none transition-all text-slate-700 font-medium shadow-2xs"
+                        >
+                          <option value="">Preferisco non specificare</option>
+                          <option value="Stavo solo provando l'applicazione">Stavo solo provando l&apos;applicazione</option>
+                          <option value="Prezzo dei piani Pro / Elite AI">Prezzo dei piani Pro / Elite AI</option>
+                          <option value="Manca una funzionalità che cercavo">Manca una funzionalità che cercavo</option>
+                          <option value="Chiusura o cambio attività del salone">Chiusura o cambio attività del salone</option>
+                          <option value="Altro motivo">Altro motivo</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Per confermare, digita <span className="font-mono text-rose-600 font-extrabold select-all">ELIMINA DEFINITIVAMENTE</span> qui sotto:
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="Digita ELIMINA DEFINITIVAMENTE"
+                          value={deleteConfirmText}
+                          onChange={(e) => setDeleteConfirmText(e.target.value)}
+                          className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-rose-500 outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium font-mono shadow-2xs"
+                        />
+                      </div>
                     </div>
 
                     {deleteError && (
@@ -1535,47 +1777,168 @@ export default function AccountInfoScreen() {
                         <span>{deleteError}</span>
                       </div>
                     )}
+                  </div>
 
-                    <div className="flex justify-end pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowDeleteConfirmModal(true)}
-                        disabled={deleteConfirmText !== "ELIMINA DEFINITIVAMENTE" || deletingAccount}
-                        className="bg-rose-600 hover:bg-rose-700 active:scale-[0.98] disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                        Elimina Tutto in Sicurezza (GDPR)
-                      </button>
-                    </div>
+                  <div className="flex justify-end pt-4 border-t border-rose-100/70">
+                    <button
+                      type="button"
+                      onClick={() => setShowDeleteConfirmModal(true)}
+                      disabled={deleteConfirmText !== "ELIMINA DEFINITIVAMENTE" || deletingAccount}
+                      className="w-full sm:w-auto justify-center bg-rose-600 hover:bg-rose-700 active:scale-[0.98] disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 disabled:cursor-not-allowed text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Elimina Account (GDPR)
+                    </button>
                   </div>
                 </div>
+              )}
+            </div>
+
+            {/* Row 5: Legal Documentation & Privacy Links (Apple 5.1.1 & Google Play Compliance) */}
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-6 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <h4 className="text-sm font-bold text-[#1a2035] flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#1a3a8f] shrink-0" />
+                  <span>Documentazione Legale &amp; Tutela Privacy</span>
+                </h4>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Consulta in qualsiasi momento l&apos;informativa sul trattamento dei dati personali, l&apos;accordo DPA (Art. 28 GDPR), i termini di utilizzo e la cookie policy.
+                </p>
               </div>
-            )}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {(
+                  [
+                    { path: "/privacy", label: "Privacy Policy" },
+                    { path: "/dpa", label: "DPA (Art. 28 GDPR)" },
+                    { path: "/termini", label: "Termini di Servizio" },
+                    { path: "/cookie", label: "Cookie Policy" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.path}
+                    type="button"
+                    onClick={() => {
+                      window.history.pushState({}, "", item.path);
+                      window.dispatchEvent(new Event("sforbicia:navigate"));
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-slate-50 hover:bg-[#eef2ff] border border-slate-200/80 hover:border-[#1a3a8f]/25 text-xs font-bold text-slate-700 hover:text-[#1a3a8f] transition cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    <span>{item.label}</span>
+                    <ExternalLink className="w-3 h-3 opacity-70" />
+                  </button>
+                ))}
+              </div>
+            </div>
 
-          </div>
-        )}
+            {/* Platform Owner Only: Apple App Store & Google Play Reviewer Demo Account Provisioning */}
+            {isPlatformOwner && (
+              <div className="bg-indigo-50/60 border border-indigo-200/80 rounded-3xl p-5 sm:p-6 shadow-2xs space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="inline-flex items-center gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-indigo-600 text-white">
+                        Solo Titolare Piattaforma
+                      </span>
+                    </div>
+                    <h4 className="text-sm sm:text-base font-bold text-[#1a2035] flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span>Account Demo Revisori Store (Apple &amp; Google)</span>
+                    </h4>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Crea o aggiorna in 1 clic l&apos;account dedicato <strong className="font-mono text-indigo-900">reviewer@sforbiciasmart.app</strong> con email già verificata, piano <strong>Elite AI</strong> attivo e un salone dimostrativo completo (sede, 3 collaboratori, 6 servizi, 4 clienti, 4 appuntamenti e 3 prodotti magazzino). Non modifica il tuo account personale.
+                    </p>
+                  </div>
+                </div>
 
-          {/* TAB 2: DATI DI FATTURAZIONE */}
-          {activeTab === "fatturazione" && userRole !== "receptionist" && (
-            <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-2xs">
-              <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
-                <h3 className="text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
-                  <Building2 className="w-5 h-5 text-[#1a3a8f]" />
-                  Fatturazione Elettronica Italiana
-                </h3>
-                {userRole !== "owner" && (
-                  <span className="flex items-center gap-1.5 text-xs text-slate-400 bg-slate-50 border border-slate-200/80 px-3 py-1 rounded-full font-bold">
-                    <Lock className="w-3 h-3" /> Sola Lettura
-                  </span>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                  <div className="flex-1">
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                      Password per reviewer@sforbiciasmart.app (min. 8 caratteri)
+                    </label>
+                    <input
+                      type="text"
+                      value={reviewerPassword}
+                      onChange={(e) => setReviewerPassword(e.target.value)}
+                      placeholder="Es: SforbiciaDemo2026!"
+                      className="w-full bg-white border border-indigo-200 rounded-2xl px-4 py-2.5 text-sm font-mono text-slate-900 outline-none focus:border-indigo-500 shadow-2xs"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={reviewerProvisioning}
+                    onClick={handleProvisionReviewerDemo}
+                    className="bg-indigo-600 hover:bg-indigo-700 active:scale-[0.98] text-white rounded-2xl px-5 py-2.5 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60 shadow-2xs shrink-0"
+                  >
+                    {reviewerProvisioning ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Attivazione...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-4 h-4" />
+                        <span>Crea / Aggiorna Account Revisori</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {reviewerFeedback && (
+                  <div className={`p-3.5 rounded-2xl text-xs font-semibold flex items-center gap-2 border ${
+                    reviewerFeedback.success
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      : "bg-rose-50 border-rose-200 text-rose-800"
+                  }`}>
+                    {reviewerFeedback.success ? (
+                      <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    )}
+                    <span>{reviewerFeedback.message}</span>
+                  </div>
                 )}
               </div>
+            )}
+          </div>
+        </div>
+      )}
 
-              <form onSubmit={handleSave} className="space-y-6">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+      {/* ===================================================================
+          TAB 2: PROFILO AZIENDA & DATI DI FATTURAZIONE (Full-Width Tablet, Sticky 8/4 Split PC)
+          =================================================================== */}
+      {activeTab === "fatturazione" && userRole === "owner" && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Main Billing Form (100% on Smartphone & Tablet, 8 cols on PC) */}
+          <div className="xl:col-span-8 bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
+                  <Building2 className="w-5 h-5 text-[#1a3a8f] shrink-0" />
+                  <span>Profilo Azienda & Fatturazione Elettronica</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Inserisci i dati fiscali ufficiali della tua attività e l'indirizzo della sede legale.
+                </p>
+              </div>
+              {userRole !== "owner" && (
+                <span className="flex items-center gap-1.5 text-xs text-slate-400 bg-slate-50 border border-slate-200/80 px-3 py-1 rounded-full font-bold shrink-0">
+                  <Lock className="w-3 h-3" /> Sola Lettura
+                </span>
+              )}
+            </div>
+
+            <form onSubmit={handleSave} className="space-y-6">
+              {/* Section 1: Dati Societari */}
+              <div className="space-y-4">
+                <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#1a3a8f] flex items-center gap-2">
+                  <FileText className="w-3.5 h-3.5" />
+                  1. Dati Societari & Fiscali
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5">
                   {/* Ragione Sociale */}
-                  <div className="md:col-span-2">
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Ragione Sociale Azienda *
+                      Ragione Sociale / Denominazione Azienda *
                     </label>
                     <input
                       type="text"
@@ -1591,18 +1954,19 @@ export default function AccountInfoScreen() {
                   {/* Partita IVA */}
                   <div>
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Partita IVA *
+                      Partita IVA (11 cifre) *
                     </label>
                     <div className="relative">
                       <input
                         type="text"
                         required
                         maxLength={11}
+                        inputMode="numeric"
                         placeholder="Es: 12345678901"
                         disabled={userRole !== "owner"}
                         value={partitaIva}
                         onChange={(e) => {
-                          const val = e.target.value.replace(/[^0-9]/g, ""); // Digits only
+                          const val = e.target.value.replace(/[^0-9]/g, "");
                           setPartitaIva(val);
                         }}
                         className={`w-full bg-slate-50/80 border rounded-2xl pl-4 pr-10 py-3 text-sm outline-none transition-all placeholder:text-slate-400 disabled:bg-slate-100 disabled:cursor-not-allowed font-medium shadow-2xs ${
@@ -1661,11 +2025,20 @@ export default function AccountInfoScreen() {
                       </div>
                     </div>
                   </div>
+                </div>
+              </div>
 
+              {/* Section 2: Indirizzo Sede Legale */}
+              <div className="border-t border-slate-100 pt-5 space-y-4">
+                <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#1a3a8f] flex items-center gap-2">
+                  <Building className="w-3.5 h-3.5" />
+                  2. Indirizzo Sede Legale
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-6 gap-4 sm:gap-5">
                   {/* Via e Numero Civico */}
-                  <div>
+                  <div className="sm:col-span-6">
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Indirizzo (Via e Civico) *
+                      Indirizzo (Via, Piazza e Civico) *
                     </label>
                     <input
                       type="text"
@@ -1679,9 +2052,9 @@ export default function AccountInfoScreen() {
                   </div>
 
                   {/* Città */}
-                  <div>
+                  <div className="sm:col-span-3">
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Città *
+                      Città / Comune *
                     </label>
                     <input
                       type="text"
@@ -1695,19 +2068,20 @@ export default function AccountInfoScreen() {
                   </div>
 
                   {/* CAP */}
-                  <div>
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      CUP / CAP *
+                      CAP *
                     </label>
                     <input
                       type="text"
                       required
                       maxLength={5}
+                      inputMode="numeric"
                       placeholder="Es: 20121"
                       disabled={userRole !== "owner"}
                       value={cap}
                       onChange={(e) => {
-                        const val = e.target.value.replace(/[^0-9]/g, ""); // digits only
+                        const val = e.target.value.replace(/[^0-9]/g, "");
                         setCap(val);
                       }}
                       className={`w-full bg-slate-50/80 border rounded-2xl px-4 py-3 text-sm outline-none transition-all placeholder:text-slate-400 disabled:bg-slate-100 disabled:cursor-not-allowed font-medium shadow-2xs ${
@@ -1721,35 +2095,44 @@ export default function AccountInfoScreen() {
                   </div>
 
                   {/* Provincia */}
-                  <div>
+                  <div className="sm:col-span-1">
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Provincia (Sigla PR) *
+                      Prov. *
                     </label>
                     <input
                       type="text"
                       required
                       maxLength={2}
-                      placeholder="Es: MI"
+                      placeholder="MI"
                       disabled={userRole !== "owner"}
                       value={provincia}
                       onChange={(e) => setProvincia(e.target.value.toUpperCase())}
-                      className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium disabled:bg-slate-100 disabled:cursor-not-allowed shadow-2xs"
+                      className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-3 py-3 text-sm text-center uppercase focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-bold disabled:bg-slate-100 disabled:cursor-not-allowed shadow-2xs"
                     />
                   </div>
+                </div>
+              </div>
 
+              {/* Section 3: Recapiti SDI & PEC */}
+              <div className="border-t border-slate-100 pt-5 space-y-4">
+                <h4 className="text-[11px] font-bold uppercase tracking-wider text-[#1a3a8f] flex items-center gap-2">
+                  <Inbox className="w-3.5 h-3.5" />
+                  3. Recapito Fatturazione Elettronica (SDI & PEC)
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5">
                   {/* Codice Destinatario (SDI) */}
                   <div>
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      Codice Destinatario SDI
+                      Codice Destinatario SDI *
                     </label>
                     <input
                       type="text"
                       maxLength={7}
-                      placeholder="Sigla SDI di 7 caratteri"
+                      placeholder="Es: 0000000 (7 caratteri)"
                       disabled={userRole !== "owner"}
                       value={sdi}
-                      onChange={(e) => setSdi(e.target.value)}
-                      className={`w-full bg-slate-50/80 border rounded-2xl px-4 py-3 text-sm outline-none transition-all placeholder:text-slate-400 disabled:bg-slate-100 disabled:cursor-not-allowed font-mono shadow-2xs ${
+                      onChange={(e) => setSdi(e.target.value.toUpperCase())}
+                      className={`w-full bg-slate-50/80 border rounded-2xl px-4 py-3 text-sm uppercase outline-none transition-all placeholder:text-slate-400 disabled:bg-slate-100 disabled:cursor-not-allowed font-mono shadow-2xs ${
                         sdiIsEnteringValid === true
                           ? "border-emerald-300 focus:border-emerald-500 bg-emerald-50/20"
                           : sdiIsEnteringValid === false
@@ -1758,14 +2141,14 @@ export default function AccountInfoScreen() {
                       }`}
                     />
                     <p className="text-slate-400 text-[11px] mt-1">
-                      Lascia vuoto o inserisci 7 caratteri alfanumerici.
+                      7 caratteri alfanumerici (usa <code>0000000</code> se ricevi via PEC).
                     </p>
                   </div>
 
                   {/* PEC */}
                   <div>
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                      PEC (Posta Elettronica Certificata)
+                      Indirizzo PEC *
                     </label>
                     <input
                       type="email"
@@ -1783,298 +2166,232 @@ export default function AccountInfoScreen() {
                     />
                   </div>
                 </div>
-
-                <div className="bg-[#eef2ff] border border-[#1a3a8f]/15 rounded-2xl p-4 flex gap-3 text-xs text-slate-600 shadow-2xs">
-                  <Building className="w-5 h-5 text-[#1a3a8f] shrink-0 mt-0.5" />
-                  <div>
-                    <span className="font-bold text-[#1a2035] block mb-0.5">Impatto sulla fatturazione</span>
-                    I dati salvati in questa scheda costituiscono la sede fiscale principale dell'azienda. Saranno usati come indirizzo di fatturazione predefinito per il pagamento del canone SaaS di SforbiciaSmart e possono essere applicati istantaneamente ai singoli saloni.
-                  </div>
-                </div>
-
-                {/* Form Actions (Only if Owner) */}
-                {userRole === "owner" && (
-                  <div className="pt-4 border-t border-slate-100 flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={saving}
-                      className="bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
-                    >
-                      {saving ? (
-                        <>
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                          Salvataggio...
-                        </>
-                      ) : (
-                        <>
-                          <Save className="w-4 h-4" />
-                          Salva Dati Fatturazione
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
-              </form>
-            </div>
-          )}
-
-          {/* TAB 3: ABBONAMENTO SAAS */}
-          {activeTab === "abbonamento" && userRole !== "receptionist" && (
-            <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-2xs space-y-8">
-              
-              {/* Header section with active badge */}
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-100 pb-5">
-                <div>
-                  <h3 className="text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
-                    <CreditCard className="w-5 h-5 text-[#1a3a8f]" />
-                    Gestione Abbonamento SaaS
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Visualizza il tuo piano attivo, i limiti di utilizzo e aggiorna il tuo abbonamento.
-                  </p>
-                </div>
-                <div className="self-start sm:self-center flex items-center gap-2">
-                  {userPlan === "unlimited" ? (
-                    <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold uppercase tracking-wider shadow-2xs animate-pulse">
-                      <Sparkles className="w-3 h-3 text-indigo-500 shrink-0" />
-                      VIP Accesso Illimitato
-                    </span>
-                  ) : userPlan === "none" || subscriptionStatus === "trialing" ? (
-                    <span className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-amber-50 border border-amber-200 text-amber-700 text-xs font-bold uppercase tracking-wider shadow-2xs animate-pulse">
-                      Periodo di Prova
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold uppercase tracking-wider shadow-2xs">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                      Abbonamento Attivo
-                    </span>
-                  )}
-                </div>
               </div>
 
-              {/* Free Trial Banner if trialing */}
-              {userPlan !== "unlimited" && (userPlan === "none" || subscriptionStatus === "trialing") && trialEndDate && (
-                <div className="bg-amber-50/60 border border-amber-200/80 rounded-3xl p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 shadow-2xs">
-                  <div className="flex gap-3">
-                    <Calendar className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold text-amber-900 text-sm block">Prova Gratuita Attiva</span>
-                      <p className="text-xs text-amber-800 mt-0.5">
-                        Stai provando il piano <strong>{PLAN_LIMITS[userPlan]?.name || "Network"}</strong>. 
-                        La prova scade il {formatDate(trialEndDate)}.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="bg-amber-100/80 border border-amber-200 px-4 py-2 rounded-2xl text-center shrink-0 w-full sm:w-auto shadow-2xs">
-                    <span className="block text-xl font-bold text-amber-900 leading-none">
-                      {Math.max(0, Math.ceil((new Date(trialEndDate).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))}
-                    </span>
-                    <span className="text-[10px] font-bold uppercase text-amber-800 tracking-wider">giorni rimasti</span>
-                  </div>
-                </div>
-              )}
-
-              {/* Mobile warning banner */}
-              {detectIsMobileApp() && (
-                <div className="bg-amber-50 border border-amber-200 p-5 rounded-3xl text-xs text-amber-850 leading-relaxed font-semibold space-y-1 shadow-2xs">
-                  <p className="text-sm font-bold text-amber-950 flex items-center gap-1.5">
-                    <span>⚠️</span> Pagamenti e cambi piano disabilitati su Mobile App
-                  </p>
-                  <p>In conformità con le linee guida degli store nativi Apple App Store e Google Play Store, non puoi effettuare transazioni dirette o cambiare piano dall'app mobile. Visita il sito web di SforbiciaSmart dal browser del tuo smartphone o computer per gestire il tuo abbonamento.</p>
-                </div>
-              )}
-
-              {/* Stripe.js Troubleshooting Guide */}
-              <div className="bg-[#eef2ff] border border-[#1a3a8f]/15 p-5 rounded-3xl text-xs text-[#1a3a8f] leading-relaxed space-y-3.5 shadow-2xs">
-                <div className="flex items-center justify-between cursor-pointer select-none" onClick={() => setShowStripeGuide(!showStripeGuide)}>
-                  <p className="text-sm font-bold text-[#1a2035] flex items-center gap-2">
-                    <span className="text-base">💡</span> Risoluzione errori di pagamento Stripe (es: "Invalid API Key")
-                  </p>
-                  <span className="text-xs font-bold text-[#1a3a8f] hover:text-[#132c6e] transition-colors">
-                    {showStripeGuide ? "Nascondi Guida ▲" : "Mostra Guida ▼"}
-                  </span>
-                </div>
-                
-                {showStripeGuide && (
-                  <div className="space-y-3.5 pt-2.5 border-t border-[#1a3a8f]/10 animate-fadeIn text-slate-700">
-                    <p>
-                      Se riscontri problemi con il pagamento Stripe Checkout, verifica i seguenti punti:
-                    </p>
-                    
-                    <div className="space-y-3 pl-1">
-                      <div className="space-y-1">
-                        <span className="font-bold text-[#1a2035] block">1. Corrispondenza chiavi Sandbox vs Produzione</span>
-                        <p className="pl-3.5 border-l-2 border-[#1a3a8f]/30">
-                          Non puoi combinare chiavi API segrete di test (<code>sk_test_...</code>) con chiavi pubbliche reali (<code>pk_live_...</code>). Entrambe le chiavi devono appartenere allo stesso ambiente.
-                        </p>
-                      </div>
-
-                      <div className="space-y-1">
-                        <span className="font-bold text-[#1a2035] block">2. Configurazione dei Webhook</span>
-                        <p className="pl-3.5 border-l-2 border-[#1a3a8f]/30">
-                          Per ricevere gli aggiornamenti automatici degli abbonamenti su Firestore in produzione, devi configurare l'endpoint webhook di Stripe che punta a: <code className="bg-white px-2 py-0.5 rounded-lg border border-slate-200 font-mono font-bold text-[#1a3a8f]">{window.location.origin}/api/stripe/webhook</code>.
-                        </p>
-                      </div>
-
-                      <div className="space-y-1">
-                        <span className="font-bold text-[#1a2035] block">3. Simulatore Sandbox di Cortesia</span>
-                        <p className="pl-3.5 border-l-2 border-[#1a3a8f]/30">
-                          Se non hai ancora configurato chiavi reali, l'applicazione si avvierà in modalità **Stripe Sandbox Simulator**, permettendoti di testare l'intera esperienza di acquisto e attivazione in modo totalmente sicuro e gratuito!
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Custom Stripe Integration Keys Setup */}
-              <div className="bg-slate-50/80 border border-slate-200/80 rounded-3xl p-6 space-y-5 shadow-2xs">
-                <div>
-                  <h4 className="font-bold text-[#1a2035] text-sm flex items-center gap-2 tracking-tight">
-                    <span className="text-base">⚙️</span>
-                    Integrazione Stripe Personalizzata (Segreti & Chiavi API)
-                  </h4>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Se non vedi o non puoi modificare le chiavi Stripe nel pannello dei segreti dell'infrastruttura, inseriscile qui sotto. Verranno salvate in modo sicuro nel database e utilizzate dal backend per tutti i tuoi checkout ed eventi.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {/* Stripe Secret API Key */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Stripe Secret Key (inizia con sk_live_ o sk_test_)
-                    </label>
-                    <input
-                      type="password"
-                      className="w-full text-xs px-4 py-2.5 rounded-2xl border border-slate-200 bg-white focus:outline-none focus:border-[#1a3a8f] font-mono shadow-2xs transition-all"
-                      placeholder="Esempio: sk_live_... o sk_test_..."
-                      value={stripeApiKey}
-                      onChange={(e) => setStripeApiKey(e.target.value)}
-                    />
-                    <span className="text-[10px] text-slate-400 block leading-tight">
-                      Usata dal server per autenticare le chiamate API di Stripe Checkout.
-                    </span>
-                  </div>
-
-                  {/* Stripe Publishable Key */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Stripe Publishable Key (inizia con pk_live_ o pk_test_)
-                    </label>
-                    <input
-                      type="text"
-                      className="w-full text-xs px-4 py-2.5 rounded-2xl border border-slate-200 bg-white focus:outline-none focus:border-[#1a3a8f] font-mono shadow-2xs transition-all"
-                      placeholder="Esempio: pk_live_... o pk_test_..."
-                      value={stripePublishableKey}
-                      onChange={(e) => setStripePublishableKey(e.target.value)}
-                    />
-                    <span className="text-[10px] text-slate-400 block leading-tight">
-                      Chiave pubblica usata per identificare il tuo account lato client.
-                    </span>
-                  </div>
-
-                  {/* Stripe Environment */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Ambiente Stripe
-                    </label>
-                    <select
-                      className="w-full text-xs px-4 py-2.5 rounded-2xl border border-slate-200 bg-white focus:outline-none focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
-                      value={stripeEnvironment}
-                      onChange={(e) => setStripeEnvironment(e.target.value)}
-                    >
-                      <option value="sandbox">Sandbox (Test / Simulato)</option>
-                      <option value="production">Production (Reale / Live)</option>
-                    </select>
-                    <span className="text-[10px] text-slate-400 block leading-tight">
-                      Scegli sandbox per testare l'attivazione in sicurezza.
-                    </span>
-                  </div>
-
-                  {/* Stripe Webhook Secret */}
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      Stripe Webhook Secret (opzionale, inizia con whsec_)
-                    </label>
-                    <input
-                      type="password"
-                      className="w-full text-xs px-4 py-2.5 rounded-2xl border border-slate-200 bg-white focus:outline-none focus:border-[#1a3a8f] font-mono shadow-2xs transition-all"
-                      placeholder="Esempio: whsec_..."
-                      value={stripeWebhookSecret}
-                      onChange={(e) => setStripeWebhookSecret(e.target.value)}
-                    />
-                    <span className="text-[10px] text-slate-400 block leading-tight">
-                      Usato per convalidare le firme crittografiche dei webhook Stripe.
-                    </span>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3 pt-2.5 border-t border-slate-200/60">
+              {/* Form Actions (Only if Owner) */}
+              {userRole === "owner" && (
+                <div className="pt-4 border-t border-slate-100 flex justify-end">
                   <button
-                    type="button"
-                    disabled={stripeKeysSaving}
-                    onClick={handleSaveStripeKeys}
-                    className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-2xl bg-[#1a3a8f] text-white text-xs font-bold uppercase tracking-wider hover:bg-[#132c6e] active:scale-[0.98] transition-all disabled:opacity-50 shadow-2xs cursor-pointer"
+                    type="submit"
+                    disabled={saving}
+                    className="w-full sm:w-auto justify-center bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider shadow-2xs flex items-center gap-2 transition-all cursor-pointer"
                   >
-                    {stripeKeysSaving ? (
+                    {saving ? (
                       <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 className="w-4 h-4 animate-spin" />
                         Salvataggio...
                       </>
                     ) : (
                       <>
-                        <Save className="w-3.5 h-3.5" />
-                        Salva Chiavi Stripe
+                        <Save className="w-4 h-4" />
+                        Salva Dati Azienda
                       </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={stripeTesting}
-                    onClick={handleTestStripeKeys}
-                    className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-2xl bg-white text-slate-700 border border-slate-200 text-xs font-bold uppercase tracking-wider hover:bg-slate-50 active:scale-[0.98] transition-all disabled:opacity-50 shadow-2xs cursor-pointer"
-                  >
-                    {stripeTesting ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        Verifica...
-                      </>
-                    ) : (
-                      "Testa Connessione"
                     )}
                   </button>
                 </div>
+              )}
+            </form>
+          </div>
 
-                {stripeTestResult && (
-                  <div className="mt-3 bg-slate-900 text-slate-200 rounded-2xl p-4 font-mono text-[11px] space-y-1.5 overflow-x-auto border border-slate-800 shadow-2xs">
-                    <p className="font-bold text-slate-400 border-b border-slate-800 pb-1.5 flex justify-between items-center">
-                      <span>🖥️ Risultato Test Server-Side:</span>
-                      <span className={stripeTestResult.isCustomSecretsActive ? "text-emerald-400" : "text-amber-400"}>
-                        {stripeTestResult.isCustomSecretsActive ? "● Chiavi Personalizzate Attive" : "● Chiavi Globali di Sistema"}
+          {/* Right Column: Live Fiscal Card Summary (Full width 3-col cards on Tablet, Sticky 4-col on PC) */}
+          <div className="xl:col-span-4 xl:sticky xl:top-4 space-y-5">
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-7 shadow-2xs space-y-5">
+              <div className="flex items-center gap-3 border-b border-slate-100 pb-4">
+                <div className="w-10 h-10 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/15 flex items-center justify-center text-[#1a3a8f] shrink-0">
+                  <Building2 className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#1a3a8f] block">
+                    Riepilogo Fiscale
+                  </span>
+                  <h4 className="text-sm font-bold text-[#1a2035] truncate">
+                    {ragioneSociale || "Intestazione Aziendale"}
+                  </h4>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-1 gap-3 text-xs">
+                <div className="p-3 bg-slate-50/80 rounded-2xl border border-slate-200/60">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">
+                    Partita IVA & Codice Fiscale
+                  </span>
+                  <p className="font-mono font-bold text-slate-800">
+                    P.IVA: {partitaIva || "Non inserita"}
+                  </p>
+                  <p className="font-mono text-slate-600 mt-0.5">
+                    C.F.: {codiceFiscale || "Non inserito"}
+                  </p>
+                </div>
+
+                <div className="p-3 bg-slate-50/80 rounded-2xl border border-slate-200/60">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">
+                    Sede Legale
+                  </span>
+                  <p className="font-semibold text-slate-800">
+                    {via ? `${via}, ${cap} ${citta} (${provincia})` : "Indirizzo non ancora compilato"}
+                  </p>
+                </div>
+
+                <div className="p-3 bg-slate-50/80 rounded-2xl border border-slate-200/60">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">
+                    Recapiti Elettronici
+                  </span>
+                  <p className="font-mono font-semibold text-slate-800">
+                    SDI: {sdi || "—"}
+                  </p>
+                  <p className="text-slate-600 truncate mt-0.5">
+                    PEC: {pec || "—"}
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-[#eef2ff] border border-[#1a3a8f]/15 rounded-2xl p-4 flex gap-3 text-xs text-slate-600 shadow-2xs">
+                <Building className="w-5 h-5 text-[#1a3a8f] shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold text-[#1a2035] block mb-0.5">Utilizzo dei dati fiscali</span>
+                  I dati salvati qui costituiscono la sede fiscale principale dell'azienda e vengono utilizzati per la fatturazione del canone SforbiciaSmart e come predefiniti per le tue sedi.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================================================================
+          TAB 3: EMAIL AUTOMATICHE (PROMEMORIA 24H & AUGURI COMPLEANNO)
+          =================================================================== */}
+      {activeTab === "automazioni" && userRole === "owner" && (
+        <EmailRemindersPanel onGoToPlans={() => setActiveTab("abbonamento")} />
+      )}
+
+      {/* ===================================================================
+          TAB 4: PIANI & ABBONAMENTO SAAS (Full-Width Responsive)
+          =================================================================== */}
+      {activeTab === "abbonamento" && userRole === "owner" && (() => {
+        const isNativeApp = detectIsMobileApp();
+        return (
+          <div className="space-y-6">
+            {/* Active Subscription Overview & Stripe Portal Bar */}
+            <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-7 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+              <div className="space-y-2 min-w-0">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Stato Piano Attuale:
+                  </span>
+                  {normalizePlanKey(userPlan) === "unlimited" ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold uppercase tracking-wider shadow-2xs">
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      VIP Accesso Illimitato
+                    </span>
+                  ) : hasLookStudioAccess(userPlan) ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold uppercase tracking-wider shadow-2xs">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                      Piano Elite AI Attivo
+                    </span>
+                  ) : normalizePlanKey(userPlan) === "pro" ? (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#eef2ff] border border-[#1a3a8f]/25 text-[#1a3a8f] text-xs font-bold uppercase tracking-wider shadow-2xs">
+                      <Sparkles className="w-3.5 h-3.5 text-[#1a3a8f] shrink-0" />
+                      Piano Pro Attivo
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-bold uppercase tracking-wider shadow-2xs">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                      Piano Gratis Attivo
+                    </span>
+                  )}
+                </div>
+                <h3 className="text-base sm:text-xl font-bold text-[#1a2035] tracking-tight">
+                  {isNativeApp ? "Stato Piano Cloud Sincronizzato" : "Piani di Abbonamento & Fatturazione Stripe"}
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-500 leading-relaxed max-w-2xl">
+                  {isNativeApp
+                    ? "Il piano associato al tuo account SforbiciaSmart si sincronizza automaticamente in tempo reale su tutti i tuoi dispositivi."
+                    : <>Confronta i 3 piani disponibili (<strong>Gratis</strong>, <strong>Pro €20/m</strong> ed <strong>Elite AI €40/m</strong>). Il cambio tra Pro ed Elite AI avviene subito sul tuo unico abbonamento con compensazione automatica Stripe.</>}
+                </p>
+                {!isNativeApp && normalizePlanKey(userPlan) !== "free" && normalizePlanKey(userPlan) !== "unlimited" && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {cancelAtPeriodEnd ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        Disdetta programmata{currentPeriodEnd ? ` · Attivo fino al ${formatDate(currentPeriodEnd)}` : ""}
                       </span>
-                    </p>
-                    <p><span className="text-slate-500">Ambiente Rilevato:</span> <span className="text-yellow-300 uppercase">{stripeTestResult.stripeEnvironment}</span></p>
-                    <p><span className="text-slate-500">API Key Masked:</span> <span className="text-emerald-400">{stripeTestResult.finalKeyUsedMasked}</span></p>
-                    <p><span className="text-slate-500">Publishable Key Masked:</span> <span className="text-emerald-400">{stripeTestResult.publishableKeyMasked}</span></p>
+                    ) : currentPeriodEnd ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-slate-50 border border-slate-200 text-slate-600 text-xs font-medium">
+                        <Calendar className="w-3.5 h-3.5 text-[#1a3a8f] shrink-0" />
+                        Rinnovo automatico ({activeBillingCycle === "yearly" ? "Annuale" : "Mensile"}) il {formatDate(currentPeriodEnd)}
+                      </span>
+                    ) : null}
                   </div>
                 )}
               </div>
 
-              {/* Interval Switcher */}
-              <div className="space-y-4">
-                <div className="text-center">
-                  <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">
-                    Scegli la frequenza di fatturazione
-                  </p>
-                  <div className="inline-flex items-center gap-1.5 bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/60 shadow-2xs">
+              {!isNativeApp && (
+                <div className="shrink-0 w-full lg:w-auto flex flex-col sm:flex-row gap-2.5">
+                  {userRole === "owner" ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={syncingStripe}
+                        onClick={handleSyncStripeSubscription}
+                        title="Allinea immediatamente stato piano e abbonamento con Stripe"
+                        className="w-full sm:w-auto justify-center bg-white hover:bg-slate-50 active:scale-[0.98] text-slate-600 border border-slate-200/90 rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2 transition-all shadow-2xs cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 text-[#1a3a8f] ${syncingStripe ? "animate-spin" : ""}`} />
+                        <span>{syncingStripe ? "Sincronizzo..." : "Sincronizza"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={portalLoading}
+                        onClick={handleOpenPortal}
+                        className="w-full lg:w-auto justify-center bg-slate-50 hover:bg-slate-100 active:scale-[0.98] text-[#1a2035] border border-slate-200/90 rounded-2xl px-5 py-3 text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-all shadow-2xs cursor-pointer disabled:opacity-50"
+                      >
+                        {portalLoading ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-[#1a3a8f]" />
+                        ) : (
+                          <ExternalLink className="w-4 h-4 text-[#1a3a8f]" />
+                        )}
+                        <span>Gestisci Fatture & Piano su Stripe</span>
+                      </button>
+                    </>
+                  ) : (
+                    <div className="bg-amber-50 border border-amber-200/80 p-3 rounded-2xl flex items-center justify-center gap-2 text-amber-800 text-xs font-bold shadow-2xs">
+                      <Lock className="w-4 h-4 text-amber-600" />
+                      <span>Riservato al Proprietario</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Mobile App Store & Play Store Compliance View (ZERO prices, ZERO Stripe buttons, ZERO external payment links) */}
+            {isNativeApp ? (
+              <div className="bg-slate-50 border border-slate-200/80 p-6 rounded-3xl text-xs sm:text-sm text-slate-700 leading-relaxed space-y-3 shadow-2xs">
+                <p className="text-sm font-bold text-[#1a2035]">
+                  Gestione Account &amp; Sincronizzazione
+                </p>
+                <p>
+                  Il tuo profilo è attualmente attivo sul piano{" "}
+                  <strong>{getPlanLimits(userPlan).name}</strong>. Tutte le sedi, i clienti, l&apos;agenda e le funzionalità abilitate sul tuo account sono sincronizzate automaticamente in cloud.
+                </p>
+                <p className="text-xs text-slate-500">
+                  Le opzioni di fatturazione e le variazioni di piano non sono modificabili all&apos;interno dell&apos;app mobile.
+                </p>
+              </div>
+            ) : (
+              /* Main Pricing Section Card (Web Only) */
+              <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs space-y-7">
+                {/* Responsive Billing Cycle Switcher */}
+                <div className="flex flex-col items-center text-center space-y-2.5">
+                  <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                    Scegli la frequenza di fatturazione per Pro ed Elite AI
+                  </span>
+                  <div className="w-full max-w-md grid grid-cols-2 gap-1.5 bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/60 shadow-2xs">
                     <button
                       type="button"
                       onClick={() => setIsYearlyBilling(false)}
-                      className={`text-xs font-bold px-5 py-2 rounded-xl transition-all cursor-pointer active:scale-[0.98] ${
-                        !isYearlyBilling 
-                          ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10" 
+                      className={`text-xs sm:text-sm font-bold py-2.5 px-3 rounded-xl transition-all cursor-pointer active:scale-[0.98] ${
+                        !isYearlyBilling
+                          ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
                           : "text-slate-500 hover:text-slate-700"
                       }`}
                     >
@@ -2083,567 +2400,346 @@ export default function AccountInfoScreen() {
                     <button
                       type="button"
                       onClick={() => setIsYearlyBilling(true)}
-                      className={`text-xs font-bold px-5 py-2 rounded-xl transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] ${
-                        isYearlyBilling 
-                          ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10" 
+                      className={`text-xs sm:text-sm font-bold py-2.5 px-3 rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] ${
+                        isYearlyBilling
+                          ? "bg-white text-[#1a3a8f] shadow-2xs border border-[#1a3a8f]/10"
                           : "text-slate-500 hover:text-slate-700"
                       }`}
                     >
-                      Annuale
-                      <span className="bg-emerald-100 text-emerald-800 text-[9px] font-extrabold px-1.5 py-0.5 rounded-md">
-                        RISPARMIA 20%
+                      <span>Annuale</span>
+                      <span className="bg-emerald-100 text-emerald-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                        Fino a -12%
                       </span>
                     </button>
                   </div>
-                </div>
-
-                {/* Grid of pricing cards */}
-                <div className="grid grid-cols-1 xl:grid-cols-2 2xl:grid-cols-3 gap-6 pt-4">
-                  
-                  {/* Solo Pro Card */}
-                  <div className={`relative border rounded-3xl p-6 sm:p-7 transition-all flex flex-col justify-between shadow-2xs ${
-                    userPlan === "solo_pro" 
-                      ? "border-[#1a3a8f] bg-white ring-2 ring-[#1a3a8f]/20 shadow-xs" 
-                      : "border-slate-200/80 bg-white hover:border-slate-300"
-                  }`}>
-                    {userPlan === "solo_pro" && (
-                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#1a3a8f] text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs">
-                        Piano Attivo
-                      </span>
-                    )}
-                    <div className="space-y-4">
-                      <div>
-                        <h4 className="text-lg font-bold text-[#1a2035] tracking-tight">Solo Pro</h4>
-                        <p className="text-xs text-slate-400 mt-0.5">Ideale per singoli professionisti. Include l'anagrafica clienti completa e le schede tecniche. Esclude il calcolo provvigioni e i listini prezzi dedicati.</p>
-                      </div>
-                      
-                      <div className="flex items-baseline">
-                        <span className="text-3xl font-mono font-bold text-[#1a2035]">
-                          €{isYearlyBilling ? PLAN_LIMITS.solo_pro.priceYearly : PLAN_LIMITS.solo_pro.priceMonthly}
-                        </span>
-                        <span className="text-xs text-slate-400 font-medium">/mese</span>
-                      </div>
-
-                      <div className="border-t border-slate-100 pt-4">
-                        <ul className="space-y-2.5 text-xs">
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span><strong>1 Salone</strong> associabile</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Staff e Collaboratori <strong>Illimitati</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Massimo <strong>3 report Excel/mese</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600 font-semibold">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Anagrafica Clienti & Schede</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-300 line-through">
-                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>Provvigioni e Percentuali</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-300 line-through">
-                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>Listini e Tariffe Speciali Clienti</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-300 line-through">
-                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>AI Marketing & Generatore Campagne</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-300 line-through">
-                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>AI Suggeritore Up-selling (Consigli Prodotti)</span>
-                          </li>
-                        </ul>
-                      </div>
-                    </div>
-
-                    <div className="pt-6">
-                      {userPlan === "solo_pro" ? (
-                        <div className="w-full text-center bg-slate-100 text-slate-500 font-bold py-3 rounded-2xl text-xs">
-                          Attualmente in uso
-                        </div>
-                      ) : (
-                        detectIsMobileApp() ? (
-                          <div className="w-full text-center bg-slate-50 text-slate-400 border border-slate-200/50 font-bold py-3 rounded-2xl text-xs">
-                            Disponibile su Web
-                          </div>
-                        ) : (
-                          userRole === "owner" ? (
-                            <button
-                              type="button"
-                              onClick={(e) => handleSelectPlan("solo_pro", e)}
-                              className="w-full bg-white hover:bg-slate-50 active:scale-[0.98] text-[#1a3a8f] border border-[#1a3a8f] font-bold uppercase tracking-wider py-3 rounded-2xl text-xs transition-all cursor-pointer shadow-2xs"
-                            >
-                              Passa a Solo Pro
-                            </button>
-                          ) : (
-                            <div className="text-center text-slate-400 text-[11px] font-semibold">
-                              Sola lettura
-                            </div>
-                          )
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Network Card */}
-                  <div className={`relative border rounded-3xl p-6 sm:p-7 transition-all flex flex-col justify-between shadow-2xs ${
-                    userPlan === "network" 
-                      ? "border-[#1a3a8f] bg-white ring-2 ring-[#1a3a8f]/20 shadow-xs" 
-                      : "border-slate-200/80 bg-white hover:border-slate-300"
-                  }`}>
-                    {userPlan === "network" && (
-                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#1a3a8f] text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs">
-                        Piano Attivo
-                      </span>
-                    )}
-                    <div className="space-y-4">
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <h4 className="text-lg font-bold text-[#1a2035] tracking-tight">Premium Network</h4>
-                          <span className="bg-emerald-100 text-emerald-800 text-[9px] font-black px-2.5 py-0.5 rounded-full uppercase">
-                            Premium
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-400 mt-0.5">Sblocca l'anagrafica clienti completa, il calcolo automatico delle provvigioni e listini prezzi dedicati.</p>
-                      </div>
-                      
-                      <div className="flex items-baseline">
-                        <span className="text-3xl font-mono font-bold text-[#1a2035]">
-                          €{isYearlyBilling ? PLAN_LIMITS.network.priceYearly : PLAN_LIMITS.network.priceMonthly}
-                        </span>
-                        <span className="text-xs text-slate-400 font-medium">/mese</span>
-                      </div>
-
-                      <div className="border-t border-slate-100 pt-4">
-                        <ul className="space-y-2.5 text-xs">
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Fino a <strong>6 Saloni</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Staff e Collaboratori <strong>Illimitati</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Report Excel <strong>Illimitati</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Anagrafica Clienti & Schede</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-semibold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>Provvigioni e Percentuali Collab.</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-semibold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>Listini e Tariffe Speciali Clienti</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-300 line-through">
-                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>AI Marketing & Generatore Campagne</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-300 line-through">
-                            <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <span>AI Suggeritore Up-selling (Consigli Prodotti)</span>
-                          </li>
-                        </ul>
-                      </div>
-                    </div>
-
-                    <div className="pt-6">
-                      {userPlan === "network" ? (
-                        <div className="w-full text-center bg-slate-100 text-slate-500 font-bold py-3 rounded-2xl text-xs">
-                          Attualmente in uso
-                        </div>
-                      ) : (
-                        detectIsMobileApp() ? (
-                          <div className="w-full text-center bg-slate-50 text-slate-400 border border-slate-200/50 font-bold py-3 rounded-2xl text-xs">
-                            Disponibile su Web
-                          </div>
-                        ) : (
-                          userRole === "owner" ? (
-                            <button
-                              type="button"
-                              onClick={(e) => handleSelectPlan("network", e)}
-                              className="w-full bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white font-bold uppercase tracking-wider py-3 rounded-2xl text-xs transition-all cursor-pointer shadow-2xs"
-                            >
-                              Attiva Premium Network
-                            </button>
-                          ) : (
-                            <div className="text-center text-slate-400 text-[11px] font-semibold">
-                              Sola lettura
-                            </div>
-                          )
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Elite AI Card */}
-                  <div className={`relative border rounded-3xl p-6 sm:p-7 transition-all flex flex-col justify-between shadow-2xs ${
-                    userPlan === "elite_ai" 
-                      ? "border-[#1a3a8f] bg-white ring-2 ring-[#1a3a8f]/20 shadow-xs" 
-                      : "border-slate-200/80 bg-white hover:border-slate-300"
-                  }`}>
-                    {userPlan === "elite_ai" && (
-                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#1a3a8f] text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs">
-                        Piano Attivo
-                      </span>
-                    )}
-                    <div className="space-y-4">
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <h4 className="text-lg font-bold text-[#1a2035] tracking-tight">Elite AI</h4>
-                          <span className="bg-amber-100 text-amber-800 text-[9px] font-black px-2.5 py-0.5 rounded-full uppercase">
-                            Avanzato
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-400 mt-0.5">Tutto il pacchetto Premium potenziato dall'Intelligenza Artificiale per marketing e automazione.</p>
-                      </div>
-                      
-                      <div className="flex items-baseline">
-                        <span className="text-3xl font-mono font-bold text-[#1a2035]">
-                          €{isYearlyBilling ? PLAN_LIMITS.elite_ai.priceYearly : PLAN_LIMITS.elite_ai.priceMonthly}
-                        </span>
-                        <span className="text-xs text-slate-400 font-medium">/mese</span>
-                      </div>
-
-                      <div className="border-t border-slate-100 pt-4">
-                        <ul className="space-y-2.5 text-xs">
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Saloni <strong>Illimitati</strong> (Infinity)</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Staff e Collaboratori <strong>Illimitati</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Report Excel <strong>Illimitati</strong></span>
-                          </li>
-                          <li className="flex items-start gap-2 text-slate-600">
-                            <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
-                            <span>Anagrafica Clienti & Schede</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-semibold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>Provvigioni e Percentuali Collab.</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-semibold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>Listini e Tariffe Speciali Clienti</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-bold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                            <span>AI Marketing & Generatore Campagne</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-bold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Sparkles className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                            <span>SaaS Assistant AI Chatbot attivo</span>
-                          </li>
-                          <li className="flex items-start gap-2 text-emerald-700 font-bold bg-emerald-50/50 p-1.5 rounded-xl border border-emerald-100">
-                            <Sparkles className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                            <span>AI Suggeritore Up-selling (Consigli Prodotti)</span>
-                          </li>
-                        </ul>
-                      </div>
-                    </div>
-
-                    <div className="pt-6">
-                      {userPlan === "elite_ai" ? (
-                        <div className="w-full text-center bg-slate-100 text-slate-500 font-bold py-3 rounded-2xl text-xs">
-                          Attualmente in uso
-                        </div>
-                      ) : (
-                        detectIsMobileApp() ? (
-                          <div className="w-full text-center bg-slate-50 text-slate-400 border border-slate-200/50 font-bold py-3 rounded-2xl text-xs">
-                            Disponibile su Web
-                          </div>
-                        ) : (
-                          userRole === "owner" ? (
-                            <button
-                              type="button"
-                              onClick={(e) => handleSelectPlan("elite_ai", e)}
-                              className="w-full bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white font-bold uppercase tracking-wider py-3 rounded-2xl text-xs transition-all cursor-pointer shadow-2xs"
-                            >
-                              Attiva Elite AI
-                            </button>
-                          ) : (
-                            <div className="text-center text-slate-400 text-[11px] font-semibold">
-                              Sola lettura
-                            </div>
-                          )
-                        )
-                      )}
-                    </div>
-                  </div>
-
-                </div>
-              </div>
-
-              {/* Stripe Billing and Payments Portal */}
-              <div className="border-t border-slate-100 pt-6">
-                <div className="bg-slate-50/80 border border-slate-200/80 rounded-3xl p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 shadow-2xs">
-                  <div className="space-y-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#1a3a8f] block">Fatturazione & Abbonamento</span>
-                    <h5 className="font-bold text-[#1a2035] text-sm">Desideri gestire, modificare o disattivare il tuo abbonamento?</h5>
-                    <p className="text-xs text-slate-500">
-                      Accedi in modo sicuro al Portale Clienti Stripe per visualizzare lo storico delle fatture, aggiornare il metodo di pagamento, cambiare piano o disattivare il rinnovo automatico.
-                    </p>
-                  </div>
-                  
-                  {userRole === "owner" ? (
-                    <button
-                      type="button"
-                      disabled={portalLoading}
-                      onClick={handleOpenPortal}
-                      className="bg-white hover:bg-slate-50 active:scale-[0.98] text-[#1a2035] border border-slate-200 rounded-2xl px-5 py-3 text-xs font-bold uppercase tracking-wider flex items-center gap-2 transition-all shadow-2xs shrink-0 w-full sm:w-auto justify-center cursor-pointer disabled:opacity-50"
-                    >
-                      {portalLoading ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-[#1a3a8f]" />
-                      ) : (
-                        <ExternalLink className="w-4 h-4 text-slate-500" />
-                      )}
-                      Gestisci su Stripe
-                    </button>
-                  ) : (
-                    <div className="bg-amber-50 border border-amber-200/80 p-3 rounded-2xl flex items-center gap-2 text-amber-800 text-xs font-bold shrink-0 shadow-2xs">
-                      <Lock className="w-4 h-4 text-amber-600" />
-                      <span>Riservato ai Proprietari</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-            </div>
-          )}
-
-          {/* TAB 4: CONFIGURAZIONE EMAIL SMTP */}
-          {activeTab === "email" && userRole !== "receptionist" && (
-            <div className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-2xs space-y-8">
-              
-              {/* Header */}
-              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-slate-100 pb-5">
-                <div>
-                  <h3 className="text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
-                    <Mail className="w-5 h-5 text-[#1a3a8f]" />
-                    Configurazione SMTP ed Invio Email
-                  </h3>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Gestisci le credenziali del server mail per l'invio delle comunicazioni, notifiche automatiche e recupero password.
+                  <p className="text-[11px] sm:text-xs text-slate-500 font-medium">
+                    {isYearlyBilling
+                      ? "Piano Annuale attivo: Pro €18/m (€216/anno) • Elite AI €35/m (€420/anno)"
+                      : "Passa al piano Annuale per risparmiare fino al 12,5% su Pro (€18/m) ed Elite AI (€35/m)"}
                   </p>
                 </div>
-                <div className="flex items-center gap-1.5 self-start bg-[#eef2ff] border border-[#1a3a8f]/15 text-[#1a3a8f] px-3.5 py-1.5 rounded-full text-[11px] font-bold shadow-2xs">
-                  <span>Server Personalizzabile</span>
-                </div>
-              </div>
 
-              {/* Notice / Guide */}
-              <div className="bg-[#eef2ff] border border-[#1a3a8f]/15 p-5 rounded-3xl text-xs text-slate-700 leading-relaxed space-y-2 shadow-2xs">
-                <p className="font-bold text-[#1a2035] flex items-center gap-1.5 uppercase tracking-wider text-[11px]">
-                  <AlertCircle className="w-4 h-4 text-[#1a3a8f] shrink-0" />
-                  Risoluzione errore 535 (Autenticazione Fallita)
-                </p>
-                <p>
-                  Se ricevi l'errore <strong>"535 Authentication Failed"</strong> nella console o nell'app:
-                </p>
-                <ul className="list-disc pl-5 space-y-1 text-slate-600">
-                  <li>Assicurati di aver inserito l'indirizzo email e la password in modo corretto.</li>
-                  <li><strong>Se usi Zoho Mail</strong>: Devi abilitare l'accesso IMAP/SMTP nel pannello Zoho e generare una <strong>"Password dell'Applicazione"</strong> (App-specific password) invece di usare la tua password principale di accesso, specialmente se hai attivo il 2FA (Double Factor Authentication).</li>
-                  <li><strong>Se usi Gmail</strong>: Devi impostare una password specifica per le app nel tuo account Google.</li>
-                </ul>
-              </div>
-
-              {/* Form Controls */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                <div className="space-y-1.5 text-left">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Server SMTP (Host) *
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="es. smtppro.zoho.eu o smtp.gmail.com"
-                    value={smtpHost}
-                    onChange={(e) => setSmtpHost(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium shadow-2xs"
-                  />
-                  <p className="text-[11px] text-slate-400">L'indirizzo del server di posta in uscita.</p>
-                </div>
-
-                <div className="space-y-1.5 text-left">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Porta SMTP *
-                  </label>
-                  <select
-                    value={smtpPort}
-                    onChange={(e) => setSmtpPort(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all text-slate-900 font-medium shadow-2xs"
-                  >
-                    <option value="465">465 (SSL/TLS - Consigliato)</option>
-                    <option value="587">587 (STARTTLS / TLS)</option>
-                    <option value="25">25 (Non sicuro)</option>
-                  </select>
-                  <p className="text-[11px] text-slate-400">Porta standard per connessioni sicure (criptate).</p>
-                </div>
-
-                <div className="space-y-1.5 text-left">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Username SMTP (Email) *
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="es. info@tuodominio.it"
-                    value={smtpUsername}
-                    onChange={(e) => setSmtpUsername(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium shadow-2xs"
-                  />
-                  <p className="text-[11px] text-slate-400">L'indirizzo email utilizzato per l'autenticazione.</p>
-                </div>
-
-                <div className="space-y-1.5 text-left">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Password SMTP / App Password *
-                  </label>
-                  <input
-                    type="password"
-                    placeholder="Inserisci la password o l'App Password"
-                    value={smtpPassword}
-                    onChange={(e) => setSmtpPassword(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium shadow-2xs"
-                  />
-                  <p className="text-[11px] text-slate-400">La password della casella o la password app specifica.</p>
-                </div>
-
-                <div className="space-y-1.5 text-left">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Nome Visualizzato (Mittente)
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="es. SforbiciaSmart"
-                    value={smtpFromName}
-                    onChange={(e) => setSmtpFromName(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium shadow-2xs"
-                  />
-                  <p className="text-[11px] text-slate-400">Il nome visualizzato dai clienti quando ricevono l'email.</p>
-                </div>
-
-                <div className="space-y-1.5 text-left">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                    Email di Risposta (Reply-To)
-                  </label>
-                  <input
-                    type="email"
-                    placeholder="es. supporto@tuodominio.it"
-                    value={smtpFromAddr}
-                    onChange={(e) => setSmtpFromAddr(e.target.value)}
-                    className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm focus:bg-white focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 text-slate-900 font-medium shadow-2xs"
-                  />
-                  <p className="text-[11px] text-slate-400">Indirizzo a cui risponderanno i clienti (se vuoto, usa l'username SMTP).</p>
-                </div>
-              </div>
-
-              {/* Connection Diagnostics and Testing */}
-              <div className="border border-slate-200/80 bg-slate-50/80 rounded-3xl p-6 sm:p-7 space-y-4 shadow-2xs">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-[#1a3a8f]" />
-                  <h4 className="font-bold text-xs text-[#1a2035] uppercase tracking-wider">
-                    Strumento di Diagnostica SMTP e Invio Test
-                  </h4>
-                </div>
-                <p className="text-xs text-slate-500">
-                  Prima di salvare, puoi verificare in tempo reale se i parametri inseriti sono validi e autorizzati dal tuo provider SMTP.
-                </p>
-
-                <div className="flex flex-col sm:flex-row gap-3">
-                  <button
-                    type="button"
-                    disabled={smtpTesting || !smtpHost || !smtpUsername || !smtpPassword}
-                    onClick={handleTestSmtpConnection}
-                    className="bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] disabled:opacity-40 text-white rounded-2xl px-5 py-3 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-2xs w-full sm:w-auto"
-                  >
-                    {smtpTesting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin text-white mr-1" />
-                        Verifica in corso...
-                      </>
-                    ) : (
-                      <>
-                        <CheckCircle className="w-4 h-4 mr-1" />
-                        Invia Email di Test e Verifica
-                      </>
-                    )}
-                  </button>
-                </div>
-
-                {/* Test Diagnostic Result Panel */}
-                {smtpTestResult && (
-                  <div className={`p-4 rounded-2xl border text-xs leading-normal animate-fadeIn space-y-2 shadow-2xs ${
-                    smtpTestResult.success 
-                      ? "bg-emerald-50/70 border-emerald-200 text-emerald-900" 
-                      : "bg-rose-50/70 border-rose-200 text-rose-900"
+                {/* Responsive 3-Column Pricing Grid */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch pt-2">
+                  {/* Card 1: Piano Gratis (€0) */}
+                  <div className={`relative border rounded-3xl p-5 sm:p-6 transition-all flex flex-col justify-between shadow-2xs ${
+                    normalizePlanKey(userPlan) === "free"
+                      ? "border-[#1a3a8f] bg-white ring-2 ring-[#1a3a8f]/20 shadow-xs"
+                      : "border-slate-200/80 bg-white hover:border-slate-300"
                   }`}>
-                    <div className="flex items-center gap-2 font-bold text-sm">
-                      {smtpTestResult.success ? (
-                        <>
-                          <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                          <span>Connessione Riuscita!</span>
-                        </>
+                    {normalizePlanKey(userPlan) === "free" && (
+                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#1a3a8f] text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs whitespace-nowrap">
+                        Piano Attuale
+                      </span>
+                    )}
+                    <div className="space-y-5">
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-lg font-bold text-[#1a2035] tracking-tight">Gratis</h4>
+                          <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase shrink-0">
+                            1 Sede • Ads
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                          Ideale per iniziare con 1 salone e fino a 2 collaboratori, con clienti, agenda e magazzino illimitati.
+                        </p>
+                      </div>
+
+                      <div className="bg-slate-50/80 p-4 rounded-2xl border border-slate-100">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="text-3xl font-mono font-bold text-[#1a2035]">€0,00</span>
+                          <span className="text-xs text-slate-400 font-semibold">/mese</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1 font-medium">Sempre gratuito • Include annunci pubblicitari</p>
+                      </div>
+
+                      <ul className="space-y-2.5 text-xs">
+                        <li className="flex items-start gap-2.5 text-slate-700">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>1 Salone</strong> • <strong>Max 2 Collaboratori</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-700">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>Clienti, Appuntamenti, Servizi &amp; Magazzino Illimitati</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-700">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span>Agenda, Note Tecniche base, Cassa, Uso Interno Cabina &amp; Performance (mese corrente)</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-700">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>SforbiciaSmart AI Coach</strong> (Guida 24/7)</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-700">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>1 export Excel/mese</strong> per singola sezione</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-400 line-through pt-1">
+                          <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>Prenotazioni Online 24/7, Vocale AI, Receptionist/Operatore &amp; Utile Netto</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-400 line-through">
+                          <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>Analista del Salone, Recensioni, Inattivi &amp; Look AI</span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    <div className="pt-6 mt-6 border-t border-slate-100">
+                      {normalizePlanKey(userPlan) === "free" ? (
+                        <div className="w-full text-center bg-slate-100 text-slate-500 font-bold py-3.5 rounded-2xl text-xs uppercase tracking-wider">
+                          Attualmente in uso
+                        </div>
+                      ) : userRole === "owner" ? (
+                        <button
+                          type="button"
+                          onClick={(e) => handleSelectPlan("free", e)}
+                          className="w-full bg-white hover:bg-slate-50 active:scale-[0.98] text-[#1a3a8f] border border-[#1a3a8f] font-bold uppercase tracking-wider py-3.5 rounded-2xl text-xs transition-all cursor-pointer shadow-2xs"
+                        >
+                          Passa a Gratis
+                        </button>
                       ) : (
-                        <>
-                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                          <span>Connessione Fallita</span>
-                        </>
+                        <div className="text-center text-slate-400 text-[11px] font-semibold">Sola lettura</div>
                       )}
                     </div>
-                    <p className="font-mono text-[11px] bg-white/80 border border-black/5 p-3 rounded-xl break-all">
-                      {smtpTestResult.message}
-                    </p>
-                    {smtpTestResult.advice && (
-                      <p className="font-semibold text-slate-800 bg-white/60 p-3 rounded-xl">
-                        <strong>Suggerimento:</strong> {smtpTestResult.advice}
-                      </p>
-                    )}
                   </div>
-                )}
+
+                  {/* Card 2: Piano Pro (€20/mese) */}
+                  <div className={`relative border rounded-3xl p-5 sm:p-6 transition-all flex flex-col justify-between shadow-2xs ${
+                    normalizePlanKey(userPlan) === "pro"
+                      ? "border-[#1a3a8f] bg-white ring-2 ring-[#1a3a8f]/20 shadow-xs"
+                      : "border-[#1a3a8f]/30 bg-gradient-to-b from-[#eef2ff]/40 to-white hover:border-[#1a3a8f]"
+                  }`}>
+                    {normalizePlanKey(userPlan) === "pro" ? (
+                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#1a3a8f] text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs whitespace-nowrap">
+                        Piano Attuale
+                      </span>
+                    ) : (
+                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-[#1a3a8f] text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs whitespace-nowrap">
+                        Gestione &amp; Utile Netto • 3 Sedi
+                      </span>
+                    )}
+
+                    <div className="space-y-5">
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-lg font-bold text-[#1a2035] tracking-tight">Pro</h4>
+                          <span className="bg-[#eef2ff] text-[#1a3a8f] text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase shrink-0">
+                            Zero Ads
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
+                          Controllo totale di team, provvigioni e utile netto reale, con agenda protetta da no-show e zero pubblicità.
+                        </p>
+                      </div>
+
+                      <div className="bg-[#eef2ff]/70 p-4 rounded-2xl border border-[#1a3a8f]/15">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="text-3xl font-mono font-bold text-[#1a3a8f]">
+                            €{isYearlyBilling ? PLAN_LIMITS.pro.priceYearly : PLAN_LIMITS.pro.priceMonthly}
+                          </span>
+                          <span className="text-xs text-slate-500 font-semibold">/mese</span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 mt-1 font-medium">
+                          {isYearlyBilling
+                            ? `Fatturato €${PLAN_LIMITS.pro.yearlyTotal}/anno (Risparmi €24)`
+                            : "Fatturazione mensile • €18/m con annuale"}
+                        </p>
+                      </div>
+
+                      <ul className="space-y-2.5 text-xs">
+                        <li className="flex items-start gap-2.5 text-slate-700 font-semibold">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span>Fino a <strong>3 Sedi</strong>, <strong>Collaboratori Illimitati</strong>, <strong>Account Receptionist &amp; Operatore</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-[#1a3a8f] font-bold bg-[#eef2ff]/70 p-2 rounded-xl border border-[#1a3a8f]/15">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>Prenotazioni Online 24/7</strong> (Link &amp; QR Code per sede) + <strong>Prenotazione Vocale AI</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-emerald-800 font-bold bg-emerald-50/70 p-2 rounded-xl border border-emerald-100">
+                          <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                          <span><strong>Rendicontazione Utile Netto &amp; Spese Personalizzabili</strong> + <strong>Storico Performance</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-700 font-semibold">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>Cronologia Schede Tecniche</strong>, <strong>Provvigioni Automatiche</strong> &amp; <strong>Listini VIP</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-700 font-semibold">
+                          <Check className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                          <span><strong>Email Promemoria 24h</strong>, <strong>Lista d&apos;Attesa WhatsApp</strong> &amp; <strong>Excel Illimitato</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-400 line-through pt-1">
+                          <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>Cruscotto Analista del Salone (3 blocchi)</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-400 line-through">
+                          <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>Recensioni Google, Compleanni, Inattivi WA &amp; Look AI</span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    <div className="pt-6 mt-6 border-t border-slate-100">
+                      {(() => {
+                        const isCurrentPro = normalizePlanKey(userPlan) === "pro";
+                        const targetCycle = isYearlyBilling ? "yearly" : "monthly";
+                        const canSwitchCycle = isCurrentPro && Boolean(activeBillingCycle) && activeBillingCycle !== targetCycle;
+                        const canReactivate = isCurrentPro && cancelAtPeriodEnd;
+
+                        if (isCurrentPro && !canSwitchCycle && !canReactivate) {
+                          return (
+                            <div className="w-full text-center bg-slate-100 text-slate-500 font-bold py-3.5 rounded-2xl text-xs uppercase tracking-wider">
+                              Attualmente in uso
+                            </div>
+                          );
+                        }
+                        if (userRole !== "owner") {
+                          return <div className="text-center text-slate-400 text-[11px] font-semibold">Sola lettura</div>;
+                        }
+                        return (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => handleSelectPlan("pro", e)}
+                            className="w-full bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] text-white font-bold uppercase tracking-wider py-3.5 px-4 rounded-2xl text-xs transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+                          >
+                            {canReactivate
+                              ? `Riattiva Pro (${isYearlyBilling ? "€216/anno" : "€20/mese"})`
+                              : canSwitchCycle
+                              ? isYearlyBilling
+                                ? "Passa a Pro Annuale (€216/anno)"
+                                : "Passa a Pro Mensile (€20/mese)"
+                              : normalizePlanKey(userPlan) === "elite_ai"
+                              ? isYearlyBilling
+                                ? "Passa a Pro (€216/anno)"
+                                : "Passa a Pro (€20/mese)"
+                              : isYearlyBilling
+                              ? "Attiva Pro (€216/anno)"
+                              : "Attiva Pro (€20/mese)"}
+                          </button>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  {/* Card 3: Piano Elite AI (€40/mese) — Highlighted Most Popular */}
+                  <div className={`relative border-2 rounded-3xl p-5 sm:p-6 transition-all flex flex-col justify-between shadow-md ${
+                    normalizePlanKey(userPlan) === "elite_ai"
+                      ? "border-amber-500 bg-white ring-2 ring-amber-500/25 shadow-sm"
+                      : "border-amber-400 bg-gradient-to-b from-amber-50/55 via-white to-white hover:border-amber-500"
+                  }`}>
+                    {normalizePlanKey(userPlan) === "elite_ai" ? (
+                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-amber-600 text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-2xs whitespace-nowrap">
+                        Piano Attuale
+                      </span>
+                    ) : (
+                      <span className="absolute -top-3 left-1/2 -translate-x-1/2 bg-amber-600 text-white text-[10px] font-bold tracking-widest uppercase px-3.5 py-1 rounded-full shadow-sm whitespace-nowrap">
+                        Più Scelto • Si ripaga con 1 cliente
+                      </span>
+                    )}
+
+                    <div className="space-y-5">
+                      <div>
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-lg font-bold text-[#1a2035] tracking-tight flex items-center gap-1.5">
+                            <span>Elite AI</span>
+                            <Sparkles className="w-4 h-4 text-amber-500 shrink-0" />
+                          </h4>
+                          <span className="bg-amber-100 text-amber-900 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase shrink-0">
+                            Crescita &amp; AI
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                          La suite completa per far crescere incassi, riempire le poltrone vuote e moltiplicare le recensioni Google.
+                        </p>
+                      </div>
+
+                      <div className="bg-amber-50/90 p-4 rounded-2xl border border-amber-200/80">
+                        <div className="flex items-baseline gap-1.5">
+                          <span className="text-3xl font-mono font-bold text-amber-950">
+                            €{isYearlyBilling ? PLAN_LIMITS.elite_ai.priceYearly : PLAN_LIMITS.elite_ai.priceMonthly}
+                          </span>
+                          <span className="text-xs text-amber-800/80 font-semibold">/mese</span>
+                        </div>
+                        <p className="text-[11px] text-amber-900/90 mt-1 font-semibold">
+                          {isYearlyBilling
+                            ? `Fatturato €${PLAN_LIMITS.elite_ai.yearlyTotal}/anno (Risparmi €60)`
+                            : "Fatturazione mensile • €35/m con annuale"}
+                        </p>
+                      </div>
+
+                      <ul className="space-y-2.5 text-xs">
+                        <li className="flex items-start gap-2.5 text-slate-700 font-semibold">
+                          <Check className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>Tutto il Piano <strong>Pro</strong> + <strong>Sedi Illimitate</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-amber-950 font-bold bg-amber-100/70 p-2 rounded-xl border border-amber-200/80">
+                          <Sparkles className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span><strong>Cruscotto Analista del Salone</strong> (Mappa Poltrone Vuote, Rivendita &amp; Scontrino Staff, Impatto Disdette/No-Show)</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-amber-950 font-bold bg-amber-100/70 p-2 rounded-xl border border-amber-200/80">
+                          <Sparkles className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span><strong>Email Recensioni Google</strong> (per sede) + <strong>Compleanni</strong> + <strong>Recupero Inattivi WA</strong></span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-800 font-semibold">
+                          <Check className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span><strong>AI Up-selling in Cassa</strong> (aumenta lo scontrino medio)</span>
+                        </li>
+                        <li className="flex items-start gap-2.5 text-slate-800 font-semibold">
+                          <Check className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span><strong>AI Consulenza Look (Foto Prima/Dopo) • 150 crediti/mese</strong></span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    <div className="pt-6 mt-6 border-t border-slate-100">
+                      {(() => {
+                        const isCurrentElite = normalizePlanKey(userPlan) === "elite_ai";
+                        const targetCycle = isYearlyBilling ? "yearly" : "monthly";
+                        const canSwitchCycle = isCurrentElite && Boolean(activeBillingCycle) && activeBillingCycle !== targetCycle;
+                        const canReactivate = isCurrentElite && cancelAtPeriodEnd;
+
+                        if (isCurrentElite && !canSwitchCycle && !canReactivate) {
+                          return (
+                            <div className="w-full text-center bg-slate-100 text-slate-500 font-bold py-3.5 rounded-2xl text-xs uppercase tracking-wider">
+                              Attualmente in uso
+                            </div>
+                          );
+                        }
+                        if (userRole !== "owner") {
+                          return <div className="text-center text-slate-400 text-[11px] font-semibold">Sola lettura</div>;
+                        }
+                        return (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={(e) => handleSelectPlan("elite_ai", e)}
+                            className="w-full bg-amber-600 hover:bg-amber-700 active:scale-[0.98] text-white font-bold uppercase tracking-wider py-3.5 px-4 rounded-2xl text-xs transition-all cursor-pointer shadow-sm disabled:opacity-50"
+                          >
+                            {canReactivate
+                              ? `Riattiva Elite AI (${isYearlyBilling ? "€420/anno" : "€40/mese"})`
+                              : canSwitchCycle
+                              ? isYearlyBilling
+                                ? "Passa a Elite AI Annuale (€420/anno)"
+                                : "Passa a Elite AI Mensile (€40/mese)"
+                              : normalizePlanKey(userPlan) === "pro"
+                              ? isYearlyBilling
+                                ? "Passa a Elite AI (€420/anno)"
+                                : "Passa a Elite AI (€40/mese)"
+                              : isYearlyBilling
+                              ? "Attiva Elite AI (€420/anno)"
+                              : "Attiva Elite AI (€40/mese)"}
+                          </button>
+                        );
+                      })()}
+                    </div>
+                  </div>
+                </div>
               </div>
-
-              {/* Action Buttons */}
-              <div className="flex justify-end pt-4 border-t border-slate-100">
-                <button
-                  type="button"
-                  disabled={smtpSaving || !smtpHost || !smtpUsername || !smtpPassword}
-                  onClick={handleSaveSmtpSettings}
-                  className="bg-[#1a3a8f] hover:bg-[#132c6e] active:scale-[0.98] disabled:opacity-40 text-white rounded-2xl px-6 py-3 text-xs sm:text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-2xs cursor-pointer"
-                >
-                  {smtpSaving ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin mr-1" />
-                      Salvataggio...
-                    </>
-                  ) : (
-                    <>
-                      <Save className="w-4 h-4 mr-1" />
-                      Salva Configurazione SMTP
-                    </>
-                  )}
-                </button>
-              </div>
-
-            </div>
-          )}
-
-        </div>
-      </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* DOUBLE CONFIRMATION MODAL FOR GDPR ACCOUNT DELETION */}
       {showDeleteConfirmModal && (
@@ -2687,6 +2783,18 @@ export default function AccountInfoScreen() {
                     disabled={deletingAccount}
                     className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-sm outline-none focus:border-rose-500 transition-all text-slate-900 font-medium shadow-2xs"
                   />
+                </div>
+              )}
+
+              {!auth.currentUser?.providerData.some(p => p.providerId === "password") &&
+                auth.currentUser?.providerData.some(p => p.providerId === "apple.com") && (
+                <div className="bg-slate-50 border border-slate-200/80 p-4 rounded-2xl space-y-1 mt-4 text-left shadow-2xs">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-800">
+                    Verifica e Revoca Apple ID
+                  </p>
+                  <p className="text-xs text-slate-600 leading-normal">
+                    Dopo aver confermato, ti verrà chiesta una breve verifica con il tuo Apple ID per revocare definitivamente il collegamento con SforbiciaSmart.
+                  </p>
                 </div>
               )}
             </div>

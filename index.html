@@ -1,13 +1,133 @@
 <!doctype html>
-<html lang="en">
+<html lang="it">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>My Google AI Studio App</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>SforbiciaSmart — Gestionale per Parrucchieri, Saloni Unisex e Barber Shop</title>
+    <meta name="description" content="SforbiciaSmart è il software gestionale cloud in italiano per Parrucchieri, Saloni Unisex e Barber Shop: prenotazioni online 24/7 con link e QR Code, agenda multi-operatore, prenotazione vocale AI, lista d'attesa WhatsApp, cronologia schede tecniche colore, cassa con up-selling AI, magazzino, provvigioni collaboratori e specchio Look AI." />
+    <meta name="keywords" content="gestionale parrucchieri, software gestione barber shop, prenotazioni online parrucchieri, prenotazione vocale AI salone, agenda appuntamenti salone, gestionale parrucchieri gratis, recupero clienti inattivi parrucchiere, lista d'attesa WhatsApp barbiere, calcolo provvigioni collaboratori salone, schede tecniche colore parrucchiere, consulenza look AI" />
+    <meta name="robots" content="index, follow" />
+    <meta name="author" content="SforbiciaSmart" />
+    <link rel="canonical" href="https://sforbiciasmart.app/" />
+
+    <!-- OpenGraph Social Cards -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="SforbiciaSmart" />
+    <meta property="og:locale" content="it_IT" />
+    <meta property="og:url" content="https://sforbiciasmart.app/" />
+    <meta property="og:title" content="SforbiciaSmart — Gestionale per Parrucchieri, Saloni Unisex e Barber Shop" />
+    <meta property="og:description" content="Meno pensieri alla cassa, più arte in poltrona: prenotazioni online 24/7 (Link & QR), prenotazione vocale AI, agenda multi-operatore, lista d'attesa WhatsApp, schede tecniche, provvigioni staff e specchio Look AI. Piano Gratis a €0." />
+
+    <!-- Twitter Cards -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="SforbiciaSmart — Gestionale per Parrucchieri, Saloni Unisex e Barber Shop" />
+    <meta name="twitter:description" content="Prenotazioni online 24/7, prenotazione vocale AI, agenda multi-operatore, lista d'attesa WhatsApp, schede tecniche colore, cassa AI, magazzino, provvigioni collaboratori e Coach AI." />
+
+    <!-- PWA & Mobile Meta Tags -->
+    <meta name="theme-color" content="#1a3a8f" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="SforbiciaSmart" />
+    
+    <!-- Google Fonts loaded asynchronously (non-render-blocking for optimal FCP/LCP) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="preload"
+      as="style"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      media="print"
+      onload="this.media='all'"
+    />
+    <noscript>
+      <link
+        rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      />
+    </noscript>
+
+    <!-- PWA Manifest & Icons -->
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+
+    <!-- Schema.org Structured Data (JSON-LD) for SoftwareApplication & FAQPage -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "SoftwareApplication",
+          "name": "SforbiciaSmart",
+          "url": "https://sforbiciasmart.app/",
+          "applicationCategory": "BusinessApplication",
+          "operatingSystem": "Web, iOS, Android, macOS, Windows",
+          "inLanguage": "it-IT",
+          "description": "Software gestionale cloud per saloni di parrucchiere, saloni unisex e barber shop: prenotazioni online 24/7 con link e QR Code, prenotazione vocale AI, agenda multi-operatore, cronologia schede tecniche colore, cassa, provvigioni collaboratori, lista d'attesa WhatsApp, recupero clienti inattivi e consulenza d'immagine AI.",
+          "offers": [
+            {
+              "@type": "Offer",
+              "name": "Piano Gratis",
+              "price": "0",
+              "priceCurrency": "EUR",
+              "description": "Gestione completa per 1 salone con clienti, appuntamenti, servizi e magazzino (Rivendita e Uso Interno) illimitati, fino a 2 collaboratori, performance del mese corrente, Coach AI 24/7 e 1 export Excel al mese per ogni sezione."
+            },
+            {
+              "@type": "Offer",
+              "name": "Piano Pro",
+              "price": "20",
+              "priceCurrency": "EUR",
+              "description": "Fino a 3 sedi, collaboratori illimitati con account Receptionist e Operatore dedicati, Prenotazioni Online 24/7 con link e QR Code per sede, Cronologia Schede Tecniche Cliente, Prenotazione Vocale AI, zero pubblicità, calcolo provvigioni staff, storico performance completo, rendicontazione Utile Netto e voci di spesa personalizzabili, export Excel illimitati, import massivo Excel, listini VIP, email promemoria 24h e Lista d'Attesa WhatsApp."
+            },
+            {
+              "@type": "Offer",
+              "name": "Piano Elite AI",
+              "price": "40",
+              "priceCurrency": "EUR",
+              "description": "Tutto del Pro più sedi illimitate, Cruscotto Analista del Salone (Mappa di Calore Poltrone Vuote, Indice Rivendita e Scontrino Medio per Staff, Impatto Disdette/No-Show), email recensioni Google post check-out per sede, email compleanni, recupero clienti inattivi WhatsApp, AI Up-selling in cassa e Specchio Virtuale Look AI (150 crediti/mese)."
+            }
+          ]
+        },
+        {
+          "@type": "FAQPage",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "Il Piano Gratis di SforbiciaSmart ha una scadenza?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "No, il Piano Gratis è gratuito per sempre per 1 sede operativa, con clienti, appuntamenti, servizi e magazzino illimitati, fino a 2 collaboratori, note tecniche cliente, cassa, performance del mese corrente e 1 esportazione Excel al mese per ogni sezione."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "SforbiciaSmart è adatto sia per Barber Shop che per Saloni di Parrucchiere?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Sì. Include strumenti rapidi per Barber Shop (gestione turni multi-poltrona, Account Operatore dedicati, Prenotazione Vocale AI, Lista d'Attesa WhatsApp per riempire gli slot disdetti, calcolo percentuali collaboratori) e funzioni dedicate ai Saloni di Parrucchiere e Unisex (cronologia schede tecniche formule colore e balayage, listini personalizzati, rivendita prodotti e Specchio Virtuale Look AI)."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Posso passare da un abbonamento a pagamento al Piano Gratis in qualsiasi momento?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Sì, dalla sezione Abbonamento puoi passare al Piano Gratis con un clic: il sistema annulla automaticamente il rinnovo su Stripe senza costi nascosti e conserva tutti i tuoi dati."
+              }
+            }
+          ]
+        }
+      ]
+    }
+    </script>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

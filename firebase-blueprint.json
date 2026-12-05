@@ -5,11 +5,15 @@
       "description": "Operating physical location",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Name of the salon" },
-        "address": { "type": "string", "description": "Address of the salon" },
-        "phone": { "type": "string", "description": "Contact phone number" },
-        "hours": { "type": "string", "description": "Daily operational hours" },
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" },
+        "name": { "type": "string", "maxLength": 128, "description": "Name of the salon" },
+        "address": { "type": "string", "maxLength": 256, "description": "Address of the salon" },
+        "phone": { "type": "string", "maxLength": 32, "description": "Contact phone number" },
+        "hours": { "type": "string", "maxLength": 128, "description": "Daily operational hours" },
+        "partitaIva": { "type": "string", "maxLength": 64, "description": "Optional salon VAT number" },
+        "useMainCompanyInfo": { "type": "boolean", "description": "Whether the salon inherits headquarters fiscal data" },
+        "googleReviewUrl": { "type": "string", "maxLength": 512, "description": "Google Business review URL" },
+        "sedeLegale": { "type": "string", "maxLength": 256, "description": "Optional registered address" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
       },
       "required": ["name", "address", "phone", "hours", "ownerId"]
@@ -19,8 +23,8 @@
       "description": "General treatment categorization label",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Name of the category" },
-        "ownerId": { "type": "string", "description": "ID of the administrator" },
+        "name": { "type": "string", "maxLength": 128, "description": "Name of the category" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the administrator" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
       },
       "required": ["name", "ownerId"]
@@ -30,13 +34,14 @@
       "description": "Individual salon service / treatment",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Name of the service" },
+        "name": { "type": "string", "maxLength": 128, "description": "Name of the service" },
         "price": { "type": "number", "description": "Service cost / rate" },
         "duration": { "type": "number", "description": "Treatment duration in minutes" },
-        "categoryId": { "type": "string", "description": "Category ID reference" },
-        "categoryName": { "type": "string", "description": "Memo of category name" },
+        "commissionPercentage": { "type": "number", "description": "Default staff commission percentage (0-100)" },
+        "categoryId": { "type": "string", "maxLength": 128, "description": "Category ID reference" },
+        "categoryName": { "type": "string", "maxLength": 128, "description": "Memo of category name" },
         "salonIds": { "type": "array", "description": "List of salon branch IDs where available" },
-        "ownerId": { "type": "string", "description": "ID of the administrator" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the administrator" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
       },
       "required": ["name", "price", "duration", "categoryId", "ownerId"]
@@ -46,13 +51,19 @@
       "description": "Registered customer in the customer directory",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Full name of the customer" },
-        "phone": { "type": "string", "description": "Phone number" },
-        "email": { "type": "string", "format": "email", "description": "Optional email address" },
-        "salonId": { "type": "string", "description": "Primary preferred salon ID" },
-        "notes": { "type": "string", "description": "Optional memo and treatment details" },
-        "ownerId": { "type": "string", "description": "ID of the administrator" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
+        "name": { "type": "string", "maxLength": 128, "description": "Full name of the customer" },
+        "phone": { "type": "string", "maxLength": 32, "description": "Phone number" },
+        "email": { "type": "string", "format": "email", "maxLength": 128, "description": "Optional email address" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Primary preferred salon ID" },
+        "notes": { "type": "string", "maxLength": 1000, "description": "Optional memo and treatment details" },
+        "birthDate": { "type": "string", "maxLength": 32, "description": "Optional customer birth date YYYY-MM-DD" },
+        "lastBirthdayEmailYear": { "type": "number", "description": "Calendar year of latest birthday email sent" },
+        "lastBirthdayEmailSentAt": { "type": "string", "maxLength": 64, "description": "Timestamp of latest birthday email sent" },
+        "lastReviewEmailSentAt": { "type": "string", "maxLength": 64, "description": "Timestamp of latest Google review invite email sent" },
+        "isTestData": { "type": "boolean", "description": "Whether seeded as sandbox test record" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the administrator" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
       },
       "required": ["name", "phone", "salonId", "ownerId"]
     },
@@ -61,32 +72,61 @@
       "description": "Scheduled booking entry in the calendar system",
       "type": "object",
       "properties": {
-        "customerId": { "type": "string", "description": "Associated customer ID" },
-        "customerName": { "type": "string", "description": "Name of the customer" },
-        "serviceId": { "type": "string", "description": "Associated service ID" },
-        "serviceName": { "type": "string", "description": "Name of the service" },
-        "salonId": { "type": "string", "description": "Operating salon ID" },
-        "staffName": { "type": "string", "description": "Assigned staff member" },
-        "date": { "type": "string", "format": "date", "description": "Date ISO string YYYY-MM-DD" },
-        "time": { "type": "string", "format": "time", "description": "Scheduled time HH:MM" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Associated customer ID" },
+        "customerName": { "type": "string", "maxLength": 128, "description": "Name of the customer" },
+        "customerPhone": { "type": "string", "maxLength": 32, "description": "Optional phone of customer" },
+        "serviceId": { "type": "string", "maxLength": 128, "description": "Associated service ID" },
+        "serviceName": { "type": "string", "maxLength": 512, "description": "Name of the service" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Operating salon ID" },
+        "staffName": { "type": "string", "maxLength": 128, "description": "Assigned staff member" },
+        "date": { "type": "string", "format": "date", "maxLength": 32, "description": "Date ISO string YYYY-MM-DD" },
+        "time": { "type": "string", "format": "time", "maxLength": 32, "description": "Scheduled time HH:MM" },
         "duration": { "type": "number", "description": "Service duration in minutes" },
         "price": { "type": "number", "description": "Treatment price" },
         "status": { "type": "string", "enum": ["confirmed", "pending", "cancelled", "completed"], "description": "Booking status" },
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
+        "notes": { "type": "string", "maxLength": 1000, "description": "Optional appointment notes" },
+        "isTestData": { "type": "boolean", "description": "Whether seeded as sandbox test record" },
+        "isFlashSlot": { "type": "boolean", "description": "Whether booked via Flash Slot" },
+        "source": { "type": "string", "maxLength": 64, "description": "Booking source channel" },
+        "flashSlotId": { "type": "string", "maxLength": 128, "description": "Optional flash slot reference" },
+        "waitlistEntryId": { "type": "string", "maxLength": 128, "description": "Optional waitlist entry ID when confirmed from waitlist" },
+        "waitlistToken": { "type": "string", "maxLength": 128, "description": "One-time token verifying waitlist slot confirmation" },
+        "reminder24hSentAt": { "type": "string", "maxLength": 64, "description": "Timestamp when the 24h email reminder was sent" },
+        "reminder24hChannel": { "type": "string", "maxLength": 32, "description": "Channel used for the 24h reminder" },
+        "reviewEmailSentAt": { "type": "string", "maxLength": 64, "description": "Timestamp when the post-checkout Google review invite email was sent" },
+        "onlineBookingRequestId": { "type": "string", "maxLength": 128, "description": "Optional online booking request reference ID" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
       },
       "required": ["customerId", "customerName", "serviceId", "serviceName", "salonId", "staffName", "date", "time", "duration", "price", "status", "ownerId"]
+    },
+    "ReservedSlot": {
+      "title": "ReservedSlot",
+      "description": "Slot reservation lock preventing overlapping double bookings",
+      "type": "object",
+      "properties": {
+        "booked": { "type": "boolean", "description": "Whether the slot is reserved" },
+        "appointmentId": { "type": "string", "maxLength": 128, "description": "Linked appointment ID" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Salon ID" },
+        "date": { "type": "string", "maxLength": 32, "description": "Slot date" },
+        "time": { "type": "string", "maxLength": 32, "description": "Slot time" },
+        "staffName": { "type": "string", "maxLength": 128, "description": "Assigned staff member" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
+      },
+      "required": ["booked", "appointmentId", "salonId", "date", "time", "staffName", "ownerId"]
     },
     "CustomPrice": {
       "title": "CustomPrice",
       "description": "Specific pricing overrides for selected VIP / repeat customers",
       "type": "object",
       "properties": {
-        "customerId": { "type": "string", "description": "Target customer ID" },
-        "serviceId": { "type": "string", "description": "Target service ID" },
-        "serviceName": { "type": "string", "description": "Service name copy" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Target customer ID" },
+        "serviceId": { "type": "string", "maxLength": 128, "description": "Target service ID" },
+        "serviceName": { "type": "string", "maxLength": 128, "description": "Service name copy" },
         "price": { "type": "number", "description": "Overridden pricing rate" },
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" }
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" }
       },
       "required": ["customerId", "serviceId", "serviceName", "price", "ownerId"]
     },
@@ -95,13 +135,17 @@
       "description": "Product item in the salon stock inventory",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Product name" },
-        "brand": { "type": "string", "description": "Product brand or manufacturer" },
-        "category": { "type": "string", "description": "Category of the product" },
-        "quantity": { "type": "number", "description": "Current available quantity" },
+        "name": { "type": "string", "maxLength": 128, "description": "Product name" },
+        "brand": { "type": "string", "maxLength": 128, "description": "Product brand or manufacturer" },
+        "category": { "type": "string", "maxLength": 128, "description": "Category of the product" },
+        "quantity": { "type": "number", "description": "Total available retail quantity across salons" },
+        "internalQuantity": { "type": "number", "description": "Total available internal/cabin quantity across salons" },
+        "salonStocks": { "type": "object", "description": "Map of salonId to retail stock count" },
+        "internalSalonStocks": { "type": "object", "description": "Map of salonId to internal/cabin stock count" },
         "minQuantity": { "type": "number", "description": "Minimum stock warning threshold" },
-        "price": { "type": "number", "description": "Price tag of the product" },
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" }
+        "price": { "type": "number", "description": "Retail price tag of the product" },
+        "usageType": { "type": "string", "enum": ["retail", "internal", "both"], "description": "Derived product destination: retail, internal, or both" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" }
       },
       "required": ["name", "category", "quantity", "minQuantity", "price", "ownerId"]
     },
@@ -110,12 +154,16 @@
       "description": "Salon stylist or crew employee",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Stylist name" },
-        "role": { "type": "string", "description": "Specialization or job role" },
-        "phone": { "type": "string", "description": "Phone contact number" },
-        "email": { "type": "string", "description": "Email address" },
+        "name": { "type": "string", "maxLength": 128, "description": "Stylist name" },
+        "role": { "type": "string", "maxLength": 128, "description": "Specialization or job role" },
+        "phone": { "type": "string", "maxLength": 32, "description": "Phone contact number" },
+        "email": { "type": "string", "maxLength": 128, "description": "Email address" },
+        "uid": { "type": "string", "maxLength": 128, "description": "Optional Firebase Auth UID" },
         "salonIds": { "type": "array", "description": "List of active salon location IDs" },
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" }
+        "accountType": { "type": "string", "enum": ["receptionist", "operator"], "description": "Optional portal access account type (receptionist or operator)" },
+        "portalAccess": { "type": "boolean", "description": "Whether the staff member has an active portal login" },
+        "permissions": { "type": "object", "description": "Optional owner-delegated receptionist flags (canExportExcel, canManageInventory, canManageServices, canUseLookStudio)" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" }
       },
       "required": ["name", "role", "salonIds", "ownerId"]
     },
@@ -124,132 +172,288 @@
       "description": "Registered user of the application",
       "type": "object",
       "properties": {
-        "uid": { "type": "string", "description": "The Firebase Auth user ID" },
-        "name": { "type": "string", "description": "The user's full name" },
-        "email": { "type": "string", "format": "email", "description": "The user's email address" },
-        "role": { "type": "string", "description": "The user's role (e.g., admin, receptionist, barbiere)" },
-        "tenant_id": { "type": "string", "description": "The ID of the tenant (owner) the user belongs to" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "The creation timestamp" }
+        "uid": { "type": "string", "maxLength": 128, "description": "The Firebase Auth user ID" },
+        "name": { "type": "string", "maxLength": 128, "description": "The user's full name" },
+        "email": { "type": "string", "format": "email", "maxLength": 128, "description": "The user's email address" },
+        "phone": { "type": "string", "maxLength": 32, "description": "The user's phone number" },
+        "role": { "type": "string", "maxLength": 64, "description": "The user's role (e.g., admin, receptionist, barbiere)" },
+        "tenant_id": { "type": "string", "maxLength": 128, "description": "The ID of the tenant (owner) the user belongs to" },
+        "emailVerified": { "type": "boolean", "description": "Whether the user's email address has been verified (server-managed)" },
+        "verificationSentAt": { "type": "string", "format": "date-time", "description": "Timestamp when the verification email was dispatched" },
+        "emailVerifiedAt": { "type": "string", "format": "date-time", "description": "Timestamp when verification was confirmed" },
+        "legalConsentAcceptedAt": { "type": "string", "format": "date-time", "maxLength": 64, "description": "Timestamp when the user accepted Terms of Service, DPA, and Privacy Policy" },
+        "legalConsentVersion": { "type": "string", "maxLength": 32, "description": "Version tag of legal terms accepted by the user" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "The creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "The update timestamp" }
       },
-      "required": ["uid", "name", "email", "role", "tenant_id", "createdAt"]
+      "required": ["uid", "name", "email", "role", "tenant_id"]
     },
     "ProductSale": {
       "title": "ProductSale",
       "description": "Recorded individual sale of an inventory product",
       "type": "object",
       "properties": {
-        "appointmentId": { "type": "string", "description": "Associated appointment ID" },
-        "customerId": { "type": "string", "description": "Associated customer ID" },
-        "customerName": { "type": "string", "description": "Name of the customer" },
-        "salonId": { "type": "string", "description": "Associated salon branch ID" },
-        "salonName": { "type": "string", "description": "Name of the salon branch" },
-        "productId": { "type": "string", "description": "Associated product ID" },
-        "productName": { "type": "string", "description": "Name of the product" },
+        "appointmentId": { "type": "string", "maxLength": 128, "description": "Associated appointment ID" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Associated customer ID" },
+        "customerName": { "type": "string", "maxLength": 128, "description": "Name of the customer" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Associated salon branch ID" },
+        "salonName": { "type": "string", "maxLength": 128, "description": "Name of the salon branch" },
+        "productId": { "type": "string", "maxLength": 128, "description": "Associated product ID" },
+        "productName": { "type": "string", "maxLength": 128, "description": "Name of the product" },
         "price": { "type": "number", "description": "Unit price of the product" },
         "quantity": { "type": "number", "description": "Sold quantity" },
         "total": { "type": "number", "description": "Total revenue of this sale item" },
-        "staffName": { "type": "string", "description": "Staff member who completed the sale" },
-        "date": { "type": "string", "description": "Date ISO string YYYY-MM-DD" },
-        "time": { "type": "string", "description": "Time string HH:MM" },
-        "paymentMethod": { "type": "string", "description": "Payment method" },
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" },
+        "staffName": { "type": "string", "maxLength": 128, "description": "Staff member who completed the sale" },
+        "date": { "type": "string", "maxLength": 32, "description": "Date ISO string YYYY-MM-DD" },
+        "time": { "type": "string", "maxLength": 32, "description": "Time string HH:MM" },
+        "paymentMethod": { "type": "string", "enum": ["bancomat", "contanti"], "description": "Payment method" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
       },
       "required": ["appointmentId", "customerId", "customerName", "salonId", "productId", "productName", "price", "quantity", "total", "date", "time", "paymentMethod", "ownerId"]
     },
-    "BusinessSettings": {
-      "title": "BusinessSettings",
-      "description": "Main legal details of the business / company",
+    "ReportHistory": {
+      "title": "ReportHistory",
+      "description": "Immutable export log entry for monthly plan report quota tracking",
       "type": "object",
       "properties": {
-        "ownerId": { "type": "string", "description": "ID of the salon administrator" },
-        "partitaIvaPrincipale": { "type": "string", "description": "Main Partita IVA / VAT number" },
-        "sedeLegale": { "type": "string", "description": "Main legal headquarters address" },
-        "userPlan": { "type": "string", "enum": ["solo_pro", "network", "elite_ai", "unlimited"], "description": "Active subscription tier (unlimited is VIP infrastructure-only)" },
-        "subscriptionStatus": { "type": "string", "description": "Status of the subscription" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" },
+        "reportType": { "type": "string", "maxLength": 64, "description": "Exported report category" },
+        "type": { "type": "string", "maxLength": 64, "description": "Optional export sub-type label" },
+        "month": { "type": "string", "maxLength": 32, "description": "Optional reference month YYYY-MM" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" },
+        "exportedAt": { "type": "string", "format": "date-time", "description": "Optional export timestamp" }
+      },
+      "required": ["ownerId", "reportType"]
+    },
+    "BusinessSettings": {
+      "title": "BusinessSettings",
+      "description": "Main legal details, active Stripe subscription plan, and AI Look Studio monthly credits",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon administrator" },
+        "partitaIvaPrincipale": { "type": "string", "maxLength": 32, "description": "Main Partita IVA / VAT number" },
+        "sedeLegale": { "type": "string", "maxLength": 256, "description": "Main legal headquarters address" },
+        "ownerNome": { "type": "string", "maxLength": 128, "description": "Owner full name" },
+        "ownerTelefono": { "type": "string", "maxLength": 32, "description": "Owner phone number" },
+        "ragioneSociale": { "type": "string", "maxLength": 256, "description": "Company legal name" },
+        "codiceFiscale": { "type": "string", "maxLength": 32, "description": "Italian Fiscal Code" },
+        "via": { "type": "string", "maxLength": 256, "description": "Street address" },
+        "citta": { "type": "string", "maxLength": 128, "description": "City" },
+        "cap": { "type": "string", "maxLength": 16, "description": "Postal code" },
+        "provincia": { "type": "string", "maxLength": 16, "description": "Province code" },
+        "sdi": { "type": "string", "maxLength": 16, "description": "Electronic invoicing SDI code" },
+        "pec": { "type": "string", "maxLength": 128, "description": "Certified email PEC" },
+        "userPlan": { "type": "string", "enum": ["free", "pro", "elite_ai", "unlimited"], "description": "Active subscription tier (Pro €20 / Elite AI €40 / Free €0)" },
+        "subscriptionStatus": { "type": "string", "maxLength": 32, "description": "Status of the subscription" },
         "trialStartDate": { "type": "string", "format": "date-time", "description": "Start timestamp of trial" },
         "trialEndDate": { "type": "string", "format": "date-time", "description": "End timestamp of trial" },
-        "paddleApiKey": { "type": "string", "description": "Custom real Paddle secret API Key" },
-        "paddleClientToken": { "type": "string", "description": "Custom real Paddle Client Token" },
-        "paddleEnvironment": { "type": "string", "description": "Custom Paddle environment (sandbox/production)" },
-        "paddleWebhookSecret": { "type": "string", "description": "Custom Paddle Webhook Secret key" },
+        "stripeCustomerId": { "type": "string", "maxLength": 128, "description": "Stripe Customer ID (server-managed)" },
+        "stripeSubscriptionId": { "type": "string", "maxLength": 128, "description": "Stripe Subscription ID (server-managed)" },
+        "billingCycle": { "type": "string", "enum": ["monthly", "yearly", ""], "description": "Active Stripe billing interval (server-managed)" },
+        "cancelAtPeriodEnd": { "type": "boolean", "description": "Whether subscription is scheduled to cancel at period end (server-managed)" },
+        "currentPeriodEnd": { "type": "string", "maxLength": 64, "description": "Current Stripe billing period end ISO timestamp (server-managed)" },
+        "aiCreditsUsed": { "type": "number", "description": "Consumed Look Studio AI credits in active month" },
+        "aiCreditsMonth": { "type": "string", "maxLength": 16, "description": "Monthly period YYYY-MM for Look Studio AI credits" },
+        "inactivityDaysThreshold": { "type": "number", "description": "Days threshold for inactive client alerts" },
+        "emailRemindersEnabled": { "type": "boolean", "description": "Whether automatic 24h appointment reminder emails are enabled" },
+        "birthdayEmailsEnabled": { "type": "boolean", "description": "Whether automatic birthday greeting emails are enabled" },
+        "birthdayGiftMessage": { "type": "string", "maxLength": 500, "description": "Optional custom gift or offer text for birthday emails" },
+        "reviewEmailsEnabled": { "type": "boolean", "description": "Whether automatic post-checkout Google review invitation emails are enabled" },
+        "reviewEmailCooldownDays": { "type": "number", "description": "Minimum days between Google review emails to the same customer (0 = every checkout, 9999 = once)" },
+        "estimatedTaxRate": { "type": "number", "description": "Owner-configured estimated tax/VAT percentage (0-100) for net profit calculation" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
       },
-      "required": ["ownerId", "partitaIvaPrincipale", "sedeLegale"]
+      "required": ["ownerId"]
     },
     "Campaign": {
       "title": "Campaign",
       "description": "Marketing blast campaigns targeting customer segments",
       "type": "object",
       "properties": {
-        "name": { "type": "string", "description": "Campaign name or subject" },
-        "type": { "type": "string", "enum": ["sms", "email"], "description": "Communication channel" },
-        "targetGroup": { "type": "string", "description": "Description of targeted segment" },
-        "sentDate": { "type": "string", "description": "Formatted sent date" },
-        "deliveryRate": { "type": "string", "description": "Delivery success rate percentage" },
-        "openRate": { "type": "string", "description": "Open rate percentage" },
+        "name": { "type": "string", "maxLength": 256, "description": "Campaign name or subject" },
+        "type": { "type": "string", "enum": ["sms", "email", "whatsapp_promo"], "description": "Communication channel" },
+        "targetGroup": { "type": "string", "maxLength": 128, "description": "Description of targeted segment" },
+        "sentDate": { "type": "string", "maxLength": 64, "description": "Formatted sent date" },
+        "deliveryRate": { "type": "string", "maxLength": 32, "description": "Delivery success rate percentage" },
+        "openRate": { "type": "string", "maxLength": 32, "description": "Open rate percentage" },
         "bookingsCount": { "type": "number", "description": "Appointments booked through campaign" },
-        "text": { "type": "string", "description": "Body message or copywriting of campaign" },
-        "ownerId": { "type": "string", "description": "SaaS owner administrator ID" },
+        "text": { "type": "string", "maxLength": 4000, "description": "Body message or copywriting of campaign" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "SaaS owner administrator ID" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
       },
       "required": ["name", "type", "targetGroup", "sentDate", "deliveryRate", "openRate", "bookingsCount", "text", "ownerId"]
     },
-    "FlashSlot": {
-      "title": "FlashSlot",
-      "description": "Exclusive flash seat promotion blast",
+    "WaitlistEntry": {
+      "title": "WaitlistEntry",
+      "description": "Salon client waiting list and anticipations queue (public offers handled strictly server-side)",
       "type": "object",
       "properties": {
-        "salonId": { "type": "string", "description": "Operating salon ID" },
-        "salonName": { "type": "string", "description": "Operating salon name" },
-        "salonPhone": { "type": "string", "description": "Salon contact phone" },
-        "date": { "type": "string", "description": "Date ISO string YYYY-MM-DD" },
-        "time": { "type": "string", "description": "Time string HH:MM" },
-        "serviceName": { "type": "string", "description": "Offered service name" },
-        "originalPrice": { "type": "number", "description": "Original standard price" },
-        "discountPrice": { "type": "number", "description": "Discounted flash price" },
-        "status": { "type": "string", "enum": ["open", "claimed", "expired"], "description": "Claim status" },
-        "ownerId": { "type": "string", "description": "SaaS owner administrator ID" }
+        "ownerId": { "type": "string", "maxLength": 128, "description": "Administrator owner ID" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Salon branch ID" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Customer ID reference" },
+        "customerName": { "type": "string", "maxLength": 128, "description": "Customer name" },
+        "customerPhone": { "type": "string", "maxLength": 32, "description": "Phone number" },
+        "serviceId": { "type": "string", "maxLength": 128, "description": "Requested service ID" },
+        "serviceName": { "type": "string", "maxLength": 128, "description": "Requested service name" },
+        "serviceDuration": { "type": "number", "description": "Duration in minutes" },
+        "price": { "type": "number", "description": "Rate / Price" },
+        "staffName": { "type": "string", "maxLength": 128, "description": "Assigned or any staff member" },
+        "preferredDate": { "type": "string", "maxLength": 32, "description": "Preferred date YYYY-MM-DD" },
+        "preferredTime": { "type": "string", "maxLength": 32, "description": "Preferred time HH:mm" },
+        "toleranceMinutes": { "type": "number", "description": "Tolerance minutes window" },
+        "linkedAppointmentId": { "type": "string", "maxLength": 128, "description": "Optional future appointment to anticipate and release" },
+        "currentAppointmentDate": { "type": "string", "maxLength": 32, "description": "Linked future appointment date" },
+        "currentAppointmentTime": { "type": "string", "maxLength": 32, "description": "Linked future appointment time" },
+        "status": { "type": "string", "enum": ["waiting", "offered", "accepted", "declined", "expired", "cancelled"], "description": "Queue status" },
+        "token": { "type": "string", "maxLength": 128, "description": "One-time public claim token" },
+        "offeredAt": { "type": "string", "format": "date-time", "description": "Offer sent timestamp" },
+        "offeredExpiresAt": { "type": "string", "format": "date-time", "description": "15-minute offer expiration timestamp" },
+        "notes": { "type": "string", "maxLength": 1000, "description": "Additional notes" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" }
       },
-      "required": ["salonId", "salonName", "date", "time", "serviceName", "originalPrice", "discountPrice", "status", "ownerId"]
+      "required": ["ownerId", "salonId", "customerId", "customerName", "customerPhone", "serviceId", "serviceName", "preferredDate", "preferredTime", "status"]
     },
-    "FeedbackShieldRequest": {
-      "title": "FeedbackShieldRequest",
-      "description": "Smart reputation shield feedback request tracking and review gateway",
+    "WinbackPromo": {
+      "title": "WinbackPromo",
+      "description": "Time-limited win-back promotion sent via WhatsApp to an inactive customer",
       "type": "object",
       "properties": {
-        "salonId": { "type": "string", "description": "Operating salon ID" },
-        "salonName": { "type": "string", "description": "Operating salon name" },
-        "ownerId": { "type": "string", "description": "SaaS owner administrator ID" },
-        "appointmentId": { "type": "string", "description": "Referenced appointment ID" },
-        "customerId": { "type": "string", "description": "Customer ID" },
-        "customerName": { "type": "string", "description": "Customer full name" },
-        "customerPhone": { "type": "string", "description": "Customer telephone number" },
-        "serviceName": { "type": "string", "description": "Service rendered" },
-        "staffName": { "type": "string", "description": "Assigned staff member" },
-        "googleReviewUrl": { "type": "string", "description": "Salon Google Review link" },
-        "status": { "type": "string", "enum": ["scheduled", "sent", "answered_positive", "answered_negative", "cancelled"], "description": "Request delivery/response status" },
-        "scheduledFor": { "type": "string", "format": "date-time", "description": "Scheduled delivery timestamp" },
-        "sentAt": { "type": "string", "format": "date-time", "description": "Actual delivery timestamp" },
-        "channel": { "type": "string", "enum": ["whatsapp", "sms"], "description": "Communication channel" },
-        "channelStatus": { "type": "string", "description": "Detailed transport status" },
-        "answer": { "type": "string", "enum": ["positive", "negative"], "description": "Customer rating selection" },
-        "feedbackNotes": { "type": "string", "description": "Customer private feedback notes" },
-        "token": { "type": "string", "description": "Secret one-time token for magic link" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp" }
+        "ownerId": { "type": "string", "maxLength": 128, "description": "Administrator owner ID" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Target inactive customer ID" },
+        "customerName": { "type": "string", "maxLength": 128, "description": "Customer full name" },
+        "customerPhone": { "type": "string", "maxLength": 32, "description": "Customer phone number" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Salon branch ID" },
+        "salonName": { "type": "string", "maxLength": 128, "description": "Salon branch name" },
+        "offerType": { "type": "string", "enum": ["percentage", "fixed", "free_service"], "description": "Type of promotional offer" },
+        "offerValue": { "type": "string", "maxLength": 128, "description": "Numeric or text value of offer" },
+        "offerLabel": { "type": "string", "maxLength": 256, "description": "Human-readable offer summary" },
+        "promoCode": { "type": "string", "maxLength": 64, "description": "Unique promo code" },
+        "durationHours": { "type": "number", "description": "Validity duration in hours" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp ISO" },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "Expiration timestamp ISO" },
+        "messageText": { "type": "string", "maxLength": 2000, "description": "WhatsApp message sent to the customer" },
+        "status": { "type": "string", "enum": ["active", "redeemed", "expired", "cancelled"], "description": "Current status of the promotion" },
+        "daysInactiveAtSend": { "type": "number", "description": "Days of inactivity when the promo was sent" }
       },
-      "required": ["salonId", "salonName", "ownerId", "customerId", "customerName", "customerPhone", "status", "scheduledFor", "channel", "token"]
+      "required": ["ownerId", "customerId", "customerName", "offerType", "offerValue", "offerLabel", "promoCode", "durationHours", "createdAt", "expiresAt", "messageText", "status"]
+    },
+    "SalonExpense": {
+      "title": "SalonExpense",
+      "description": "Owner-defined monthly salon operating expense line item for net profit reporting",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon owner" },
+        "name": { "type": "string", "maxLength": 128, "description": "Expense label (e.g., Affitto, Bollette, Fornitore)" },
+        "category": { "type": "string", "maxLength": 64, "description": "Expense category" },
+        "amount": { "type": "number", "description": "Monthly expense amount in EUR" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Target salon ID or 'all' for general expense" },
+        "notes": { "type": "string", "maxLength": 500, "description": "Optional owner notes" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last updated timestamp" }
+      },
+      "required": ["ownerId", "name", "category", "amount", "salonId"]
+    },
+    "TechnicalSheet": {
+      "title": "TechnicalSheet",
+      "description": "Standalone chronological customer technical sheet entry (date + free-text formula/notes) independent of appointments and checkout",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon owner" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Salon branch ID" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Associated customer ID" },
+        "customerName": { "type": "string", "maxLength": 128, "description": "Customer display name copy" },
+        "date": { "type": "string", "format": "date", "maxLength": 32, "description": "Treatment date YYYY-MM-DD" },
+        "notes": { "type": "string", "maxLength": 2000, "description": "Free-text technical notes, color formula, treatment details" },
+        "authorName": { "type": "string", "maxLength": 128, "description": "Display name of the owner, receptionist, or operator who recorded the sheet" },
+        "authorRole": { "type": "string", "enum": ["owner", "receptionist", "operator"], "description": "Role of the user who recorded the sheet" },
+        "createdByUid": { "type": "string", "maxLength": 128, "description": "Firebase Auth UID of the creator" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation ISO timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update ISO timestamp" }
+      },
+      "required": ["ownerId", "salonId", "customerId", "customerName", "date", "notes", "authorName", "authorRole", "createdByUid", "createdAt"]
+    },
+    "OnlineBookingConfig": {
+      "title": "OnlineBookingConfig",
+      "description": "Per-salon online public booking configuration managed server-side (Pro+ plan)",
+      "type": "object",
+      "properties": {
+        "salonId": { "type": "string", "maxLength": 128, "description": "Target salon ID" },
+        "ownerId": { "type": "string", "maxLength": 128, "description": "ID of the salon owner" },
+        "enabled": { "type": "boolean", "description": "Whether public online booking is active for this salon" },
+        "slug": { "type": "string", "maxLength": 64, "description": "Unique public booking URL slug" },
+        "timezone": { "type": "string", "maxLength": 64, "description": "IANA timezone identifier (default Europe/Rome)" },
+        "slotDurationMinutes": { "type": "number", "description": "Fixed slot duration in minutes chosen by salon owner" },
+        "bufferMinutes": { "type": "number", "description": "Optional gap in minutes between slots" },
+        "minAdvanceHours": { "type": "number", "description": "Minimum hours in advance required to book" },
+        "maxAdvanceDays": { "type": "number", "description": "Maximum days ahead customers can book" },
+        "cancelDeadlineHours": { "type": "number", "description": "Hours before appointment allowed for self-service cancellation (0 disables)" },
+        "confirmationMode": { "type": "string", "enum": ["auto", "manual_approval"], "description": "Automatic confirmation after email verification or salon approval required" },
+        "holdDurationMinutes": { "type": "number", "description": "Temporary slot hold duration in minutes while awaiting email verification" },
+        "maxServicesPerBooking": { "type": "number", "description": "Maximum selectable services per booking (0 = unlimited)" },
+        "allowAnyStaff": { "type": "boolean", "description": "Allow customers to pick first available staff member" },
+        "showPrices": { "type": "boolean", "description": "Show service prices on public booking page" },
+        "weeklyHours": { "type": "object", "description": "Weekly opening schedules (mon-sun) with continuous or split shift ranges" },
+        "closedDates": { "type": "array", "description": "Extraordinary closure/holiday YYYY-MM-DD dates" },
+        "enabledServiceIds": { "type": "array", "description": "Allowed service IDs (empty = all salon services)" },
+        "enabledStaffNames": { "type": "array", "description": "Allowed staff display names (empty = all non-receptionist salon staff)" },
+        "staffDaysOff": { "type": "object", "description": "Optional map of staffName to weekly day-off keys" },
+        "welcomeMessage": { "type": "string", "maxLength": 400, "description": "Optional public salon greeting note" },
+        "privacyPolicyUrl": { "type": "string", "maxLength": 300, "description": "Optional link to the salon's own privacy notice" },
+        "notificationEmail": { "type": "string", "maxLength": 128, "description": "Optional notification email for online booking alerts" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation ISO timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update ISO timestamp" }
+      },
+      "required": ["salonId", "ownerId", "enabled", "slug", "timezone", "slotDurationMinutes", "confirmationMode"]
+    },
+    "OnlineBookingRequest": {
+      "title": "OnlineBookingRequest",
+      "description": "Server-managed public online booking request with hashed verification/cancellation tokens, slot hold, and homonym tracking",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128, "description": "Salon owner ID" },
+        "salonId": { "type": "string", "maxLength": 128, "description": "Salon ID" },
+        "salonName": { "type": "string", "maxLength": 128, "description": "Salon display name" },
+        "slug": { "type": "string", "maxLength": 64, "description": "Salon public booking slug" },
+        "serviceIds": { "type": "array", "description": "Selected service IDs" },
+        "serviceNames": { "type": "array", "description": "Selected service display names" },
+        "totalPrice": { "type": "number", "description": "Sum of selected service prices" },
+        "staffName": { "type": "string", "maxLength": 128, "description": "Assigned staff member" },
+        "requestedAnyStaff": { "type": "boolean", "description": "Whether customer selected first available staff" },
+        "date": { "type": "string", "maxLength": 32, "description": "Requested date YYYY-MM-DD" },
+        "time": { "type": "string", "maxLength": 32, "description": "Requested start time HH:MM" },
+        "durationMinutes": { "type": "number", "description": "Reserved duration in minutes (multiple of slotDurationMinutes)" },
+        "baseSlotDurationMinutes": { "type": "number", "description": "Base salon slot duration at request time" },
+        "firstName": { "type": "string", "maxLength": 64, "description": "Customer first name" },
+        "lastName": { "type": "string", "maxLength": 64, "description": "Customer last name" },
+        "customerFullName": { "type": "string", "maxLength": 128, "description": "Customer combined full name" },
+        "customerEmail": { "type": "string", "maxLength": 128, "description": "Normalized customer email" },
+        "customerPhone": { "type": "string", "maxLength": 32, "description": "Customer phone number" },
+        "notes": { "type": "string", "maxLength": 400, "description": "Optional booking note" },
+        "status": { "type": "string", "enum": ["pending_email", "pending_approval", "confirmed", "rejected", "cancelled_by_customer", "expired"], "description": "Booking workflow state" },
+        "holdExpiresAt": { "type": "string", "format": "date-time", "description": "Expiration ISO timestamp for temporary slot hold" },
+        "confirmTokenHash": { "type": "string", "maxLength": 128, "description": "SHA-256 hash of one-time email verification token" },
+        "cancelTokenHash": { "type": "string", "maxLength": 128, "description": "SHA-256 hash of one-time customer self-cancellation token" },
+        "customerId": { "type": "string", "maxLength": 128, "description": "Matched or created customer document ID" },
+        "customerMatchStatus": { "type": "string", "maxLength": 64, "description": "Outcome of server-side customer matching" },
+        "homonymCandidateIds": { "type": "array", "description": "Existing customer IDs flagged as potential homonyms for staff review" },
+        "homonymResolved": { "type": "boolean", "description": "Whether homonym warning was resolved or dismissed" },
+        "appointmentId": { "type": "string", "maxLength": 128, "description": "Created appointment document ID once confirmed" },
+        "rejectionReason": { "type": "string", "maxLength": 400, "description": "Optional reason when salon rejects a pending request" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation ISO timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update ISO timestamp" }
+      },
+      "required": ["ownerId", "salonId", "staffName", "date", "time", "durationMinutes", "customerFullName", "customerEmail", "customerPhone", "status"]
     }
   },
   "firestore": {
     "/salons/{salonId}": {
       "schema": "Salon",
-      "description": "Branch locations"
+      "description": "Branch locations (strictly tenant-isolated)"
     },
     "/business_settings/{ownerId}": {
       "schema": "BusinessSettings",
-      "description": "Main legal details of the business"
+      "description": "Company legal details, subscription plan, and AI Look Studio monthly credits"
     },
     "/categories/{categoryId}": {
       "schema": "Category",
@@ -266,6 +470,10 @@
     "/appointments/{appointmentId}": {
       "schema": "Appointment",
       "description": "Booked appointments schedule"
+    },
+    "/reserved_slots/{slotId}": {
+      "schema": "ReservedSlot",
+      "description": "Appointment slot locking records"
     },
     "/custom_prices/{customPriceId}": {
       "schema": "CustomPrice",
@@ -287,17 +495,37 @@
       "schema": "ProductSale",
       "description": "Product sales records"
     },
+    "/reports_history/{reportId}": {
+      "schema": "ReportHistory",
+      "description": "Export report monthly quota audit records"
+    },
     "/campaigns/{campaignId}": {
       "schema": "Campaign",
       "description": "Blasted campaign records and logs"
     },
-    "/flash_slots/{slotId}": {
-      "schema": "FlashSlot",
-      "description": "Flash seat campaigns"
+    "/waitlist/{entryId}": {
+      "schema": "WaitlistEntry",
+      "description": "Salon waiting list and customer anticipations queue"
     },
-    "/feedback_shield_requests/{reqId}": {
-      "schema": "FeedbackShieldRequest",
-      "description": "Smart reputation shield feedback records and queues"
+    "/winback_promos/{promoId}": {
+      "schema": "WinbackPromo",
+      "description": "Time-limited win-back promotions sent to inactive customers via WhatsApp"
+    },
+    "/salon_expenses/{expenseId}": {
+      "schema": "SalonExpense",
+      "description": "Owner-only custom monthly operating expenses for net profit tracking"
+    },
+    "/technical_sheets/{sheetId}": {
+      "schema": "TechnicalSheet",
+      "description": "Chronological customer technical sheets accessible by owner, receptionist, and operator"
+    },
+    "/online_booking_configs/{salonId}": {
+      "schema": "OnlineBookingConfig",
+      "description": "Per-salon online public booking configuration (server-only via authenticated Owner/Receptionist API)"
+    },
+    "/online_booking_requests/{requestId}": {
+      "schema": "OnlineBookingRequest",
+      "description": "Server-only public online booking requests with hashed confirmation/cancellation tokens and slot holds"
     }
   }
 }

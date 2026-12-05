@@ -1,29 +1,108 @@
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth } from "firebase/auth";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache, getFirestore } from "firebase/firestore";
+import {
+  initializeAppCheck,
+  ReCaptchaEnterpriseProvider,
+  getToken as getAppCheckToken,
+  AppCheck,
+} from "firebase/app-check";
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  persistentSingleTabManager,
+  memoryLocalCache,
+  getFirestore,
+} from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
 export { firebaseConfig };
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
 export const auth = getAuth(app);
 
-// Use memoryLocalCache to prevent unhandled asynchronous IndexedDB/tabManager errors in sandboxed iframes
-const localCacheSetting = memoryLocalCache();
+// Optional Firebase App Check (activated automatically when VITE_FIREBASE_APPCHECK_RECAPTCHA_SITE_KEY is configured)
+let appCheckInstance: AppCheck | null = null;
+if (typeof window !== "undefined") {
+  const recaptchaSiteKey = String(
+    (import.meta as any).env?.VITE_FIREBASE_APPCHECK_RECAPTCHA_SITE_KEY || ""
+  ).trim();
+  if (recaptchaSiteKey) {
+    try {
+      appCheckInstance = initializeAppCheck(app, {
+        provider: new ReCaptchaEnterpriseProvider(recaptchaSiteKey),
+        isTokenAutoRefreshEnabled: true,
+      });
+    } catch (err) {
+      console.warn("[AppCheck] Initialization skipped:", err);
+    }
+  }
+}
 
-// Use initializeFirestore with experimentalForceLongPolling: true.
-// This forces long-polling instead of WebSockets, preventing connection drops
-// inside proxies and sandboxed environments that restrict persistent WebSocket connections.
+export async function getAppCheckTokenIfEnabled(): Promise<string | null> {
+  if (!appCheckInstance) return null;
+  try {
+    const res = await getAppCheckToken(appCheckInstance, false);
+    return res?.token || null;
+  } catch {
+    return null;
+  }
+}
+
+// Keep memoryLocalCache in dev, preview sandboxes (*.run.app), and iframes to prevent
+// iOS Safari IndexedDB lock contention & preview hangs.
+// In production, use persistentSingleTabManager on iOS/mobile/native containers (zero multi-tab
+// WebKit lockups, full offline persistence) and persistentMultipleTabManager on desktop browsers.
+const shouldUseMemoryCache = (() => {
+  if (typeof window === "undefined") return true;
+  if (!import.meta.env.PROD) return true;
+  try {
+    if (window.self !== window.top) return true;
+  } catch {
+    return true;
+  }
+  const host = (window.location.hostname || "").toLowerCase();
+  if (host.endsWith(".run.app") || host === "localhost" || host === "127.0.0.1") {
+    return true;
+  }
+  return typeof indexedDB === "undefined";
+})();
+
+const isIOSOrMobileBrowser = (() => {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  const isIPadDesktopMode = navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  return /iPad|iPhone|iPod|Android|Mobile/i.test(ua) || isIPadDesktopMode;
+})();
+
+const localCacheSetting = (() => {
+  if (shouldUseMemoryCache) {
+    return memoryLocalCache();
+  }
+  try {
+    if (isIOSOrMobileBrowser) {
+      return persistentLocalCache({
+        tabManager: persistentSingleTabManager({ forceOwnership: true }),
+      });
+    }
+    return persistentLocalCache({ tabManager: persistentMultipleTabManager() });
+  } catch {
+    return memoryLocalCache();
+  }
+})();
+
+// Use initializeFirestore with experimentalAutoDetectLongPolling: true.
+// Uses fast WebChannel where supported and falls back automatically to long-polling behind restrictive proxies/sandboxes.
 let dbInstance;
 try {
   dbInstance = initializeFirestore(app, {
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
     localCache: localCacheSetting,
   }, (firebaseConfig as any).firestoreDatabaseId);
 } catch (e) {
   console.warn("Failed to initialize Firestore with specified settings, retrying with memory cache:", e);
   try {
     dbInstance = initializeFirestore(app, {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       localCache: memoryLocalCache(),
     }, (firebaseConfig as any).firestoreDatabaseId);
   } catch (err2) {

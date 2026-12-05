@@ -1,0 +1,38 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appIDs": [
+          "2S83KX4XC4.app.sforbiciasmart.gestionale"
+        ],
+        "components": [
+          {
+            "/": "/prenota/*",
+            "comment": "Link pubblici di prenotazione online e conferma/disdetta"
+          },
+          {
+            "/": "/",
+            "?": { "verify_token": "*" },
+            "comment": "Verifica email account"
+          },
+          {
+            "/": "/",
+            "?": { "reset_token": "*" },
+            "comment": "Reset password"
+          },
+          {
+            "/": "/",
+            "?": { "waitlist_token": "*" },
+            "comment": "Magic Link Lista d'Attesa WhatsApp"
+          }
+        ]
+      }
+    ]
+  },
+  "webcredentials": {
+    "apps": [
+      "2S83KX4XC4.app.sforbiciasmart.gestionale"
+    ]
+  }
+}

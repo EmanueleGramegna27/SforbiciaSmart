@@ -1,0 +1,74 @@
+# Configurazione Cloud Mac gratuita (Codemagic) per compilare e inviare SforbiciaSmart iOS 1.0
+# direttamente ad App Store Connect / TestFlight senza possedere un Mac fisico.
+#
+# Requisiti su Codemagic (https://codemagic.io):
+# 1. Collega il repository GitHub di SforbiciaSmart.
+# 2. In "Teams / Integrations -> Developer Portal (App Store Connect)" inserisci:
+#    - Key name: Codemagic Build
+#    - Issuer ID: (il tuo Issuer ID da App Store Connect -> Utenti e accessi -> Integrazioni)
+#    - Key ID: (il tuo Key ID da App Store Connect)
+#    - API key (.p8): carica il file .p8 scaricato da App Store Connect
+# 3. Avvia il workflow "ios-appstore-release".
+
+workflows:
+  ios-appstore-release:
+    name: SforbiciaSmart iOS App Store Release
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    integrations:
+      app_store_connect: Codemagic Build
+    environment:
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: app.sforbiciasmart.gestionale
+      vars:
+        XCODE_WORKSPACE: "ios/App/App.xcworkspace"
+        XCODE_PROJECT: "ios/App/App.xcodeproj"
+        XCODE_SCHEME: "App"
+        APP_STORE_APPLE_ID: 6843384391
+        BUNDLE_ID: "app.sforbiciasmart.gestionale"
+        APPLE_TEAM_ID: "2S83KX4XC4"
+      node: 22
+      xcode: latest
+      cocoapods: default
+    scripts:
+      - name: Installazione dipendenze web e Capacitor iOS
+        script: |
+          npm install
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/ios
+      - name: Build frontend produzione SforbiciaSmart
+        script: |
+          npm run build
+      - name: Generazione progetto nativo iOS Capacitor
+        script: |
+          if [ ! -d "ios" ]; then
+            npx cap add ios
+          fi
+          npx cap sync ios
+          node mobile/scripts/prepare-ios.mjs
+      - name: Configurazione firma automatica Apple (Team ID 2S83KX4XC4)
+        script: |
+          xcode-project use-profiles
+      - name: Incremento numero build e creazione pacchetto .ipa
+        script: |
+          cd ios/App
+          agvtool new-marketing-version 1.0
+          agvtool new-version -all ${BUILD_NUMBER:-1}
+          cd ../..
+          if [ -d "$XCODE_WORKSPACE" ]; then
+            xcode-project build-ipa \
+              --workspace "$XCODE_WORKSPACE" \
+              --scheme "$XCODE_SCHEME"
+          else
+            xcode-project build-ipa \
+              --project "$XCODE_PROJECT" \
+              --scheme "$XCODE_SCHEME"
+          fi
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
+        submit_to_app_store: false

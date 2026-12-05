@@ -1,15 +1,25 @@
 import React, { useState, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useBusiness } from "../context/BusinessContext";
-import { PLAN_LIMITS } from "../lib/plans";
+import { useNotification } from "../context/NotificationContext";
+import { getPlanLimits } from "../lib/plans";
+import { detectIsMobileApp } from "../lib/platform";
 import { 
   collection, 
   addDoc, 
   updateDoc, 
-  deleteDoc, 
   doc,
   onSnapshot
 } from "firebase/firestore";
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import {
+  inspectSalonDependencies,
+  exportSalonBackupXLSX,
+  transferSalonAndDelete,
+  cascadeDeleteSalon,
+  deleteEmptySalon,
+  SalonDependenciesSnapshot,
+} from "../lib/salonDeletion";
 import { 
   Store, 
   MapPin, 
@@ -22,11 +32,17 @@ import {
   X,
   AlertCircle,
   FileText,
-  Building
+  Building,
+  Star,
+  ExternalLink,
+  ArrowRightLeft,
+  Download,
+  CheckCircle2,
+  ShieldAlert
 } from "lucide-react";
 import { Salon } from "../types";
-import { isValidPartitaIva } from "./AccountInfoScreen";
-import { COUNTRY_PREFIXES, splitPhoneNumber } from "./CustomersScreen";
+import { isValidPartitaIva, COUNTRY_PREFIXES, splitPhoneNumber } from "../lib/validation";
+import { isValidGoogleReviewUrl, normalizeGoogleReviewUrl } from "../lib/emailReminders";
 
 const DAYS_OF_WEEK = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"];
 
@@ -150,7 +166,8 @@ const serializeHours = (selectedDays: string[], open: string, close: string) => 
 };
 
 export default function SalonsScreen() {
-  const { user, salons, loading, userRole, businessSettings } = useBusiness();
+  const { user, salons, allSalons, pausedSalonsCount, loading, userRole, businessSettings } = useBusiness();
+  const { showSuccess, showError } = useNotification();
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedSalon, setSelectedSalon] = useState<Salon | null>(null);
 
@@ -213,8 +230,17 @@ export default function SalonsScreen() {
     }
   };
 
-  // Custom modal delete confirm state
+  // Guided salon deletion state (inspect -> transfer OR Excel backup + cascade delete)
   const [deleteConfirmSalonId, setDeleteConfirmSalonId] = useState<string | null>(null);
+  const [deleteDeps, setDeleteDeps] = useState<SalonDependenciesSnapshot | null>(null);
+  const [loadingDeleteDeps, setLoadingDeleteDeps] = useState(false);
+  const [deleteActionMode, setDeleteActionMode] = useState<"transfer" | "cascade">("transfer");
+  const [transferTargetSalonId, setTransferTargetSalonId] = useState("");
+  const [cascadeConfirmText, setCascadeConfirmText] = useState("");
+  const [deleteProgressText, setDeleteProgressText] = useState("");
+  const [deletingSalon, setDeletingSalon] = useState(false);
+  const [deleteErrorMsg, setDeleteErrorMsg] = useState("");
+  const [downloadingBackupPreview, setDownloadingBackupPreview] = useState(false);
 
   const openCreateModal = () => {
     setSelectedSalon(null);
@@ -230,10 +256,14 @@ export default function SalonsScreen() {
     setCloseTime("19:00");
     setSelectedDays(["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato"]);
     
-    const planKey = businessSettings?.userPlan || "network";
-    const limit = PLAN_LIMITS[planKey]?.maxSalons || 6;
-    if (salons.length >= limit) {
-      setErrorMsg(`Limite raggiunto: Il tuo piano attuale (${PLAN_LIMITS[planKey]?.name || "Network"}) consente un massimo di ${limit} salone/i. Aggiorna il tuo abbonamento nel tuo Profilo (scheda Abbonamento) per sbloccare più sedi!`);
+    const planLimits = getPlanLimits(businessSettings?.userPlan);
+    const limit = planLimits.maxSalons;
+    if (allSalons.length >= limit) {
+      setErrorMsg(
+        detectIsMobileApp()
+          ? `Limite raggiunto: il profilo attuale (${planLimits.name}) consente fino a ${limit} sede/i operative attive.`
+          : `Limite raggiunto: Il tuo piano attuale (${planLimits.name}) consente un massimo di ${limit} salone/i. Aggiorna il tuo abbonamento nel tuo Profilo (scheda Abbonamento) per sbloccare più sedi!`
+      );
     } else {
       setErrorMsg("");
     }
@@ -268,10 +298,14 @@ export default function SalonsScreen() {
     if (!user) return;
     
     if (!selectedSalon) {
-      const planKey = businessSettings?.userPlan || "network";
-      const limit = PLAN_LIMITS[planKey]?.maxSalons || 6;
-      if (salons.length >= limit) {
-        setErrorMsg(`Limite raggiunto: Il tuo piano attuale (${PLAN_LIMITS[planKey]?.name || "Network"}) consente un massimo di ${limit} salone/i. Aggiorna il tuo abbonamento nel tuo Profilo (scheda Abbonamento) per sbloccare più sedi!`);
+      const planLimits = getPlanLimits(businessSettings?.userPlan);
+      const limit = planLimits.maxSalons;
+      if (allSalons.length >= limit) {
+        setErrorMsg(
+          detectIsMobileApp()
+            ? `Limite raggiunto: il profilo attuale (${planLimits.name}) consente fino a ${limit} sede/i operative attive.`
+            : `Limite raggiunto: Il tuo piano attuale (${planLimits.name}) consente un massimo di ${limit} salone/i. Aggiorna il tuo abbonamento nel tuo Profilo (scheda Abbonamento) per sbloccare più sedi!`
+        );
         return;
       }
     }
@@ -302,6 +336,12 @@ export default function SalonsScreen() {
       return;
     }
 
+    const cleanedReviewUrl = googleReviewUrl.trim() ? normalizeGoogleReviewUrl(googleReviewUrl) : "";
+    if (cleanedReviewUrl && !isValidGoogleReviewUrl(cleanedReviewUrl)) {
+      setErrorMsg("Link Recensioni Google non valido. Inserisci un URL completo (es. https://g.page/r/.../review).");
+      return;
+    }
+
     setSaving(true);
     setErrorMsg("");
 
@@ -315,7 +355,7 @@ export default function SalonsScreen() {
         hours: generatedHours,
         partitaIva: cleanedPiva,
         useMainCompanyInfo,
-        googleReviewUrl: googleReviewUrl.trim(),
+        googleReviewUrl: cleanedReviewUrl,
         ownerId: user.uid,
         updatedAt: new Date()
       };
@@ -341,18 +381,127 @@ export default function SalonsScreen() {
     }
   };
 
-  const handleDeleteClick = (salonId: string) => {
+  const salonBeingDeleted = deleteConfirmSalonId
+    ? allSalons.find((s) => s.id === deleteConfirmSalonId) || null
+    : null;
+  const otherSalonsForTransfer = deleteConfirmSalonId
+    ? allSalons.filter((s) => s.id !== deleteConfirmSalonId)
+    : [];
+
+  const closeDeleteModal = () => {
+    if (deletingSalon) return;
+    setDeleteConfirmSalonId(null);
+    setDeleteDeps(null);
+    setDeleteErrorMsg("");
+    setCascadeConfirmText("");
+    setDeleteProgressText("");
+  };
+
+  const handleDeleteClick = async (salonId: string) => {
+    if (!user || userRole !== "owner") return;
+    const target = allSalons.find((s) => s.id === salonId);
+    if (!target) return;
+
+    const availableOthers = allSalons.filter((s) => s.id !== salonId);
     setDeleteConfirmSalonId(salonId);
+    setDeleteDeps(null);
+    setDeleteErrorMsg("");
+    setCascadeConfirmText("");
+    setDeleteProgressText("");
+    setDeleteActionMode(availableOthers.length > 0 ? "transfer" : "cascade");
+    setTransferTargetSalonId(availableOthers[0]?.id || "");
+    setLoadingDeleteDeps(true);
+
+    try {
+      const deps = await inspectSalonDependencies(user.uid, target);
+      setDeleteDeps(deps);
+    } catch (err: any) {
+      console.error("Error inspecting salon dependencies:", err);
+      setDeleteErrorMsg("Impossibile analizzare i dati collegati alla sede. Riprova tra qualche istante.");
+    } finally {
+      setLoadingDeleteDeps(false);
+    }
+  };
+
+  const handleDownloadBackupOnly = async () => {
+    if (!salonBeingDeleted || !deleteDeps) return;
+    setDownloadingBackupPreview(true);
+    setDeleteErrorMsg("");
+    try {
+      const fileName = await exportSalonBackupXLSX(salonBeingDeleted, deleteDeps, allSalons);
+      showSuccess(`Backup scaricato con successo: ${fileName}`);
+    } catch (err: any) {
+      console.error("Error exporting salon backup:", err);
+      setDeleteErrorMsg("Impossibile generare il file Excel di backup. Riprova.");
+    } finally {
+      setDownloadingBackupPreview(false);
+    }
   };
 
   const confirmDelete = async () => {
-    if (!deleteConfirmSalonId) return;
+    if (!user || !salonBeingDeleted || !deleteDeps || deletingSalon) return;
+
+    setDeleteErrorMsg("");
+    setDeletingSalon(true);
+
     try {
-      await deleteDoc(doc(db, "salons", deleteConfirmSalonId));
+      // Case 1: Empty salon -> fast clean delete
+      if (deleteDeps.isEmpty) {
+        setDeleteProgressText("Eliminazione sede in corso...");
+        await deleteEmptySalon(salonBeingDeleted.id);
+        setDeleteConfirmSalonId(null);
+        setDeleteDeps(null);
+        showSuccess(`Sede "${salonBeingDeleted.name}" eliminata con successo.`);
+        return;
+      }
+
+      // Case 2: Transfer all linked data to another salon, then delete old salon
+      if (deleteActionMode === "transfer") {
+        const destSalon = otherSalonsForTransfer.find((s) => s.id === transferTargetSalonId);
+        if (!destSalon) {
+          setDeleteErrorMsg("Seleziona una sede di destinazione valida per il trasferimento.");
+          return;
+        }
+        await transferSalonAndDelete(salonBeingDeleted, destSalon, deleteDeps, (msg) =>
+          setDeleteProgressText(msg)
+        );
+        setDeleteConfirmSalonId(null);
+        setDeleteDeps(null);
+        showSuccess(
+          `Dati trasferiti su "${destSalon.name}" e sede "${salonBeingDeleted.name}" eliminata con successo.`
+        );
+        return;
+      }
+
+      // Case 3: Automatic full Excel backup download + complete cascade delete
+      if (cascadeConfirmText.trim().toUpperCase() !== "ELIMINA") {
+        setDeleteErrorMsg('Scrivi "ELIMINA" nel campo di conferma per procedere.');
+        return;
+      }
+
+      setDeleteProgressText("Generazione e download backup Excel completo...");
+      const backupFileName = await exportSalonBackupXLSX(salonBeingDeleted, deleteDeps, allSalons);
+
+      await cascadeDeleteSalon(user.uid, salonBeingDeleted, deleteDeps, (msg) =>
+        setDeleteProgressText(msg)
+      );
+
       setDeleteConfirmSalonId(null);
+      setDeleteDeps(null);
+      showSuccess(
+        `Backup salvato (${backupFileName}) e sede "${salonBeingDeleted.name}" eliminata insieme a tutti i dati esclusivi.`
+      );
     } catch (err: any) {
-      console.error("Error deleting salon:", err);
-      handleFirestoreError(err, OperationType.DELETE, `salons/${deleteConfirmSalonId}`);
+      console.error("Error during salon deletion flow:", err);
+      const msg =
+        err?.message && !String(err.message).startsWith("{")
+          ? err.message
+          : "Si è verificato un errore durante l'operazione. Verifica la connessione e riprova.";
+      setDeleteErrorMsg(msg);
+      showError(msg);
+    } finally {
+      setDeletingSalon(false);
+      setDeleteProgressText("");
     }
   };
 
@@ -360,9 +509,9 @@ export default function SalonsScreen() {
     return (
       <div className="space-y-6">
         <div className="h-9 w-64 bg-slate-200/70 rounded-2xl animate-pulse" />
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5 lg:gap-6">
           {[1, 2, 3].map((n) => (
-            <div key={n} className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-7 h-64 shadow-2xs animate-pulse" />
+            <div key={n} className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-6 lg:p-7 h-64 shadow-2xs animate-pulse" />
           ))}
         </div>
       </div>
@@ -397,8 +546,27 @@ export default function SalonsScreen() {
         )}
       </div>
 
+      {/* Banner Sedi in Pausa per Limite Piano */}
+      {pausedSalonsCount > 0 && (
+        <div className="bg-amber-50/90 border border-amber-200/80 rounded-3xl p-4 sm:p-5 flex items-start gap-3.5 shadow-2xs">
+          <AlertCircle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs sm:text-sm text-amber-900">
+            <p className="font-bold">
+              {pausedSalonsCount === 1
+                ? "1 sede secondaria è attualmente in pausa per il limite del tuo piano"
+                : `${pausedSalonsCount} sedi secondarie sono attualmente in pausa per il limite del tuo piano`}
+            </p>
+            <p className="text-amber-800/90 text-xs leading-relaxed">
+              Il tuo piano attuale (<strong>{getPlanLimits(businessSettings?.userPlan).name}</strong>) consente fino a{" "}
+              <strong>{getPlanLimits(businessSettings?.userPlan).maxSalons}</strong> sede operativa attiva in Agenda, Dashboard e Cassa.
+              Nessun dato è andato perso: le sedi aggiuntive restano archiviate in sicurezza e torneranno automaticamente operative non appena passerai al piano <strong>Pro</strong> o <strong>Elite AI</strong>.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Salons Grid List */}
-      {salons.length === 0 ? (
+      {allSalons.length === 0 ? (
         <div className="bg-white border border-slate-200/80 rounded-3xl p-10 md:p-14 text-center max-w-xl mx-auto shadow-2xs mt-8">
           <div className="w-16 h-16 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/10 flex items-center justify-center text-[#1a3a8f] mx-auto mb-6 shadow-2xs">
             <Store className="w-8 h-8" />
@@ -419,25 +587,31 @@ export default function SalonsScreen() {
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {salons.map((salon) => (
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5 lg:gap-6">
+          {allSalons.map((salon, index) => {
+            const isPaused = !salons.some((active) => active.id === salon.id) || index >= getPlanLimits(businessSettings?.userPlan).maxSalons;
+            return (
             <div 
               key={salon.id}
-              className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-7 shadow-2xs hover:shadow-xs transition-all relative flex flex-col justify-between group"
+              className={`bg-white border rounded-3xl p-5 sm:p-6 lg:p-7 shadow-2xs transition-all relative flex flex-col justify-between group ${
+                isPaused ? "border-amber-200/80 opacity-85 bg-slate-50/40" : "border-slate-200/80 hover:shadow-xs"
+              }`}
             >
               {/* Card Actions */}
               {userRole === "owner" && (
-                <div className="absolute top-5 right-5 flex items-center gap-1.5 opacity-90 group-hover:opacity-100 transition-opacity">
-                  <button
-                    onClick={() => openEditModal(salon)}
-                    className="p-2 text-slate-400 hover:text-[#1a3a8f] hover:bg-[#eef2ff] border border-transparent hover:border-[#1a3a8f]/10 rounded-xl transition-all active:scale-95"
-                    title="Modifica Sede"
-                  >
-                    <Edit2 className="w-4 h-4" />
-                  </button>
+                <div className="absolute top-4 sm:top-5 right-4 sm:right-5 flex items-center gap-1 opacity-90 group-hover:opacity-100 transition-opacity">
+                  {!isPaused && (
+                    <button
+                      onClick={() => openEditModal(salon)}
+                      className="p-2 text-slate-400 hover:text-[#1a3a8f] hover:bg-[#eef2ff] border border-transparent hover:border-[#1a3a8f]/10 rounded-xl transition-all active:scale-95 cursor-pointer"
+                      title="Modifica Sede"
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                  )}
                   <button
                     onClick={() => handleDeleteClick(salon.id)}
-                    className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 rounded-xl transition-all active:scale-95"
+                    className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 rounded-xl transition-all active:scale-95 cursor-pointer"
                     title="Elimina Sede"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -448,17 +622,26 @@ export default function SalonsScreen() {
               <div>
                 {/* Visual Header */}
                 <div className="flex items-center gap-3.5 mb-5 border-b border-slate-100 pb-4 pr-16">
-                  <div className="w-12 h-12 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/10 flex items-center justify-center text-[#1a3a8f] shrink-0 shadow-2xs">
-                    <Store className="w-6 h-6" />
+                  <div className={`w-11 h-11 sm:w-12 sm:h-12 rounded-2xl flex items-center justify-center shrink-0 shadow-2xs ${
+                    isPaused
+                      ? "bg-amber-50 border border-amber-200/80 text-amber-700"
+                      : "bg-[#eef2ff] border border-[#1a3a8f]/10 text-[#1a3a8f]"
+                  }`}>
+                    <Store className="w-5 h-5 sm:w-6 sm:h-6" />
                   </div>
-                  <div className="min-w-0">
-                    <h3 className="text-base sm:text-lg font-bold text-[#1a2035] truncate tracking-tight">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="text-base sm:text-lg font-bold text-[#1a2035] truncate tracking-tight" title={salon.name}>
                       {salon.name}
                     </h3>
-                    <span className="inline-flex items-center gap-1 mt-1 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200/80 text-[9px] font-bold uppercase tracking-wider shadow-2xs">
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                      Sede Attiva
-                    </span>
+                    {isPaused ? (
+                      <span className="inline-flex items-center gap-1 mt-1 text-amber-800 text-[10px] font-bold uppercase tracking-wider">
+                        Sede in Pausa · Limite Piano
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 mt-1 text-emerald-800 text-[10px] font-bold uppercase tracking-wider">
+                        Sede Operativa Attiva
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -511,16 +694,29 @@ export default function SalonsScreen() {
                     </div>
                   </div>
 
-                  {salon.googleReviewUrl && (
-                    <div className="bg-indigo-50/40 border border-indigo-100/60 rounded-2xl p-3 text-xs shadow-2xs">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">
-                        Filtro Verità (Google Reviews)
+                  <div className="flex items-start gap-3 bg-slate-50/70 border border-slate-100 rounded-2xl p-3 shadow-2xs">
+                    <Star className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                        Recensioni Google
                       </span>
-                      <span className="text-[11px] font-medium text-slate-600 truncate block mt-0.5">
-                        Link recensioni collegato ✓
-                      </span>
+                      {salon.googleReviewUrl ? (
+                        <a
+                          href={normalizeGoogleReviewUrl(salon.googleReviewUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs font-bold text-[#1a3a8f] hover:underline mt-0.5 break-all"
+                        >
+                          <span className="truncate max-w-[190px]">{salon.googleReviewUrl}</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="text-xs font-medium text-slate-400 block mt-0.5">
+                          Link non configurato
+                        </span>
+                      )}
                     </div>
-                  )}
+                  </div>
                 </div>
               </div>
 
@@ -532,13 +728,14 @@ export default function SalonsScreen() {
                 </span>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
       {/* Modal create/edit */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
+      {modalOpen && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
           <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm shadow-2xl" onClick={() => setModalOpen(false)} />
           
           <div className="relative bg-white border border-slate-200/80 w-full max-w-lg rounded-3xl shadow-2xl z-10 overflow-hidden animate-fadeIn flex flex-col max-h-[85vh]">
@@ -672,25 +869,21 @@ export default function SalonsScreen() {
                 </div>
               </div>
 
-              {/* Google Reviews Link for Filtro Verità */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-400">
-                    Link Recensioni Google Maps (Filtro Verità)
-                  </label>
-                  <span className="text-[10px] text-[#1a3a8f] font-bold bg-[#eef2ff] border border-[#1a3a8f]/10 px-2.5 py-0.5 rounded-full shadow-2xs">
-                    Consigliato
-                  </span>
-                </div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center gap-1.5">
+                  <Star className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Link Recensioni Google della Sede (Opzionale)</span>
+                </label>
                 <input
                   type="url"
-                  placeholder="Es: https://g.page/r/YOUR_ID/review oppure link scheda Google"
+                  maxLength={512}
+                  placeholder="Es: https://g.page/r/CodiceTuaAttivita/review"
                   value={googleReviewUrl}
                   onChange={(e) => setGoogleReviewUrl(e.target.value)}
                   className="w-full bg-slate-50/90 hover:bg-slate-100/70 border border-slate-200/80 rounded-2xl px-4 py-3 text-sm font-medium text-[#1a2035] focus:ring-2 focus:ring-[#1a3a8f]/15 focus:border-[#1a3a8f] outline-none transition-all placeholder:text-slate-400 shadow-2xs"
                 />
-                <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
-                  I clienti che selezioneranno "Tutto Perfetto" verranno reindirizzati qui per lasciare 5 stelle su Google.
+                <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
+                  Inserisci il link diretto Google di questo specifico salone: verrà usato per inviare al cliente la richiesta di recensione subito dopo la conferma del check-out.
                 </p>
               </div>
 
@@ -798,45 +991,339 @@ export default function SalonsScreen() {
               </div>
             </form>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
-      {/* Delete Confirmation Modal */}
-      {deleteConfirmSalonId && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center p-4 pt-16 md:pt-24 overflow-y-auto">
-          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm shadow-2xl" onClick={() => setDeleteConfirmSalonId(null)} />
-          
-          <div className="relative bg-white border border-slate-200/80 w-full max-w-md rounded-3xl shadow-2xl z-10 overflow-hidden animate-fadeIn p-6 sm:p-7">
-            <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center mb-4 shadow-2xs">
-              <AlertCircle className="w-6 h-6" />
+      {/* Guided Delete Confirmation Modal (Empty / Transfer / Excel Backup + Cascade Delete) */}
+      {deleteConfirmSalonId && salonBeingDeleted && createPortal(
+        <div className="fixed inset-0 z-[999] flex items-start justify-center p-4 pt-10 md:pt-16 overflow-y-auto">
+          <div
+            className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm shadow-2xl"
+            onClick={closeDeleteModal}
+          />
+
+          <div className="relative bg-white border border-slate-200/80 w-full max-w-xl rounded-3xl shadow-2xl z-10 overflow-hidden animate-fadeIn p-6 sm:p-7">
+            {/* Header */}
+            <div className="flex items-start justify-between gap-4 mb-4">
+              <div className="flex items-center gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center shrink-0 shadow-2xs">
+                  <AlertCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-rose-600 block">
+                    Eliminazione Sede
+                  </span>
+                  <h3 className="text-lg font-bold text-[#1a2035] tracking-tight">
+                    {salonBeingDeleted.name}
+                  </h3>
+                </div>
+              </div>
+              {!deletingSalon && (
+                <button
+                  type="button"
+                  onClick={closeDeleteModal}
+                  className="p-2 text-slate-400 hover:bg-slate-100 hover:text-slate-700 rounded-xl transition-all cursor-pointer"
+                  title="Chiudi"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              )}
             </div>
-            
-            <h3 className="text-lg font-bold text-[#1a2035] mb-2 tracking-tight">
-              Sei sicuro di voler eliminare questa sede?
-            </h3>
-            
-            <p className="text-slate-500 text-xs leading-relaxed mb-6">
-              Questa azione è del tutto irreversibile. Gli allineamenti storici rimarranno ma i futuri appuntamenti in questa sede potrebbero risentirne o disassociare dati correlati.
-            </p>
-            
-            <div className="flex items-center justify-end gap-3">
-              <button
-                type="button"
-                onClick={() => setDeleteConfirmSalonId(null)}
-                className="px-5 py-2.5 border border-slate-200/80 rounded-2xl text-xs font-bold uppercase tracking-wider text-slate-700 bg-slate-100 hover:bg-slate-200 transition-all cursor-pointer active:scale-95 shadow-2xs"
-              >
-                Annulla
-              </button>
-              <button
-                type="button"
-                onClick={confirmDelete}
-                className="bg-rose-600 hover:bg-rose-700 active:scale-95 text-white rounded-2xl px-5 py-2.5 text-xs font-bold uppercase tracking-wider shadow-2xs transition-all cursor-pointer"
-              >
-                Sì, Elimina Sede
-              </button>
-            </div>
+
+            {deleteErrorMsg && (
+              <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{deleteErrorMsg}</span>
+              </div>
+            )}
+
+            {/* Step 1: Inspecting Dependencies */}
+            {loadingDeleteDeps ? (
+              <div className="py-10 flex flex-col items-center justify-center gap-3 text-center">
+                <Loader2 className="w-8 h-8 animate-spin text-[#1a3a8f]" />
+                <p className="text-xs font-semibold text-slate-600">
+                  Controllo clienti, team, servizi, scorte e appuntamenti associati...
+                </p>
+              </div>
+            ) : deleteDeps?.isEmpty ? (
+              /* Case A: Empty Salon */
+              <div className="space-y-5">
+                <div className="p-4 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 flex items-start gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                  <div className="text-xs text-emerald-900 leading-relaxed">
+                    <p className="font-bold">Questa sede non contiene alcun dato associato.</p>
+                    <p className="text-emerald-800/90 mt-0.5">
+                      Puoi eliminarla in totale sicurezza senza impattare clienti, collaboratori, magazzino o agenda.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={deletingSalon}
+                    onClick={closeDeleteModal}
+                    className="px-5 py-2.5 border border-slate-200/80 rounded-2xl text-xs font-bold uppercase tracking-wider text-slate-700 bg-slate-100 hover:bg-slate-200 transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    Annulla
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingSalon}
+                    onClick={confirmDelete}
+                    className="bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-2xl px-5 py-2.5 text-xs font-bold uppercase tracking-wider shadow-2xs transition-all cursor-pointer flex items-center gap-2"
+                  >
+                    {deletingSalon ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Eliminazione...</span>
+                      </>
+                    ) : (
+                      "Sì, Elimina Sede"
+                    )}
+                  </button>
+                </div>
+              </div>
+            ) : deleteDeps ? (
+              /* Case B: Salon has linked data */
+              <div className="space-y-4">
+                {/* Summary of detected linked records */}
+                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2.5">
+                  <p className="text-xs font-bold text-[#1a2035]">
+                    Dati attualmente associati a questa sede:
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {deleteDeps.customers.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.customers.length} {deleteDeps.customers.length === 1 ? "Cliente" : "Clienti"}
+                      </span>
+                    )}
+                    {deleteDeps.logicalTeamCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.logicalTeamCount} {deleteDeps.logicalTeamCount === 1 ? "Collaboratore" : "Collaboratori"}
+                      </span>
+                    )}
+                    {deleteDeps.services.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.services.length} {deleteDeps.services.length === 1 ? "Servizio" : "Servizi"}
+                      </span>
+                    )}
+                    {deleteDeps.inventory.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.inventory.length} {deleteDeps.inventory.length === 1 ? "Prodotto" : "Prodotti"}
+                      </span>
+                    )}
+                    {deleteDeps.appointments.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.appointments.length} {deleteDeps.appointments.length === 1 ? "Appuntamento" : "Appuntamenti"}
+                      </span>
+                    )}
+                    {deleteDeps.productSales.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.productSales.length} {deleteDeps.productSales.length === 1 ? "Vendita" : "Vendite"}
+                      </span>
+                    )}
+                    {deleteDeps.waitlist.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.waitlist.length} Lista d&apos;Attesa
+                      </span>
+                    )}
+                    {deleteDeps.expenses.length > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-white border border-slate-200 text-[11px] font-semibold text-slate-700">
+                        {deleteDeps.expenses.length} {deleteDeps.expenses.length === 1 ? "Spesa" : "Spese"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Action Mode Selection */}
+                <div className="space-y-2.5">
+                  {otherSalonsForTransfer.length > 0 && (
+                    <div
+                      onClick={() => !deletingSalon && setDeleteActionMode("transfer")}
+                      className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+                        deleteActionMode === "transfer"
+                          ? "border-[#1a3a8f] bg-[#eef2ff]/60 ring-2 ring-[#1a3a8f]/15"
+                          : "border-slate-200/80 bg-white hover:bg-slate-50"
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div className="w-8 h-8 rounded-xl bg-[#1a3a8f] text-white flex items-center justify-center shrink-0 mt-0.5">
+                          <ArrowRightLeft className="w-4 h-4" />
+                        </div>
+                        <div className="flex-1 min-w-0 space-y-2">
+                          <div>
+                            <p className="text-xs font-bold text-[#1a2035]">
+                              Trasferisci tutto su un&apos;altra sede ed elimina (Consigliato)
+                            </p>
+                            <p className="text-[11px] text-slate-600 leading-relaxed mt-0.5">
+                              Sposta automaticamente clienti, collaboratori, servizi, scorte di magazzino (sommandole), appuntamenti, vendite e spese nella sede scelta.
+                            </p>
+                          </div>
+
+                          {deleteActionMode === "transfer" && (
+                            <div className="pt-1" onClick={(e) => e.stopPropagation()}>
+                              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+                                Sede di Destinazione *
+                              </label>
+                              <select
+                                value={transferTargetSalonId}
+                                disabled={deletingSalon}
+                                onChange={(e) => setTransferTargetSalonId(e.target.value)}
+                                className="w-full bg-white border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-[#1a2035] outline-none focus:border-[#1a3a8f]"
+                              >
+                                {otherSalonsForTransfer.map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div
+                    onClick={() => !deletingSalon && setDeleteActionMode("cascade")}
+                    className={`p-4 rounded-2xl border transition-all cursor-pointer ${
+                      deleteActionMode === "cascade"
+                        ? "border-rose-500 bg-rose-50/70 ring-2 ring-rose-500/15"
+                        : "border-slate-200/80 bg-white hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="w-8 h-8 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                        <ShieldAlert className="w-4 h-4" />
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-2">
+                        <div>
+                          <p className="text-xs font-bold text-rose-900">
+                            Scarica Backup Excel + Elimina sede e tutti i dati a cascata
+                          </p>
+                          <p className="text-[11px] text-rose-800/90 leading-relaxed mt-0.5">
+                            Prima dell&apos;eliminazione verrà scaricato automaticamente un file Excel completo di backup (.xlsx) con tutti i dati della sede. Poi verranno eliminati definitivamente tutti i dati esclusivi (e rimossa questa sede da servizi, prodotti e collaboratori condivisi).
+                          </p>
+                          {deleteDeps.exclusiveReceptionists.length > 0 && (
+                            <p className="text-[11px] font-bold text-rose-700 mt-1">
+                              Attenzione: verrà revocato ed eliminato anche l&apos;accesso di {deleteDeps.exclusiveReceptionists.length}{" "}
+                              {deleteDeps.exclusiveReceptionists.length === 1 ? "Receptionist assegnata" : "Receptionist assegnate"} solo a questa sede (
+                              {deleteDeps.exclusiveReceptionists.map((r) => r.name).join(", ")}).
+                            </p>
+                          )}
+                        </div>
+
+                        {deleteActionMode === "cascade" && (
+                          <div className="pt-1 space-y-2.5" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              disabled={downloadingBackupPreview || deletingSalon}
+                              onClick={handleDownloadBackupOnly}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-rose-200 hover:bg-rose-50 text-[11px] font-bold text-rose-700 transition-all cursor-pointer disabled:opacity-50"
+                            >
+                              {downloadingBackupPreview ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Download className="w-3.5 h-3.5" />
+                              )}
+                              <span>Scarica ora anteprima Backup Excel (.xlsx)</span>
+                            </button>
+
+                            <div>
+                              <label className="block text-[10px] font-bold uppercase tracking-wider text-rose-700 mb-1">
+                                Digita ELIMINA per confermare la cancellazione definitiva
+                              </label>
+                              <input
+                                type="text"
+                                disabled={deletingSalon}
+                                value={cascadeConfirmText}
+                                onChange={(e) => setCascadeConfirmText(e.target.value)}
+                                placeholder="ELIMINA"
+                                className="w-full bg-white border border-rose-200 rounded-xl px-3 py-2 text-xs font-bold uppercase tracking-wider text-rose-900 placeholder:text-rose-300 outline-none focus:border-rose-500"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Live operation status */}
+                {deletingSalon && deleteProgressText && (
+                  <div className="p-3 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/15 text-[#1a3a8f] text-xs font-semibold flex items-center gap-2.5">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span>{deleteProgressText}</span>
+                  </div>
+                )}
+
+                {/* Footer buttons */}
+                <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={deletingSalon}
+                    onClick={closeDeleteModal}
+                    className="px-5 py-2.5 border border-slate-200/80 rounded-2xl text-xs font-bold uppercase tracking-wider text-slate-700 bg-slate-100 hover:bg-slate-200 transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    Annulla
+                  </button>
+                  {deleteActionMode === "transfer" && otherSalonsForTransfer.length > 0 ? (
+                    <button
+                      type="button"
+                      disabled={deletingSalon || !transferTargetSalonId}
+                      onClick={confirmDelete}
+                      className="bg-[#1a3a8f] hover:bg-[#132c6e] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl px-5 py-2.5 text-xs font-bold uppercase tracking-wider shadow-2xs transition-all cursor-pointer flex items-center gap-2"
+                    >
+                      {deletingSalon ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Trasferimento...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ArrowRightLeft className="w-3.5 h-3.5" />
+                          <span>Trasferisci ed Elimina</span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={deletingSalon || cascadeConfirmText.trim().toUpperCase() !== "ELIMINA"}
+                      onClick={confirmDelete}
+                      className="bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl px-5 py-2.5 text-xs font-bold uppercase tracking-wider shadow-2xs transition-all cursor-pointer flex items-center gap-2"
+                    >
+                      {deletingSalon ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Eliminazione...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Backup + Elimina Tutto</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={closeDeleteModal}
+                  className="px-5 py-2.5 border border-slate-200/80 rounded-2xl text-xs font-bold uppercase tracking-wider text-slate-700 bg-slate-100 hover:bg-slate-200 transition-all cursor-pointer"
+                >
+                  Chiudi
+                </button>
+              </div>
+            )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
     </div>

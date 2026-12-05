@@ -12,16 +12,100 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isValidId(id) {
-      return id is string && id.size() <= 128;
+    function incoming() {
+      return request.resource.data;
     }
 
-    // Returns true if the request is from the owner or a validated team member of that owner
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTeamId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.@\\-]+$');
+    }
+
+    function isValidSlotId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_:.\\-]+$');
+    }
+
+    // Returns true ONLY if the caller is the strict tenant owner (Titolare)
+    function isStrictOwner(ownerId) {
+      return request.auth != null &&
+             ownerId is string &&
+             ownerId.size() > 0 &&
+             ownerId.size() <= 128 &&
+             request.auth.uid == ownerId;
+    }
+
+    // Returns true if the caller is a validated team member of ownerId with a specific delegated boolean flag enabled
+    function hasTeamPermission(ownerId, permKey) {
+      return request.auth != null && ownerId is string && ownerId.size() > 0 && ownerId.size() <= 128 && (
+        (exists(/databases/$(database)/documents/team/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/team/$(request.auth.uid)).data.ownerId == ownerId &&
+         'permissions' in get(/databases/$(database)/documents/team/$(request.auth.uid)).data &&
+         get(/databases/$(database)/documents/team/$(request.auth.uid)).data.permissions is map &&
+         get(/databases/$(database)/documents/team/$(request.auth.uid)).data.permissions.get(permKey, false) == true) ||
+        ('token' in request.auth && 'email' in request.auth.token && request.auth.token.email != null &&
+         exists(/databases/$(database)/documents/team/$(request.auth.token.email.lower())) &&
+         get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data.ownerId == ownerId &&
+         'permissions' in get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data &&
+         get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data.permissions is map &&
+         get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data.permissions.get(permKey, false) == true)
+      );
+    }
+
+    function isValidPermissionsMap(perms) {
+      return perms is map &&
+             perms.keys().hasOnly(['canExportExcel', 'canManageInventory', 'canManageServices', 'canUseLookStudio']) &&
+             (!('canExportExcel' in perms) || perms.canExportExcel is bool) &&
+             (!('canManageInventory' in perms) || perms.canManageInventory is bool) &&
+             (!('canManageServices' in perms) || perms.canManageServices is bool) &&
+             (!('canUseLookStudio' in perms) || perms.canUseLookStudio is bool);
+    }
+
+    function permMatchesSource(incPerms, srcData, key) {
+      return incPerms.get(key, false) == (
+        ('permissions' in srcData && srcData.permissions is map)
+          ? srcData.permissions.get(key, false)
+          : false
+      );
+    }
+
+    function matchesTeamSource(srcData) {
+      return incoming().ownerId == srcData.ownerId &&
+             incoming().role == srcData.role &&
+             incoming().salonIds == srcData.salonIds &&
+             incoming().get('accountType', '') == srcData.get('accountType', '') &&
+             incoming().get('portalAccess', false) == srcData.get('portalAccess', false) &&
+             (!('permissions' in incoming()) || (
+               isValidPermissionsMap(incoming().permissions) &&
+               permMatchesSource(incoming().permissions, srcData, 'canExportExcel') &&
+               permMatchesSource(incoming().permissions, srcData, 'canManageInventory') &&
+               permMatchesSource(incoming().permissions, srcData, 'canManageServices') &&
+               permMatchesSource(incoming().permissions, srcData, 'canUseLookStudio')
+             ));
+    }
+
+    // Allows a team member (receptionist or operator) to self-sync /team/{uid} strictly mirroring the owner-authored /team/{email} doc (zero privilege escalation)
+    function isValidReceptionistSelfSync(memberId) {
+      return memberId == request.auth.uid &&
+             'uid' in incoming() && incoming().uid == request.auth.uid &&
+             'token' in request.auth && 'email' in request.auth.token && request.auth.token.email != null && (
+               (exists(/databases/$(database)/documents/team/$(request.auth.token.email.lower())) &&
+                matchesTeamSource(get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data)) ||
+               (exists(/databases/$(database)/documents/team/$(request.auth.token.email)) &&
+                matchesTeamSource(get(/databases/$(database)/documents/team/$(request.auth.token.email)).data))
+             );
+    }
+
+    // Returns true if the request is from the tenant owner or an active validated team member of that owner
     function isAuthorizedOwner(ownerId) {
-      return request.auth != null && (
-             ownerId == request.auth.uid || 
-             (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-              get(/databases/$(database)/documents/users/$(request.auth.uid)).data.tenant_id == ownerId) ||
+      return request.auth != null && ownerId is string && ownerId.size() > 0 && ownerId.size() <= 128 && (
+             ownerId == request.auth.uid ||
              (exists(/databases/$(database)/documents/team/$(request.auth.uid)) &&
               get(/databases/$(database)/documents/team/$(request.auth.uid)).data.ownerId == ownerId) ||
              ('token' in request.auth && 'email' in request.auth.token && request.auth.token.email != null &&
@@ -33,45 +117,80 @@ service cloud.firestore {
       );
     }
 
+    // Returns true if the caller is an Operator account of ownerId (strictly limited role)
+    function isOperatorMember(ownerId) {
+      return request.auth != null && ownerId is string && ownerId.size() > 0 && ownerId.size() <= 128 &&
+             request.auth.uid != ownerId && (
+               (exists(/databases/$(database)/documents/team/$(request.auth.uid)) &&
+                get(/databases/$(database)/documents/team/$(request.auth.uid)).data.ownerId == ownerId &&
+                (get(/databases/$(database)/documents/team/$(request.auth.uid)).data.get('accountType', '') == 'operator' ||
+                 get(/databases/$(database)/documents/team/$(request.auth.uid)).data.get('role', '').lower() != 'receptionist')) ||
+               ('token' in request.auth && 'email' in request.auth.token && request.auth.token.email != null &&
+                exists(/databases/$(database)/documents/team/$(request.auth.token.email.lower())) &&
+                get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data.ownerId == ownerId &&
+                (get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data.get('accountType', '') == 'operator' ||
+                 get(/databases/$(database)/documents/team/$(request.auth.token.email.lower())).data.get('role', '').lower() != 'receptionist'))
+             );
+    }
+
+    // Returns true ONLY for the tenant owner (Titolare) or an active Receptionist (never an Operator)
+    function isOwnerOrReceptionist(ownerId) {
+      return isStrictOwner(ownerId) || (isAuthorizedOwner(ownerId) && !isOperatorMember(ownerId));
+    }
+
     // --- ENTITY SCHEMA VALIDATION HELPERS ---
     function isValidSalon(data) {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
-             data.address is string && data.address.size() >= 0 && data.address.size() <= 256 &&
+             data.address is string && data.address.size() <= 256 &&
              data.phone is string && data.phone.size() <= 32 &&
              data.hours is string && data.hours.size() <= 128 &&
              (!('partitaIva' in data) || (data.partitaIva is string && data.partitaIva.size() <= 64)) &&
              (!('useMainCompanyInfo' in data) || data.useMainCompanyInfo is bool) &&
              (!('googleReviewUrl' in data) || (data.googleReviewUrl is string && data.googleReviewUrl.size() <= 512)) &&
              (!('sedeLegale' in data) || (data.sedeLegale is string && data.sedeLegale.size() <= 256)) &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
              isAuthorizedOwner(data.ownerId);
     }
 
     function isValidBusinessSettings(data) {
-      return data.ownerId is string &&
+      return data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 &&
              (!('partitaIvaPrincipale' in data) || (data.partitaIvaPrincipale is string && data.partitaIvaPrincipale.size() <= 32)) &&
              (!('sedeLegale' in data) || (data.sedeLegale is string && data.sedeLegale.size() <= 256)) &&
-             (!('ownerNome' in data) || data.ownerNome is string) &&
-             (!('ownerTelefono' in data) || data.ownerTelefono is string) &&
-             (!('ragioneSociale' in data) || data.ragioneSociale is string) &&
-             (!('via' in data) || data.via is string) &&
-             (!('citta' in data) || data.citta is string) &&
-             (!('cap' in data) || data.cap is string) &&
-             (!('provincia' in data) || data.provincia is string) &&
-             (!('sdi' in data) || data.sdi is string) &&
-             (!('pec' in data) || data.pec is string) &&
-             (!('userPlan' in data) || data.userPlan is string) &&
-             (!('subscriptionStatus' in data) || data.subscriptionStatus is string) &&
-             (!('trialStartDate' in data) || data.trialStartDate is string) &&
-             (!('trialEndDate' in data) || data.trialEndDate is string) &&
-             (!('paddleApiKey' in data) || data.paddleApiKey is string) &&
-             (!('paddleClientToken' in data) || data.paddleClientToken is string) &&
-             (!('paddleEnvironment' in data) || data.paddleEnvironment is string) &&
-             (!('paddleWebhookSecret' in data) || data.paddleWebhookSecret is string) &&
+             (!('ownerNome' in data) || (data.ownerNome is string && data.ownerNome.size() <= 128)) &&
+             (!('ownerTelefono' in data) || (data.ownerTelefono is string && data.ownerTelefono.size() <= 32)) &&
+             (!('ragioneSociale' in data) || (data.ragioneSociale is string && data.ragioneSociale.size() <= 256)) &&
+             (!('codiceFiscale' in data) || (data.codiceFiscale is string && data.codiceFiscale.size() <= 32)) &&
+             (!('via' in data) || (data.via is string && data.via.size() <= 256)) &&
+             (!('citta' in data) || (data.citta is string && data.citta.size() <= 128)) &&
+             (!('cap' in data) || (data.cap is string && data.cap.size() <= 16)) &&
+             (!('provincia' in data) || (data.provincia is string && data.provincia.size() <= 16)) &&
+             (!('sdi' in data) || (data.sdi is string && data.sdi.size() <= 16)) &&
+             (!('pec' in data) || (data.pec is string && data.pec.size() <= 128)) &&
+             (!('userPlan' in data) || (data.userPlan is string && data.userPlan.size() <= 32 && data.userPlan in ['free', 'pro', 'elite_ai', 'unlimited', 'none'])) &&
+             (!('subscriptionStatus' in data) || (data.subscriptionStatus is string && data.subscriptionStatus.size() <= 32)) &&
+             (!('trialStartDate' in data) || (data.trialStartDate is string && data.trialStartDate.size() <= 64)) &&
+             (!('trialEndDate' in data) || (data.trialEndDate is string && data.trialEndDate.size() <= 64)) &&
+             (!('stripeCustomerId' in data) || (data.stripeCustomerId is string && data.stripeCustomerId.size() <= 128)) &&
+             (!('stripeSubscriptionId' in data) || (data.stripeSubscriptionId is string && data.stripeSubscriptionId.size() <= 128)) &&
+             (!('billingCycle' in data) || (data.billingCycle is string && data.billingCycle.size() <= 16 && data.billingCycle in ['monthly', 'yearly', ''])) &&
+             (!('cancelAtPeriodEnd' in data) || data.cancelAtPeriodEnd is bool) &&
+             (!('currentPeriodEnd' in data) || (data.currentPeriodEnd is string && data.currentPeriodEnd.size() <= 64)) &&
+             (!('aiCreditsUsed' in data) || (data.aiCreditsUsed is number && data.aiCreditsUsed >= 0 && data.aiCreditsUsed <= 10000)) &&
+             (!('aiCreditsMonth' in data) || (data.aiCreditsMonth is string && data.aiCreditsMonth.size() <= 16)) &&
+             (!('inactivityDaysThreshold' in data) || (data.inactivityDaysThreshold is number && data.inactivityDaysThreshold >= 1 && data.inactivityDaysThreshold <= 3650)) &&
+             (!('emailRemindersEnabled' in data) || data.emailRemindersEnabled is bool) &&
+             (!('birthdayEmailsEnabled' in data) || data.birthdayEmailsEnabled is bool) &&
+             (!('birthdayGiftMessage' in data) || (data.birthdayGiftMessage is string && data.birthdayGiftMessage.size() <= 500)) &&
+             (!('reviewEmailsEnabled' in data) || data.reviewEmailsEnabled is bool) &&
+             (!('reviewEmailCooldownDays' in data) || (data.reviewEmailCooldownDays is number && data.reviewEmailCooldownDays >= 0 && data.reviewEmailCooldownDays <= 9999)) &&
+             (!('estimatedTaxRate' in data) || (data.estimatedTaxRate is number && data.estimatedTaxRate >= 0 && data.estimatedTaxRate <= 100)) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp) &&
              isAuthorizedOwner(data.ownerId);
     }
 
     function isValidCategory(data) {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
              isAuthorizedOwner(data.ownerId);
     }
 
@@ -79,9 +198,12 @@ service cloud.firestore {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
              data.price is number && data.price >= 0 &&
              data.duration is number && data.duration > 0 &&
-             data.categoryId is string &&
+             (!('commissionPercentage' in data) || (data.commissionPercentage is number && data.commissionPercentage >= 0 && data.commissionPercentage <= 100)) &&
+             data.categoryId is string && data.categoryId.size() <= 128 &&
              (!('categoryName' in data) || (data.categoryName is string && data.categoryName.size() <= 128)) &&
-             (!('salonIds' in data) || data.salonIds is list) &&
+             data.salonIds is list && data.salonIds.size() > 0 && data.salonIds.size() <= 100 &&
+             data.salonIds[0] is string && data.salonIds[0].size() > 0 &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
              isAuthorizedOwner(data.ownerId);
     }
 
@@ -89,39 +211,50 @@ service cloud.firestore {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
              data.phone is string && data.phone.size() <= 32 &&
              (!('email' in data) || (data.email is string && data.email.size() <= 128)) &&
-             data.salonId is string &&
+             data.salonId is string && data.salonId.size() > 0 && data.salonId.size() <= 128 &&
              (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('birthDate' in data) || data.birthDate == null || (data.birthDate is string && data.birthDate.size() <= 32)) &&
+             (!('lastBirthdayEmailYear' in data) || data.lastBirthdayEmailYear == null || (data.lastBirthdayEmailYear is number && data.lastBirthdayEmailYear >= 2000 && data.lastBirthdayEmailYear <= 2100)) &&
+             (!('lastBirthdayEmailSentAt' in data) || data.lastBirthdayEmailSentAt == null || (data.lastBirthdayEmailSentAt is string && data.lastBirthdayEmailSentAt.size() <= 64)) &&
+             (!('lastReviewEmailSentAt' in data) || data.lastReviewEmailSentAt == null || (data.lastReviewEmailSentAt is string && data.lastReviewEmailSentAt.size() <= 64)) &&
              (!('isTestData' in data) || data.isTestData is bool) &&
-             (!('createdAt' in data) || data.createdAt is string) &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp) &&
              isAuthorizedOwner(data.ownerId);
     }
 
     function isValidAppointment(data) {
-      return data.customerId is string &&
+      return data.customerId is string && data.customerId.size() <= 128 &&
              data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 128 &&
-             data.serviceId is string &&
-             data.serviceName is string && data.serviceName.size() > 0 && data.serviceName.size() <= 128 &&
-             data.salonId is string &&
+             data.serviceId is string && data.serviceId.size() <= 128 &&
+             data.serviceName is string && data.serviceName.size() > 0 && data.serviceName.size() <= 512 &&
+             data.salonId is string && data.salonId.size() > 0 && data.salonId.size() <= 128 &&
              data.staffName is string && data.staffName.size() <= 128 &&
              data.date is string && data.date.size() <= 32 &&
              data.time is string && data.time.size() <= 32 &&
              data.duration is number && data.duration > 0 &&
              data.price is number && data.price >= 0 &&
              data.status in ['confirmed', 'pending', 'cancelled', 'completed'] &&
-             (!('createdAt' in data) || data.createdAt is string) &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp) &&
              (!('isTestData' in data) || data.isTestData is bool) &&
              (!('isFlashSlot' in data) || data.isFlashSlot is bool) &&
              (!('source' in data) || (data.source is string && data.source.size() <= 64)) &&
              (!('flashSlotId' in data) || (data.flashSlotId is string && data.flashSlotId.size() <= 128)) &&
-             (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
-             (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
-             data.ownerId is string &&
-             (isAuthorizedOwner(data.ownerId) || (data.notes is string && data.notes.matches('.*Flash Slot.*')));
+             (!('waitlistEntryId' in data) || data.waitlistEntryId == null || (data.waitlistEntryId is string && data.waitlistEntryId.size() <= 128)) &&
+             (!('waitlistToken' in data) || data.waitlistToken == null || (data.waitlistToken is string && data.waitlistToken.size() <= 128)) &&
+             (!('customerPhone' in data) || data.customerPhone == null || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('reminder24hSentAt' in data) || data.reminder24hSentAt == null || (data.reminder24hSentAt is string && data.reminder24hSentAt.size() <= 64)) &&
+             (!('reminder24hChannel' in data) || data.reminder24hChannel == null || (data.reminder24hChannel is string && data.reminder24hChannel.size() <= 32)) &&
+             (!('reviewEmailSentAt' in data) || data.reviewEmailSentAt == null || (data.reviewEmailSentAt is string && data.reviewEmailSentAt.size() <= 64)) &&
+             (!('onlineBookingRequestId' in data) || data.onlineBookingRequestId == null || (data.onlineBookingRequestId is string && data.onlineBookingRequestId.size() <= 128)) &&
+             isAuthorizedOwner(data.ownerId);
     }
 
     function isValidCustomPrice(data) {
-      return data.customerId is string &&
-             data.serviceId is string &&
+      return data.customerId is string && data.customerId.size() <= 128 &&
+             data.serviceId is string && data.serviceId.size() <= 128 &&
              data.serviceName is string && data.serviceName.size() <= 128 &&
              data.price is number && data.price >= 0 &&
              isAuthorizedOwner(data.ownerId);
@@ -131,20 +264,31 @@ service cloud.firestore {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
              data.category is string && data.category.size() > 0 && data.category.size() <= 128 &&
              data.quantity is number && data.quantity >= 0 &&
+             (!('internalQuantity' in data) || (data.internalQuantity is number && data.internalQuantity >= 0)) &&
+             data.salonStocks is map && data.salonStocks.keys().size() > 0 &&
+             (!('internalSalonStocks' in data) || data.internalSalonStocks is map) &&
              data.minQuantity is number && data.minQuantity >= 0 &&
              data.price is number && data.price >= 0 &&
              (!('brand' in data) || (data.brand is string && data.brand.size() <= 128)) &&
+             (!('usageType' in data) || (data.usageType is string && data.usageType in ['retail', 'internal', 'both'])) &&
              isAuthorizedOwner(data.ownerId);
     }
 
-    function isValidTeamMember(data) {
+    function isValidTeamMember(data, memberId) {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
              data.role is string && data.role.size() > 0 && data.role.size() <= 128 &&
              (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
              (!('email' in data) || (data.email is string && data.email.size() <= 128)) &&
-             data.salonIds is list &&
+             (!('uid' in data) || (data.uid is string && data.uid.size() <= 128)) &&
+             (!('accountType' in data) || (data.accountType is string && data.accountType in ['receptionist', 'operator'])) &&
+             (!('portalAccess' in data) || data.portalAccess is bool) &&
+             (!('permissions' in data) || isValidPermissionsMap(data.permissions)) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp) &&
+             data.salonIds is list && data.salonIds.size() <= 100 &&
+             ((memberId == request.auth.uid && data.ownerId == request.auth.uid && data.role == 'Amministratore') ||
+              (data.salonIds.size() > 0 && data.salonIds[0] is string && data.salonIds[0].size() > 0)) &&
              isAuthorizedOwner(data.ownerId);
-     }
+    }
 
     function isValidUser(data) {
       return data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
@@ -152,122 +296,269 @@ service cloud.firestore {
              data.email is string && data.email.size() > 0 && data.email.size() <= 128 &&
              data.role is string && data.role.size() > 0 && data.role.size() <= 64 &&
              data.tenant_id is string && data.tenant_id.size() > 0 && data.tenant_id.size() <= 128 &&
-             (!('createdAt' in data) || data.createdAt is string);
+             (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+             (!('emailVerified' in data) || data.emailVerified is bool) &&
+             (!('verificationSentAt' in data) || data.verificationSentAt is string || data.verificationSentAt is timestamp) &&
+             (!('emailVerifiedAt' in data) || data.emailVerifiedAt is string || data.emailVerifiedAt is timestamp) &&
+             (!('legalConsentAcceptedAt' in data) || (data.legalConsentAcceptedAt is string && data.legalConsentAcceptedAt.size() <= 64) || data.legalConsentAcceptedAt is timestamp) &&
+             (!('legalConsentVersion' in data) || (data.legalConsentVersion is string && data.legalConsentVersion.size() <= 32)) &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp);
     }
 
     function isValidProductSale(data) {
-      return data.appointmentId is string &&
-             data.customerId is string &&
+      return data.appointmentId is string && data.appointmentId.size() <= 128 &&
+             data.customerId is string && data.customerId.size() <= 128 &&
              data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 128 &&
-             data.salonId is string &&
+             data.salonId is string && data.salonId.size() <= 128 &&
              (!('salonName' in data) || (data.salonName is string && data.salonName.size() <= 128)) &&
-             data.productId is string &&
+             data.productId is string && data.productId.size() <= 128 &&
              data.productName is string && data.productName.size() > 0 && data.productName.size() <= 128 &&
              data.price is number && data.price >= 0 &&
              data.quantity is number && data.quantity > 0 &&
              data.total is number && data.total >= 0 &&
              (!('staffName' in data) || (data.staffName is string && data.staffName.size() <= 128)) &&
-             data.date is string &&
-             data.time is string &&
+             data.date is string && data.date.size() <= 32 &&
+             data.time is string && data.time.size() <= 32 &&
              data.paymentMethod in ['bancomat', 'contanti'] &&
              isAuthorizedOwner(data.ownerId);
     }
 
     function isValidReservedSlot(data) {
       return data.booked is bool &&
-             data.appointmentId is string &&
-             data.salonId is string &&
-             data.date is string &&
-             data.time is string &&
-             data.staffName is string &&
-             (!('createdAt' in data) || data.createdAt is string) &&
+             data.appointmentId is string && data.appointmentId.size() <= 128 &&
+             data.salonId is string && data.salonId.size() <= 128 &&
+             data.date is string && data.date.size() <= 32 &&
+             data.time is string && data.time.size() <= 32 &&
+             data.staffName is string && data.staffName.size() <= 128 &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
              isAuthorizedOwner(data.ownerId);
     }
 
     function isValidCampaign(data) {
       return data.name is string && data.name.size() > 0 && data.name.size() <= 256 &&
-             data.type in ['sms', 'email'] &&
+             data.type in ['sms', 'email', 'whatsapp_promo'] &&
              data.targetGroup is string && data.targetGroup.size() <= 128 &&
-             data.sentDate is string &&
-             data.deliveryRate is string &&
-             data.openRate is string &&
+             data.sentDate is string && data.sentDate.size() <= 64 &&
+             data.deliveryRate is string && data.deliveryRate.size() <= 32 &&
+             data.openRate is string && data.openRate.size() <= 32 &&
              data.bookingsCount is number && data.bookingsCount >= 0 &&
-             data.text is string && data.text.size() > 0 &&
+             data.text is string && data.text.size() > 0 && data.text.size() <= 4000 &&
              isAuthorizedOwner(data.ownerId);
+    }
+
+    function isValidWaitlistEntry(data) {
+      return data.salonId is string && data.salonId.size() > 0 && data.salonId.size() <= 128 &&
+             data.customerId is string && data.customerId.size() <= 128 &&
+             data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 128 &&
+             (!('customerPhone' in data) || data.customerPhone == null || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
+             data.serviceId is string && data.serviceId.size() <= 128 &&
+             data.serviceName is string && data.serviceName.size() > 0 && data.serviceName.size() <= 512 &&
+             data.preferredDate is string && data.preferredDate.size() <= 32 &&
+             data.preferredTime is string && data.preferredTime.size() <= 32 &&
+             data.status in ['waiting', 'offered', 'accepted', 'declined', 'expired', 'cancelled'] &&
+             (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 1000)) &&
+             (!('token' in data) || data.token == null || (data.token is string && data.token.size() <= 128)) &&
+             (!('linkedAppointmentId' in data) || data.linkedAppointmentId == null || (data.linkedAppointmentId is string && data.linkedAppointmentId.size() <= 128)) &&
+             (!('currentAppointmentDate' in data) || data.currentAppointmentDate == null || (data.currentAppointmentDate is string && data.currentAppointmentDate.size() <= 32)) &&
+             (!('currentAppointmentTime' in data) || data.currentAppointmentTime == null || (data.currentAppointmentTime is string && data.currentAppointmentTime.size() <= 32)) &&
+             (!('claimedAppointmentId' in data) || data.claimedAppointmentId == null || (data.claimedAppointmentId is string && data.claimedAppointmentId.size() <= 128)) &&
+             (!('claimedAt' in data) || data.claimedAt == null || (data.claimedAt is string && data.claimedAt.size() <= 64)) &&
+             (!('declinedAt' in data) || data.declinedAt == null || (data.declinedAt is string && data.declinedAt.size() <= 64)) &&
+             isAuthorizedOwner(data.ownerId);
+    }
+
+    function isValidWinbackPromo(data) {
+      return data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128 &&
+             data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 128 &&
+             (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
+             (!('salonId' in data) || (data.salonId is string && data.salonId.size() <= 128)) &&
+             (!('salonName' in data) || (data.salonName is string && data.salonName.size() <= 128)) &&
+             data.offerType in ['percentage', 'fixed', 'free_service'] &&
+             data.offerValue is string && data.offerValue.size() > 0 && data.offerValue.size() <= 128 &&
+             data.offerLabel is string && data.offerLabel.size() > 0 && data.offerLabel.size() <= 256 &&
+             data.promoCode is string && data.promoCode.size() > 0 && data.promoCode.size() <= 64 &&
+             data.durationHours is number && data.durationHours > 0 &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             data.expiresAt is string && data.expiresAt.size() <= 64 &&
+             data.messageText is string && data.messageText.size() > 0 && data.messageText.size() <= 2000 &&
+             data.status in ['active', 'redeemed', 'expired', 'cancelled'] &&
+             isAuthorizedOwner(data.ownerId);
+    }
+
+    function isValidSalonExpense(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'category', 'amount', 'salonId']) &&
+             data.keys().hasOnly(['ownerId', 'name', 'category', 'amount', 'salonId', 'notes', 'createdAt', 'updatedAt']) &&
+             data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 128 &&
+             data.category is string && data.category.size() > 0 && data.category.size() <= 64 &&
+             data.amount is number && data.amount >= 0 && data.amount <= 1000000 &&
+             data.salonId is string && data.salonId.size() > 0 && data.salonId.size() <= 128 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp) &&
+             isStrictOwner(data.ownerId);
+    }
+
+    function isValidTechnicalSheet(data) {
+      return data.keys().hasAll(['ownerId', 'salonId', 'customerId', 'customerName', 'date', 'notes', 'authorName', 'authorRole', 'createdByUid', 'createdAt']) &&
+             data.keys().hasOnly(['ownerId', 'salonId', 'customerId', 'customerName', 'date', 'notes', 'authorName', 'authorRole', 'createdByUid', 'createdAt', 'updatedAt']) &&
+             data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 &&
+             data.salonId is string && data.salonId.size() > 0 && data.salonId.size() <= 128 &&
+             data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128 &&
+             data.customerName is string && data.customerName.size() > 0 && data.customerName.size() <= 128 &&
+             data.date is string && data.date.size() >= 8 && data.date.size() <= 32 &&
+             data.notes is string && data.notes.size() > 0 && data.notes.size() <= 2000 &&
+             data.authorName is string && data.authorName.size() > 0 && data.authorName.size() <= 128 &&
+             data.authorRole in ['owner', 'receptionist', 'operator'] &&
+             data.createdByUid is string && data.createdByUid.size() > 0 && data.createdByUid.size() <= 128 &&
+             (data.createdAt is string || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt is string || data.updatedAt is timestamp) &&
+             isAuthorizedOwner(data.ownerId);
+    }
+
+    function isValidReportHistory(data) {
+      return data.keys().hasAll(['ownerId', 'reportType']) &&
+             data.keys().hasOnly(['ownerId', 'reportType', 'type', 'month', 'createdAt', 'exportedAt']) &&
+             data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128 &&
+             data.reportType is string && data.reportType.size() > 0 && data.reportType.size() <= 64 &&
+             (!('type' in data) || (data.type is string && data.type.size() <= 64)) &&
+             (!('month' in data) || (data.month is string && data.month.size() <= 32)) &&
+             (!('createdAt' in data) || data.createdAt is string || data.createdAt is timestamp) &&
+             (!('exportedAt' in data) || data.exportedAt is string || data.exportedAt is timestamp) &&
+             isOwnerOrReceptionist(data.ownerId);
     }
 
     // --- COLLECTION MATCH RULES WITH ABAC/RBAC SECURE QUERY CHECKS ---
 
     match /salons/{salonId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(salonId) && isValidSalon(request.resource.data);
-      allow update: if isSignedIn() && isValidId(salonId) && isValidSalon(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(salonId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isAuthorizedOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(salonId) && isValidSalon(incoming()) &&
+                       isStrictOwner(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(salonId) && isValidSalon(incoming()) &&
+                       isStrictOwner(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(salonId) && isStrictOwner(existing().ownerId);
     }
 
     match /business_settings/{ownerId} {
       allow read, list: if isSignedIn() && isAuthorizedOwner(ownerId);
-      allow create: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId && 
-                       isValidBusinessSettings(request.resource.data) &&
-                       (!('userPlan' in request.resource.data) || request.resource.data.userPlan != 'unlimited');
-      allow update: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId && 
-                       isValidBusinessSettings(request.resource.data) &&
-                       (!('userPlan' in request.resource.data) || 
-                        request.resource.data.userPlan != 'unlimited' || 
-                        (resource != null && 'userPlan' in resource.data && resource.data.userPlan == 'unlimited'));
+      allow create: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId &&
+                       isValidBusinessSettings(incoming()) &&
+                       (!('userPlan' in incoming()) || incoming().userPlan in ['free', 'none']) &&
+                       (!('subscriptionStatus' in incoming()) || incoming().subscriptionStatus in ['active', 'trialing']) &&
+                       (!('stripeCustomerId' in incoming()) || incoming().stripeCustomerId == '') &&
+                       (!('stripeSubscriptionId' in incoming()) || incoming().stripeSubscriptionId == '') &&
+                       (!('billingCycle' in incoming()) || incoming().billingCycle == '') &&
+                       (!('cancelAtPeriodEnd' in incoming()) || incoming().cancelAtPeriodEnd == false) &&
+                       (!('currentPeriodEnd' in incoming()) || incoming().currentPeriodEnd == '') &&
+                       (!('aiCreditsUsed' in incoming()) || incoming().aiCreditsUsed == 0);
+      allow update: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId &&
+                       isValidBusinessSettings(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       (!('userPlan' in incoming()) ||
+                        incoming().userPlan == 'free' ||
+                        ('userPlan' in existing() && incoming().userPlan == existing().userPlan)) &&
+                       (!('subscriptionStatus' in incoming()) ||
+                        incoming().subscriptionStatus == existing().get('subscriptionStatus', 'active')) &&
+                       (!('stripeCustomerId' in incoming()) ||
+                        incoming().stripeCustomerId == existing().get('stripeCustomerId', '')) &&
+                       (!('stripeSubscriptionId' in incoming()) ||
+                        incoming().stripeSubscriptionId == existing().get('stripeSubscriptionId', '')) &&
+                       (!('billingCycle' in incoming()) ||
+                        incoming().billingCycle == existing().get('billingCycle', '')) &&
+                       (!('cancelAtPeriodEnd' in incoming()) ||
+                        incoming().cancelAtPeriodEnd == existing().get('cancelAtPeriodEnd', false)) &&
+                       (!('currentPeriodEnd' in incoming()) ||
+                        incoming().currentPeriodEnd == existing().get('currentPeriodEnd', '')) &&
+                       (!('aiCreditsUsed' in incoming()) ||
+                        !('aiCreditsUsed' in existing()) ||
+                        (('aiCreditsMonth' in incoming()) && incoming().aiCreditsMonth != existing().get('aiCreditsMonth', '')) ||
+                        incoming().aiCreditsUsed >= existing().aiCreditsUsed);
       allow delete: if isSignedIn() && isValidId(ownerId) && request.auth.uid == ownerId;
     }
 
     match /categories/{categoryId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(categoryId) && isValidCategory(request.resource.data);
-      allow update: if isSignedIn() && isValidId(categoryId) && isValidCategory(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(categoryId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isAuthorizedOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(categoryId) && isValidCategory(incoming()) &&
+                       (isStrictOwner(incoming().ownerId) || hasTeamPermission(incoming().ownerId, 'canManageServices'));
+      allow update: if isSignedIn() && isValidId(categoryId) && isValidCategory(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       (isStrictOwner(existing().ownerId) || hasTeamPermission(existing().ownerId, 'canManageServices'));
+      allow delete: if isSignedIn() && isValidId(categoryId) &&
+                       (isStrictOwner(existing().ownerId) || hasTeamPermission(existing().ownerId, 'canManageServices'));
     }
 
     match /services/{serviceId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(serviceId) && isValidService(request.resource.data);
-      allow update: if isSignedIn() && isValidId(serviceId) && isValidService(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(serviceId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isAuthorizedOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(serviceId) && isValidService(incoming()) && (
+                       isStrictOwner(incoming().ownerId) ||
+                       (hasTeamPermission(incoming().ownerId, 'canManageServices') &&
+                        (!('commissionPercentage' in incoming()) || incoming().commissionPercentage == 0))
+                     );
+      allow update: if isSignedIn() && isValidId(serviceId) && isValidService(incoming()) &&
+                       incoming().ownerId == existing().ownerId && (
+                         isStrictOwner(existing().ownerId) ||
+                         (hasTeamPermission(existing().ownerId, 'canManageServices') &&
+                          incoming().get('commissionPercentage', 0) == existing().get('commissionPercentage', 0))
+                       );
+      allow delete: if isSignedIn() && isValidId(serviceId) &&
+                       (isStrictOwner(existing().ownerId) || hasTeamPermission(existing().ownerId, 'canManageServices'));
     }
 
     match /customers/{customerId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(customerId) && isValidCustomer(request.resource.data);
-      allow update: if isSignedIn() && isValidId(customerId) && isValidCustomer(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(customerId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isAuthorizedOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(customerId) && isValidCustomer(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(customerId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
     match /appointments/{appointmentId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isValidId(appointmentId) && isValidAppointment(request.resource.data) && (
-        (isSignedIn() && isAuthorizedOwner(request.resource.data.ownerId)) ||
-        (request.resource.data.notes is string && request.resource.data.notes.matches('.*Flash Slot.*'))
-      );
-      allow update: if isSignedIn() && isValidId(appointmentId) && isValidAppointment(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(appointmentId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isAuthorizedOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(appointmentId) && isValidAppointment(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(appointmentId) && isValidAppointment(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(appointmentId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
     match /reserved_slots/{slotId} {
-      allow read, list: if isSignedIn() && (resource == null || isAuthorizedOwner(resource.data.ownerId));
-      allow create: if isSignedIn() && isValidId(slotId) && isValidReservedSlot(request.resource.data);
-      allow update: if isSignedIn() && isValidId(slotId) && isValidReservedSlot(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(slotId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read: if isSignedIn() && (resource == null || isOwnerOrReceptionist(existing().ownerId));
+      allow list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidSlotId(slotId) && isValidReservedSlot(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidSlotId(slotId) && isValidReservedSlot(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidSlotId(slotId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
     match /custom_prices/{customPriceId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(customPriceId) && isValidCustomPrice(request.resource.data);
-      allow update: if isSignedIn() && isValidId(customPriceId) && isValidCustomPrice(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(customPriceId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(customPriceId) && isValidCustomPrice(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(customPriceId) && isValidCustomPrice(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(customPriceId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
     match /inventory/{itemId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(itemId) && isValidInventoryItem(request.resource.data);
-      allow update: if isSignedIn() && isValidId(itemId) && isValidInventoryItem(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(itemId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(itemId) && isValidInventoryItem(incoming()) && (
+                       isStrictOwner(incoming().ownerId) ||
+                       (hasTeamPermission(incoming().ownerId, 'canManageInventory') &&
+                        (!('commissionPercentage' in incoming()) || incoming().commissionPercentage == 0))
+                     );
+      allow update: if isSignedIn() && isValidId(itemId) && isValidInventoryItem(incoming()) &&
+                       incoming().ownerId == existing().ownerId && (
+                         isStrictOwner(existing().ownerId) ||
+                         (hasTeamPermission(existing().ownerId, 'canManageInventory') &&
+                          incoming().get('commissionPercentage', 0) == existing().get('commissionPercentage', 0)) ||
+                         (isOwnerOrReceptionist(existing().ownerId) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['salonStocks', 'quantity']))
+                       );
+      allow delete: if isSignedIn() && isValidId(itemId) &&
+                       (isStrictOwner(existing().ownerId) || hasTeamPermission(existing().ownerId, 'canManageInventory'));
     }
 
     match /team/{memberId} {
@@ -275,103 +566,134 @@ service cloud.firestore {
         resource == null ||
         memberId == request.auth.uid ||
         memberId == request.auth.token.email ||
-        (request.auth.token.email != null && (
-          memberId == request.auth.token.email.lower() ||
-          memberId == request.auth.token.email.replace("@gmail.com", "@gmal.com").lower() ||
-          memberId == request.auth.token.email.replace("@gmal.com", "@gmail.com").lower()
-        )) ||
-        isAuthorizedOwner(resource.data.ownerId) ||
-        resource.data.email == request.auth.token.email ||
-        (request.auth.token.email != null && (
-          resource.data.email == request.auth.token.email.lower() ||
-          resource.data.email == request.auth.token.email.replace("@gmail.com", "@gmal.com").lower() ||
-          resource.data.email == request.auth.token.email.replace("@gmal.com", "@gmail.com").lower()
-        )) ||
-        resource.data.uid == request.auth.uid
+        (request.auth.token.email != null && memberId == request.auth.token.email.lower()) ||
+        isAuthorizedOwner(existing().ownerId) ||
+        existing().email == request.auth.token.email ||
+        (request.auth.token.email != null && existing().email == request.auth.token.email.lower()) ||
+        existing().uid == request.auth.uid
       );
       allow list: if isSignedIn() && (
-        isAuthorizedOwner(resource.data.ownerId) ||
-        resource.data.email == request.auth.token.email ||
-        (request.auth.token.email != null && (
-          resource.data.email == request.auth.token.email.lower() ||
-          resource.data.email == request.auth.token.email.replace("@gmail.com", "@gmal.com").lower() ||
-          resource.data.email == request.auth.token.email.replace("@gmal.com", "@gmail.com").lower()
-        )) ||
-        resource.data.uid == request.auth.uid
+        isAuthorizedOwner(existing().ownerId) ||
+        existing().email == request.auth.token.email ||
+        (request.auth.token.email != null && existing().email == request.auth.token.email.lower()) ||
+        existing().uid == request.auth.uid
       );
-      allow create: if isSignedIn() && isValidId(memberId) && (
-        memberId == request.auth.uid ||
-        isValidTeamMember(request.resource.data)
-      );
-      allow update: if isSignedIn() && isValidId(memberId) && (
-        memberId == request.auth.uid ||
-        (isValidTeamMember(request.resource.data) && isAuthorizedOwner(resource.data.ownerId))
-      );
-      allow delete: if isSignedIn() && isValidId(memberId) && isAuthorizedOwner(resource.data.ownerId);
+      allow create: if isSignedIn() && isValidTeamId(memberId) && isValidTeamMember(incoming(), memberId) &&
+                       (isStrictOwner(incoming().ownerId) || isValidReceptionistSelfSync(memberId));
+      allow update: if isSignedIn() && isValidTeamId(memberId) && isValidTeamMember(incoming(), memberId) &&
+                       incoming().ownerId == existing().ownerId &&
+                       (isStrictOwner(existing().ownerId) || isValidReceptionistSelfSync(memberId));
+      allow delete: if isSignedIn() && isValidTeamId(memberId) && isStrictOwner(existing().ownerId);
     }
 
     match /users/{userId} {
-      allow read, list: if isSignedIn() && (userId == request.auth.uid || isAuthorizedOwner(resource.data.tenant_id));
-      allow create: if isSignedIn() && isValidId(userId) && userId == request.auth.uid && isValidUser(request.resource.data);
-      allow update: if isSignedIn() && isValidId(userId) && userId == request.auth.uid && isValidUser(request.resource.data) && request.resource.data.email == resource.data.email;
-      allow delete: if isSignedIn() && isValidId(userId) && userId == request.auth.uid;
+      allow read: if isSignedIn() && (userId == request.auth.uid || (resource != null && isAuthorizedOwner(existing().tenant_id)));
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAuthorizedOwner(existing().tenant_id));
+      allow create: if isSignedIn() && isValidId(userId) && userId == request.auth.uid &&
+                       isValidUser(incoming()) && incoming().uid == request.auth.uid &&
+                       (!('emailVerified' in incoming()) ||
+                        incoming().emailVerified == false ||
+                        (incoming().emailVerified == true && request.auth.token.email_verified == true));
+      allow update: if isSignedIn() && isValidId(userId) && userId == request.auth.uid &&
+                       isValidUser(incoming()) &&
+                       incoming().uid == existing().uid &&
+                       incoming().tenant_id == existing().tenant_id &&
+                       (incoming().role == existing().role || !(incoming().role in ['owner', 'admin'])) &&
+                       (!('emailVerified' in incoming()) ||
+                        incoming().emailVerified == existing().get('emailVerified', false) ||
+                        request.auth.token.email_verified == true);
+      allow delete: if isSignedIn() && isValidId(userId) && (userId == request.auth.uid || isStrictOwner(existing().tenant_id));
     }
 
     match /product_sales/{saleId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(saleId) && isValidProductSale(request.resource.data);
-      allow update: if isSignedIn() && isValidId(saleId) && isValidProductSale(request.resource.data) && isAuthorizedOwner(resource.data.ownerId);
-      allow delete: if isSignedIn() && isValidId(saleId) && isAuthorizedOwner(resource.data.ownerId);
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(saleId) && isValidProductSale(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(saleId) && isValidProductSale(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(saleId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
     match /reports_history/{reportId} {
-      allow read, list: if isSignedIn() && isAuthorizedOwner(resource.data.ownerId);
-      allow create: if isSignedIn() && isValidId(reportId) && isAuthorizedOwner(request.resource.data.ownerId);
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(reportId) && isValidReportHistory(incoming());
       allow update: if false;
-      allow delete: if isSignedIn() && isValidId(reportId) && isAuthorizedOwner(resource.data.ownerId);
+      allow delete: if isSignedIn() && isValidId(reportId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
     match /campaigns/{campaignId} {
-      allow read, list: if isSignedIn() && (resource == null || !('ownerId' in resource.data) || resource.data.ownerId == request.auth.uid || isAuthorizedOwner(resource.data.ownerId));
-      allow create: if isSignedIn() && isValidId(campaignId) && isValidCampaign(request.resource.data);
-      allow update, delete: if isSignedIn() && isValidId(campaignId) && (resource == null || !('ownerId' in resource.data) || resource.data.ownerId == request.auth.uid || isAuthorizedOwner(resource.data.ownerId));
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(campaignId) && isValidCampaign(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(campaignId) && isValidCampaign(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(campaignId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
-    match /flash_slots/{slotId} {
-      allow read: if true;
-      allow list: if isSignedIn() && (resource == null || !('ownerId' in resource.data) || resource.data.ownerId == request.auth.uid || isAuthorizedOwner(resource.data.ownerId));
-      allow create: if isSignedIn() && isValidId(slotId) && isAuthorizedOwner(request.resource.data.ownerId);
-      allow update: if isValidId(slotId) && (
-        (isSignedIn() && (resource == null || !('ownerId' in resource.data) || resource.data.ownerId == request.auth.uid || isAuthorizedOwner(resource.data.ownerId))) ||
-        (resource.data.status == 'open' && request.resource.data.status == 'claimed')
-      );
-      allow delete: if isSignedIn() && isValidId(slotId) && isAuthorizedOwner(resource.data.ownerId);
+    match /waitlist/{entryId} {
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(entryId) && isValidWaitlistEntry(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(entryId) && isValidWaitlistEntry(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(entryId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
-    match /feedback_shield_requests/{reqId} {
-      allow read: if true;
-      allow list: if isSignedIn() && (resource == null || !('ownerId' in resource.data) || resource.data.ownerId == request.auth.uid || isAuthorizedOwner(resource.data.ownerId));
-      allow create: if isSignedIn() && isValidId(reqId) && isAuthorizedOwner(request.resource.data.ownerId);
-      allow update: if isValidId(reqId) && (
-        (isSignedIn() && (resource == null || !('ownerId' in resource.data) || resource.data.ownerId == request.auth.uid || isAuthorizedOwner(resource.data.ownerId))) ||
-        true // Allow client submission through magic link token
-      );
-      allow delete: if isSignedIn() && isValidId(reqId) && isAuthorizedOwner(resource.data.ownerId);
+    match /winback_promos/{promoId} {
+      allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(promoId) && isValidWinbackPromo(incoming()) &&
+                       isOwnerOrReceptionist(incoming().ownerId);
+      allow update: if isSignedIn() && isValidId(promoId) && isValidWinbackPromo(incoming()) &&
+                       isOwnerOrReceptionist(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(promoId) && isOwnerOrReceptionist(existing().ownerId);
     }
 
-    match /google_business_profiles/{salonId} {
-      allow read, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+    match /salon_expenses/{expenseId} {
+      allow read, list: if isSignedIn() && isStrictOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(expenseId) && isValidSalonExpense(incoming());
+      allow update: if isSignedIn() && isValidId(expenseId) && isValidSalonExpense(incoming()) &&
+                       isStrictOwner(existing().ownerId) && incoming().ownerId == existing().ownerId;
+      allow delete: if isSignedIn() && isValidId(expenseId) && isStrictOwner(existing().ownerId);
     }
 
-    match /google_business_connections/{salonId} {
-      allow read, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+    match /technical_sheets/{sheetId} {
+      allow read, list: if isSignedIn() && isAuthorizedOwner(existing().ownerId);
+      allow create: if isSignedIn() && isValidId(sheetId) && isValidTechnicalSheet(incoming()) &&
+                       incoming().createdByUid == request.auth.uid &&
+                       exists(/databases/$(database)/documents/business_settings/$(incoming().ownerId)) &&
+                       get(/databases/$(database)/documents/business_settings/$(incoming().ownerId)).data.get('userPlan', 'free') in ['pro', 'elite_ai', 'unlimited'] &&
+                       (
+                         (isStrictOwner(incoming().ownerId) && incoming().authorRole == 'owner') ||
+                         (isOwnerOrReceptionist(incoming().ownerId) && !isStrictOwner(incoming().ownerId) && incoming().authorRole == 'receptionist') ||
+                         (isOperatorMember(incoming().ownerId) && incoming().authorRole == 'operator')
+                       );
+      allow update: if isSignedIn() && isValidId(sheetId) && isValidTechnicalSheet(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().customerId == existing().customerId &&
+                       incoming().customerName == existing().customerName &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().authorName == existing().authorName &&
+                       incoming().authorRole == existing().authorRole &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (incoming().salonId == existing().salonId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'notes', 'updatedAt']) &&
+                          (isOwnerOrReceptionist(existing().ownerId) ||
+                           (isAuthorizedOwner(existing().ownerId) && existing().createdByUid == request.auth.uid))) ||
+                         (isStrictOwner(existing().ownerId) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['salonId', 'updatedAt']))
+                       );
+      allow delete: if isSignedIn() && isValidId(sheetId) &&
+                       (isOwnerOrReceptionist(existing().ownerId) ||
+                        (isAuthorizedOwner(existing().ownerId) && existing().createdByUid == request.auth.uid));
     }
 
-    match /google_maps_photo_queue/{queueId} {
-      allow read, list: if isSignedIn();
-      allow create, update, delete: if isSignedIn();
+    match /online_booking_configs/{salonId} {
+      allow read, write: if false;
+    }
+
+    match /online_booking_requests/{requestId} {
+      allow read, write: if false;
     }
 
   }

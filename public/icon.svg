@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="50%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  
+  <!-- Rounded App Icon Background -->
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)"/>
+  
+  <!-- Outer Ring Accent -->
+  <circle cx="256" cy="256" r="210" fill="none" stroke="url(#goldGrad)" stroke-width="4" stroke-opacity="0.3"/>
+  
+  <!-- Hair Salon / Barber Scissors Icon -->
+  <g transform="translate(256, 256) scale(1.1) translate(-256, -256)">
+    <!-- Blade 1 -->
+    <path d="M160 380 C130 380 110 355 110 325 C110 295 130 270 160 270 C185 270 205 285 215 305 L280 230 L230 180 C210 160 180 160 160 180 C140 200 140 230 160 250" 
+          fill="none" stroke="url(#goldGrad)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+    
+    <!-- Blade 2 crossing -->
+    <path d="M352 380 C382 380 402 355 402 325 C402 295 382 270 352 270 C327 270 307 285 297 305 L232 230 L370 92 C378 84 392 84 400 92 C408 100 408 114 400 122 L290 232" 
+          fill="none" stroke="url(#goldGrad)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+          
+    <path d="M222 242 L112 132 C104 124 104 110 112 102 C120 94 134 94 142 102 L270 230" 
+          fill="none" stroke="url(#goldGrad)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Pivot Center Bolt -->
+    <circle cx="256" cy="256" r="14" fill="#ffffff"/>
+    <circle cx="256" cy="256" r="8" fill="#d97706"/>
+  </g>
+  
+  <!-- Smart Sparkle badge -->
+  <path d="M380 130 L390 155 L415 165 L390 175 L380 200 L370 175 L345 165 L370 155 Z" fill="#60a5fa"/>
+  <path d="M130 380 L136 395 L151 401 L136 407 L130 422 L124 407 L109 401 L124 395 Z" fill="#fbbf24"/>
+</svg>
