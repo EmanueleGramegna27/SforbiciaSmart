@@ -5,14 +5,15 @@
  * 1. Copia `mobile/ios/PrivacyInfo.xcprivacy` dentro `ios/App/App/PrivacyInfo.xcprivacy`
  * 2. Copia l'icona 1024x1024 RGB senza canale alpha in `ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png`
  * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, versione 1.0 e `ITSAppUsesNonExemptEncryption = false`
- * 4. Crea `ios/App/App/App.entitlements` con Associated Domains (`applinks:sforbiciasmart.app`) e Sign in with Apple
- * 5. Imposta `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION` e `CODE_SIGN_ENTITLEMENTS = App/App.entitlements` in `project.pbxproj` senza usare `agvtool`
+ * 4. Imposta `MARKETING_VERSION = 1.0` e `CURRENT_PROJECT_VERSION` in `project.pbxproj` senza forzare entitlements extra non presenti nel Provisioning Profile base
+ * 5. Configura `ios/App/Podfile` con `CODE_SIGNING_ALLOWED = 'NO'` sui target dei Pods per evitare errori `status code 65` durante `xcodebuild archive`
  */
 import fs from "fs";
 import path from "path";
 
 const rootDir = process.cwd();
 const iosAppDir = path.join(rootDir, "ios", "App", "App");
+const podfilePath = path.join(rootDir, "ios", "App", "Podfile");
 const pbxprojPath = path.join(rootDir, "ios", "App", "App.xcodeproj", "project.pbxproj");
 const buildNumber = String(process.env.BUILD_NUMBER || "1").trim();
 
@@ -74,38 +75,31 @@ if (fs.existsSync(infoPlistPath)) {
   console.log("[prepare-ios] Aggiornato ios/App/App/Info.plist con permessi Camera/Microfono/Galleria e Encryption");
 }
 
-// 4. Crea App.entitlements con Universal Links e Sign in with Apple
-const entitlementsPath = path.join(iosAppDir, "App.entitlements");
-const entitlementsXml = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-\t<key>com.apple.developer.applesignin</key>
-\t<array>
-\t\t<string>Default</string>
-\t</array>
-\t<key>com.apple.developer.associated-domains</key>
-\t<array>
-\t\t<string>applinks:sforbiciasmart.app</string>
-\t\t<string>webcredentials:sforbiciasmart.app</string>
-\t</array>
-</dict>
-</plist>
-`;
-fs.writeFileSync(entitlementsPath, entitlementsXml, "utf8");
-console.log("[prepare-ios] Creato ios/App/App/App.entitlements");
-
-// 5. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e CODE_SIGN_ENTITLEMENTS in project.pbxproj
+// 4. Aggiorna MARKETING_VERSION e CURRENT_PROJECT_VERSION in project.pbxproj
 if (fs.existsSync(pbxprojPath)) {
   let pbx = fs.readFileSync(pbxprojPath, "utf8");
   pbx = pbx.replace(/MARKETING_VERSION = [^;]+;/g, "MARKETING_VERSION = 1.0;");
   pbx = pbx.replace(/CURRENT_PROJECT_VERSION = [^;]+;/g, `CURRENT_PROJECT_VERSION = ${buildNumber};`);
-  if (!pbx.includes("CODE_SIGN_ENTITLEMENTS")) {
-    pbx = pbx.replace(
-      /INFOPLIST_FILE = App\/Info\.plist;/g,
-      "INFOPLIST_FILE = App/Info.plist;\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/App.entitlements;"
-    );
-  }
   fs.writeFileSync(pbxprojPath, pbx, "utf8");
   console.log(`[prepare-ios] Aggiornato project.pbxproj (MARKETING_VERSION=1.0, CURRENT_PROJECT_VERSION=${buildNumber})`);
+}
+
+// 5. Disabilita Code Signing sui target secondari di CocoaPods nel Podfile
+if (fs.existsSync(podfilePath)) {
+  let podfile = fs.readFileSync(podfilePath, "utf8");
+  if (!podfile.includes("CODE_SIGNING_ALLOWED")) {
+    const podSigningSnippet = `  assertDeploymentTarget(installer)
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+      config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+      config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
+    end
+  end`;
+    if (podfile.includes("assertDeploymentTarget(installer)")) {
+      podfile = podfile.replace("assertDeploymentTarget(installer)", podSigningSnippet);
+    }
+    fs.writeFileSync(podfilePath, podfile, "utf8");
+    console.log("[prepare-ios] Aggiornato ios/App/Podfile con CODE_SIGNING_ALLOWED=NO per i target CocoaPods");
+  }
 }

@@ -44,14 +44,16 @@ workflows:
           xcode-project use-profiles --project "$XCODE_PROJECT"
       - name: Creazione pacchetto .ipa firmato per App Store Connect
         script: |
-          if [ -d "$XCODE_WORKSPACE" ]; then
-            xcode-project build-ipa \
-              --workspace "$XCODE_WORKSPACE" \
-              --scheme "$XCODE_SCHEME"
-          else
-            xcode-project build-ipa \
-              --project "$XCODE_PROJECT" \
-              --scheme "$XCODE_SCHEME"
+          set +e
+          xcode-project build-ipa \
+            --workspace "$XCODE_WORKSPACE" \
+            --scheme "$XCODE_SCHEME"
+          BUILD_EXIT_CODE=$?
+          if [ $BUILD_EXIT_CODE -ne 0 ]; then
+            echo "=== DETTAGLIO ERRORE XCODEBUILD ==="
+            grep -iE "error:|provisioning|entitlement|signing|requires" /tmp/xcodebuild_logs/*.log || true
+            tail -n 80 /tmp/xcodebuild_logs/*.log || true
+            exit $BUILD_EXIT_CODE
           fi
     artifacts:
       - build/ios/ipa/*.ipa
