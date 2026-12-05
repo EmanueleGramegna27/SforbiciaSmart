@@ -1,14 +1,5 @@
 # Configurazione Cloud Mac gratuita (Codemagic) per compilare e inviare SforbiciaSmart iOS 1.0
 # direttamente ad App Store Connect / TestFlight senza possedere un Mac fisico.
-#
-# Requisiti su Codemagic (https://codemagic.io):
-# 1. Collega il repository GitHub di SforbiciaSmart.
-# 2. In "Teams / Integrations -> Developer Portal (App Store Connect)" inserisci:
-#    - Key name: Codemagic Build
-#    - Issuer ID: (il tuo Issuer ID da App Store Connect -> Utenti e accessi -> Integrazioni)
-#    - Key ID: (il tuo Key ID da App Store Connect)
-#    - API key (.p8): carica il file .p8 scaricato da App Store Connect
-# 3. Avvia il workflow "ios-appstore-release".
 
 workflows:
   ios-appstore-release:
@@ -32,29 +23,27 @@ workflows:
       xcode: latest
       cocoapods: default
     scripts:
-      - name: Installazione dipendenze web e Capacitor iOS
+      - name: Installazione dipendenze web e Capacitor 6 iOS
         script: |
           npm install
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/ios
+          npm install --no-save @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/ios@6.2.0
       - name: Build frontend produzione SforbiciaSmart
         script: |
           npm run build
-      - name: Generazione progetto nativo iOS Capacitor
+      - name: Generazione progetto nativo iOS Capacitor e CocoaPods
         script: |
-          if [ ! -d "ios" ]; then
-            npx cap add ios
-          fi
+          rm -rf ios
+          npx cap add ios
           npx cap sync ios
           node mobile/scripts/prepare-ios.mjs
+          if [ -f "ios/App/Podfile" ]; then
+            cd ios/App && pod install && cd ../..
+          fi
       - name: Configurazione firma automatica Apple (Team ID 2S83KX4XC4)
         script: |
-          xcode-project use-profiles
-      - name: Incremento numero build e creazione pacchetto .ipa
+          xcode-project use-profiles --project "$XCODE_PROJECT"
+      - name: Creazione pacchetto .ipa firmato per App Store Connect
         script: |
-          cd ios/App
-          agvtool new-marketing-version 1.0
-          agvtool new-version -all ${BUILD_NUMBER:-1}
-          cd ../..
           if [ -d "$XCODE_WORKSPACE" ]; then
             xcode-project build-ipa \
               --workspace "$XCODE_WORKSPACE" \

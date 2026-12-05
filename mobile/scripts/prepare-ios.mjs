@@ -4,14 +4,17 @@
  * Cosa fa automaticamente dopo `npx cap add ios`:
  * 1. Copia `mobile/ios/PrivacyInfo.xcprivacy` dentro `ios/App/App/PrivacyInfo.xcprivacy`
  * 2. Copia l'icona 1024x1024 RGB senza canale alpha in `ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png`
- * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono e `ITSAppUsesNonExemptEncryption = false`
+ * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, versione 1.0 e `ITSAppUsesNonExemptEncryption = false`
  * 4. Crea `ios/App/App/App.entitlements` con Associated Domains (`applinks:sforbiciasmart.app`) e Sign in with Apple
+ * 5. Imposta `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION` e `CODE_SIGN_ENTITLEMENTS = App/App.entitlements` in `project.pbxproj` senza usare `agvtool`
  */
 import fs from "fs";
 import path from "path";
 
 const rootDir = process.cwd();
 const iosAppDir = path.join(rootDir, "ios", "App", "App");
+const pbxprojPath = path.join(rootDir, "ios", "App", "App.xcodeproj", "project.pbxproj");
+const buildNumber = String(process.env.BUILD_NUMBER || "1").trim();
 
 if (!fs.existsSync(iosAppDir)) {
   console.error("[prepare-ios] Cartella ios/App/App non trovata. Esegui prima: npx cap add ios");
@@ -91,3 +94,18 @@ const entitlementsXml = `<?xml version="1.0" encoding="UTF-8"?>
 `;
 fs.writeFileSync(entitlementsPath, entitlementsXml, "utf8");
 console.log("[prepare-ios] Creato ios/App/App/App.entitlements");
+
+// 5. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e CODE_SIGN_ENTITLEMENTS in project.pbxproj
+if (fs.existsSync(pbxprojPath)) {
+  let pbx = fs.readFileSync(pbxprojPath, "utf8");
+  pbx = pbx.replace(/MARKETING_VERSION = [^;]+;/g, "MARKETING_VERSION = 1.0;");
+  pbx = pbx.replace(/CURRENT_PROJECT_VERSION = [^;]+;/g, `CURRENT_PROJECT_VERSION = ${buildNumber};`);
+  if (!pbx.includes("CODE_SIGN_ENTITLEMENTS")) {
+    pbx = pbx.replace(
+      /INFOPLIST_FILE = App\/Info\.plist;/g,
+      "INFOPLIST_FILE = App/Info.plist;\n\t\t\t\tCODE_SIGN_ENTITLEMENTS = App/App.entitlements;"
+    );
+  }
+  fs.writeFileSync(pbxprojPath, pbx, "utf8");
+  console.log(`[prepare-ios] Aggiornato project.pbxproj (MARKETING_VERSION=1.0, CURRENT_PROJECT_VERSION=${buildNumber})`);
+}
