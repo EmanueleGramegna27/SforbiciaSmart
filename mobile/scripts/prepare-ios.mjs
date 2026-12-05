@@ -2,11 +2,11 @@
  * Script automatico di preparazione iOS (eseguito su Mac cloud Codemagic / GitHub Actions o Mac locale).
  *
  * Cosa fa automaticamente dopo `npx cap add ios`:
- * 1. Copia `mobile/ios/PrivacyInfo.xcprivacy` dentro `ios/App/App/PrivacyInfo.xcprivacy`
+ * 1. Copia `mobile/ios/PrivacyInfo.xcprivacy` dentro `ios/App/App/PrivacyInfo.xcprivacy` e `ios/App/App/public/PrivacyInfo.xcprivacy`
  * 2. Copia l'icona 1024x1024 RGB senza canale alpha in `ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png`
  * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, versione 1.0 e `ITSAppUsesNonExemptEncryption = false`
- * 4. Imposta `MARKETING_VERSION = 1.0` e `CURRENT_PROJECT_VERSION` in `project.pbxproj` senza forzare entitlements extra non presenti nel Provisioning Profile base
- * 5. Configura `ios/App/Podfile` con `CODE_SIGNING_ALLOWED = 'NO'` sui target dei Pods per evitare errori `status code 65` durante `xcodebuild archive`
+ * 4. Imposta `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION` e `IPHONEOS_DEPLOYMENT_TARGET = 15.0` in `project.pbxproj`
+ * 5. Aggiorna `ios/App/Podfile` a `platform :ios, '15.0'` e imposta `IPHONEOS_DEPLOYMENT_TARGET = '15.0'` + `CODE_SIGNING_ALLOWED = 'NO'` su tutti i target CocoaPods
  */
 import fs from "fs";
 import path from "path";
@@ -15,7 +15,9 @@ const rootDir = process.cwd();
 const iosAppDir = path.join(rootDir, "ios", "App", "App");
 const podfilePath = path.join(rootDir, "ios", "App", "Podfile");
 const pbxprojPath = path.join(rootDir, "ios", "App", "App.xcodeproj", "project.pbxproj");
-const buildNumber = String(process.env.BUILD_NUMBER || "1").trim();
+const buildNumber = String(
+  process.env.PROJECT_BUILD_NUMBER || process.env.BUILD_NUMBER || "1"
+).trim();
 
 if (!fs.existsSync(iosAppDir)) {
   console.error("[prepare-ios] Cartella ios/App/App non trovata. Esegui prima: npx cap add ios");
@@ -25,8 +27,12 @@ if (!fs.existsSync(iosAppDir)) {
 // 1. Copia PrivacyInfo.xcprivacy
 const privacySrc = path.join(rootDir, "mobile", "ios", "PrivacyInfo.xcprivacy");
 const privacyDest = path.join(iosAppDir, "PrivacyInfo.xcprivacy");
+const privacyPublicDest = path.join(iosAppDir, "public", "PrivacyInfo.xcprivacy");
 if (fs.existsSync(privacySrc)) {
   fs.copyFileSync(privacySrc, privacyDest);
+  if (fs.existsSync(path.join(iosAppDir, "public"))) {
+    fs.copyFileSync(privacySrc, privacyPublicDest);
+  }
   console.log("[prepare-ios] Copiato PrivacyInfo.xcprivacy -> ios/App/App/PrivacyInfo.xcprivacy");
 }
 
@@ -75,22 +81,32 @@ if (fs.existsSync(infoPlistPath)) {
   console.log("[prepare-ios] Aggiornato ios/App/App/Info.plist con permessi Camera/Microfono/Galleria e Encryption");
 }
 
-// 4. Aggiorna MARKETING_VERSION e CURRENT_PROJECT_VERSION in project.pbxproj
+// 4. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e IPHONEOS_DEPLOYMENT_TARGET = 15.0 in project.pbxproj
 if (fs.existsSync(pbxprojPath)) {
   let pbx = fs.readFileSync(pbxprojPath, "utf8");
   pbx = pbx.replace(/MARKETING_VERSION = [^;]+;/g, "MARKETING_VERSION = 1.0;");
   pbx = pbx.replace(/CURRENT_PROJECT_VERSION = [^;]+;/g, `CURRENT_PROJECT_VERSION = ${buildNumber};`);
+  pbx = pbx.replace(/IPHONEOS_DEPLOYMENT_TARGET = [^;]+;/g, "IPHONEOS_DEPLOYMENT_TARGET = 15.0;");
   fs.writeFileSync(pbxprojPath, pbx, "utf8");
-  console.log(`[prepare-ios] Aggiornato project.pbxproj (MARKETING_VERSION=1.0, CURRENT_PROJECT_VERSION=${buildNumber})`);
+  console.log(
+    `[prepare-ios] Aggiornato project.pbxproj (MARKETING_VERSION=1.0, CURRENT_PROJECT_VERSION=${buildNumber}, IPHONEOS_DEPLOYMENT_TARGET=15.0)`
+  );
 }
 
-// 5. Disabilita Code Signing sui target secondari di CocoaPods nel Podfile
+// 5. Aggiorna Podfile a iOS 15.0 e disabilita Code Signing sui target secondari di CocoaPods
 if (fs.existsSync(podfilePath)) {
   let podfile = fs.readFileSync(podfilePath, "utf8");
+  podfile = podfile.replace(/13\.0/g, "15.0");
+  podfile = podfile.replace(/14\.0/g, "15.0");
+
   if (!podfile.includes("CODE_SIGNING_ALLOWED")) {
     const podSigningSnippet = `  assertDeploymentTarget(installer)
+  installer.pods_project.build_configurations.each do |config|
+    config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+  end
   installer.pods_project.targets.each do |target|
     target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
       config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
       config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
       config.build_settings['EXPANDED_CODE_SIGN_IDENTITY'] = ''
@@ -100,6 +116,8 @@ if (fs.existsSync(podfilePath)) {
       podfile = podfile.replace("assertDeploymentTarget(installer)", podSigningSnippet);
     }
     fs.writeFileSync(podfilePath, podfile, "utf8");
-    console.log("[prepare-ios] Aggiornato ios/App/Podfile con CODE_SIGNING_ALLOWED=NO per i target CocoaPods");
+    console.log(
+      "[prepare-ios] Aggiornato ios/App/Podfile con IPHONEOS_DEPLOYMENT_TARGET=15.0 e CODE_SIGNING_ALLOWED=NO"
+    );
   }
 }
