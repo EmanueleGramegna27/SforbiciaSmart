@@ -66,13 +66,13 @@ html, body, #root {
   scrollbar-color: rgba(0, 0, 0, 0.08) transparent;
 }
 
-/* Safe-area padding utilities for iOS Notch / Dynamic Island & Home Indicator in native containers */
+/* Safe-area padding utilities: native iOS WKWebView (contentInset: automatic) already insets below status bar */
 .pt-safe {
-  padding-top: env(safe-area-inset-top, 0px);
+  padding-top: 0px;
 }
 
 .pb-safe {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: 0px;
 }
 
 
