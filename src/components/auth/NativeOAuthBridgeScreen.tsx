@@ -6,8 +6,10 @@ import {
   browserPopupRedirectResolver,
   getAdditionalUserInfo,
   signInWithPopup,
+  updateProfile,
 } from "firebase/auth";
-import { auth } from "../../lib/firebase";
+import { doc, getDoc, setDoc } from "firebase/firestore";
+import { auth, db } from "../../lib/firebase";
 import { authFetch } from "../../lib/api";
 import { isUserCancelledAuthError } from "../../lib/socialAuth";
 import { CheckCircle2, Loader2, Scissors, ShieldCheck, AlertCircle } from "lucide-react";
@@ -90,6 +92,69 @@ export default function NativeOAuthBridgeScreen({
     const emailHint = (cred.user.email || "").toLowerCase();
     const isNewUser = Boolean(addInfo?.isNewUser);
 
+    if (!cred.user.displayName && displayNameHint) {
+      try {
+        await updateProfile(cred.user, { displayName: displayNameHint });
+      } catch {
+        // Non-blocking
+      }
+    }
+
+    // Ensure initial Firestore profile docs exist right here on https://sforbiciasmart.app
+    // so when the native app hydrates the session, the user's owner profile is already ready.
+    try {
+      const uid = cred.user.uid;
+      const userDocRef = doc(db, "users", uid);
+      const userSnap = await getDoc(userDocRef);
+      if (!userSnap.exists()) {
+        const nowIso = new Date().toISOString();
+        const trialEndsAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
+        const resolvedName = (cred.user.displayName || displayNameHint || "Titolare").trim();
+        await Promise.all([
+          setDoc(userDocRef, {
+            id: uid,
+            uid,
+            email: emailHint,
+            name: resolvedName,
+            role: "owner",
+            ownerId: uid,
+            authProvider: provider,
+            subscriptionStatus: "trialing",
+            trialEndsAt,
+            privacyAcceptedAt: nowIso,
+            termsAcceptedAt: nowIso,
+            dpaAcceptedAt: nowIso,
+            policyVersion: "2026.1",
+            createdAt: nowIso,
+          }),
+          setDoc(doc(db, "team", uid), {
+            id: uid,
+            ownerId: uid,
+            name: resolvedName,
+            role: "Titolare",
+            email: emailHint,
+            phone: "",
+            status: "active",
+            avatar: `https://ui-avatars.com/api/?name=${encodeURIComponent(
+              resolvedName
+            )}&background=0D8ABC&color=fff`,
+          }),
+          setDoc(
+            doc(db, "business_settings", uid),
+            {
+              ownerId: uid,
+              businessName: `Salone di ${resolvedName}`,
+              businessCategory: "hair_salon",
+              primaryColor: "#1a3a8f",
+            },
+            { merge: true }
+          ),
+        ]);
+      }
+    } catch (profileErr) {
+      console.warn("[NativeOAuthBridge] Non-blocking Firestore profile check:", profileErr);
+    }
+
     const oauthCred =
       provider === "apple"
         ? OAuthProvider.credentialFromResult(cred)
@@ -129,9 +194,10 @@ export default function NativeOAuthBridgeScreen({
         ...payload,
       })
     );
+    // Include payload in BOTH query string and hash so iOS UIOpenURLContext never strips it
     const callbackUrl = `sforbiciasmart://oauth-callback?session_id=${encodeURIComponent(
       sessionId
-    )}&status=completed#payload=${encodedPayload}`;
+    )}&status=completed&payload=${encodedPayload}#payload=${encodedPayload}`;
 
     setDeepLinkUrl(callbackUrl);
     setStatus("completed");
@@ -143,7 +209,7 @@ export default function NativeOAuthBridgeScreen({
       } catch {
         // Ignore if custom scheme is handled by polling
       }
-    }, 120);
+    }, 300);
   };
 
   const handleStartOAuth = async (isAutoStart = false) => {

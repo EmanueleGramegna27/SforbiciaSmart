@@ -27,13 +27,27 @@ export { firebaseConfig };
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
 
-// Avoid indexedDBLocalPersistence on iOS WKWebView (capacitor://localhost) where IndexedDB hangs indefinitely,
-// while providing browserPopupRedirectResolver so signInWithPopup / OAuth flows never throw auth/argument-error
+// Avoid indexedDBLocalPersistence on iOS WKWebView (capacitor://localhost) where IndexedDB hangs indefinitely.
+// IMPORTANT: Do NOT pass browserPopupRedirectResolver to initializeAuth on Capacitor native origins (capacitor://localhost):
+// on iOS, browserPopupRedirectResolver has _shouldInitProactively = true, which pushes loadGapi + _openIframe tasks
+// onto auth.queue with 15-60s network timeouts and blocks signInWithCredential / _updateCurrentUser.
+const isCapacitorNativeOrigin = (() => {
+  if (typeof window === "undefined") return false;
+  const proto = window.location.protocol;
+  const cap = (window as any).Capacitor;
+  return (
+    proto === "capacitor:" ||
+    proto === "ionic:" ||
+    proto === "file:" ||
+    Boolean(cap?.isNativePlatform?.())
+  );
+})();
+
 let authInstance: Auth;
 try {
   authInstance = initializeAuth(app, {
     persistence: [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence],
-    popupRedirectResolver: browserPopupRedirectResolver,
+    ...(isCapacitorNativeOrigin ? {} : { popupRedirectResolver: browserPopupRedirectResolver }),
   });
 } catch {
   authInstance = getAuth(app);

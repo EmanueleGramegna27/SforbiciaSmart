@@ -249,11 +249,12 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
 
     func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
         self.activeSafariVC = nil
-        DispatchQueue.main.async { [weak self] in
-            self?.currentWebView()?.evaluateJavaScript(
-                "window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-cancelled'));",
-                completionHandler: nil
-            )
+        let js = "window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-cancelled'));"
+        let delays: [Double] = [0.0, 0.25, 0.6]
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.currentWebView()?.evaluateJavaScript(js, completionHandler: nil)
+            }
         }
     }
 
@@ -268,8 +269,13 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
                 let raw = url.absoluteString
                     .replacingOccurrences(of: "\\\\", with: "\\\\\\\\")
                     .replacingOccurrences(of: "'", with: "\\\\'")
-                let js = "window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-callback', { detail: { url: '\\(raw)' } }));"
-                self.currentWebView()?.evaluateJavaScript(js, completionHandler: nil)
+                let js = "window.__sforbiciaLastOAuthCallbackUrl = '\\(raw)'; window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-callback', { detail: { url: '\\(raw)' } }));"
+                let delays: [Double] = [0.0, 0.25, 0.6]
+                for delay in delays {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        self?.currentWebView()?.evaluateJavaScript(js, completionHandler: nil)
+                    }
+                }
             }
         }
     }

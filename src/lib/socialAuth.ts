@@ -290,12 +290,68 @@ async function hydrateFirebaseAuthFromBridgePayload(
   payload: NativeOAuthBridgePayload,
   provider: "apple" | "google"
 ): Promise<SocialSignInResult & { authorizationCode?: string }> {
-  // 1. Try direct signInWithCredential if an OAuthCredential JSON can be replayed
+  // 1. Always write the authenticated Firebase User JSON directly into localStorage first
+  // so that even if signInWithCredential cannot replay a single-use Apple nonce,
+  // Firebase Auth immediately sees the persisted session on capacitor://localhost.
+  if (payload.userJson && typeof payload.userJson === "object" && payload.userJson.uid) {
+    const apiKey = auth.config.apiKey;
+    const appName = auth.name || "[DEFAULT]";
+    const storageKey = `firebase:authUser:${apiKey}:${appName}`;
+    const normalizedUserJson = {
+      ...payload.userJson,
+      apiKey,
+      appName,
+    };
+    const serialized = JSON.stringify(normalizedUserJson);
+    window.localStorage.setItem(storageKey, serialized);
+    window.localStorage.setItem("sm_has_session", "1");
+
+    const authAny = auth as any;
+    try {
+      const persistenceObj =
+        authAny.persistenceManager?.persistence || authAny.assertedPersistence;
+      if (persistenceObj?.localCache && typeof persistenceObj.localCache === "object") {
+        persistenceObj.localCache[storageKey] = normalizedUserJson;
+      }
+    } catch {
+      // Ignore internal cache sync
+    }
+
+    try {
+      if (typeof authAny._onStorageEvent === "function") {
+        await authAny._onStorageEvent();
+      }
+    } catch (storageErr) {
+      console.warn("[NativeOAuthBridge] _onStorageEvent warning:", storageErr);
+    }
+
+    if (auth.currentUser) {
+      const activeUser = auth.currentUser;
+      const syntheticCred: UserCredential = {
+        user: activeUser,
+        providerId: provider === "apple" ? "apple.com" : "google.com",
+        operationType: "signIn",
+      };
+      return {
+        credential: syntheticCred,
+        provider,
+        displayNameHint:
+          payload.displayNameHint ||
+          deriveFriendlyName(activeUser.displayName, null, activeUser.email),
+        emailHint: (payload.emailHint || activeUser.email || "").toLowerCase(),
+        isNewUser: Boolean(payload.isNewUser),
+        authorizationCode: payload.authorizationCode,
+      };
+    }
+  }
+
+  // 2. Fallback: try signInWithCredential if an OAuthCredential JSON can be replayed (e.g. Google idToken)
   if (payload.credentialJson && typeof payload.credentialJson === "object") {
     try {
       const restoredCred = OAuthCredential.fromJSON(payload.credentialJson);
       if (restoredCred) {
         const cred = await signInWithCredential(auth, restoredCred);
+        window.localStorage.setItem("sm_has_session", "1");
         const addInfo = getAdditionalUserInfo(cred);
         const displayNameHint =
           payload.displayNameHint ||
@@ -315,64 +371,21 @@ async function hydrateFirebaseAuthFromBridgePayload(
       }
     } catch (credErr) {
       console.info(
-        "[NativeOAuthBridge] signInWithCredential non rigiocabile (es. nonce monouso Apple), idratazione diretta sessione Firebase:",
+        "[NativeOAuthBridge] signInWithCredential fallback skipped:",
         (credErr as any)?.code || (credErr as any)?.message || credErr
       );
     }
   }
 
-  // 2. Hydrate Firebase Auth directly from the authenticated User JSON issued on https://sforbiciasmart.app
-  if (!payload.userJson || typeof payload.userJson !== "object" || !payload.userJson.uid) {
-    throw new Error("Sessione autenticata non ricevuta dal server. Riprova.");
+  // 3. If localStorage now holds the authenticated user JSON (`firebase:authUser:...`),
+  // reload the local Capacitor webview (`capacitor://localhost` loads from local bundle in <100ms)
+  // so `initializeAuth` boots cleanly with the persisted user from `browserLocalPersistence`.
+  if (payload.userJson && typeof payload.userJson === "object" && payload.userJson.uid) {
+    window.location.reload();
+    return new Promise(() => {});
   }
 
-  const apiKey = auth.config.apiKey;
-  const appName = auth.name || "[DEFAULT]";
-  const storageKey = `firebase:authUser:${apiKey}:${appName}`;
-  const normalizedUserJson = {
-    ...payload.userJson,
-    apiKey,
-    appName,
-  };
-
-  window.localStorage.setItem(storageKey, JSON.stringify(normalizedUserJson));
-  window.localStorage.setItem("sm_has_session", "1");
-
-  const authAny = auth as any;
-  if (typeof authAny._onStorageEvent === "function") {
-    await authAny._onStorageEvent();
-  } else if (
-    authAny.assertedPersistence &&
-    typeof authAny.assertedPersistence.getCurrentUser === "function" &&
-    typeof authAny._updateCurrentUser === "function"
-  ) {
-    const restoredUser = await authAny.assertedPersistence.getCurrentUser();
-    if (restoredUser) {
-      await authAny._updateCurrentUser(restoredUser, true);
-    }
-  }
-
-  const activeUser = auth.currentUser;
-  if (!activeUser) {
-    throw new Error("Impossibile attivare la sessione sul dispositivo. Riprova.");
-  }
-
-  const syntheticCred: UserCredential = {
-    user: activeUser,
-    providerId: provider === "apple" ? "apple.com" : "google.com",
-    operationType: "signIn",
-  };
-
-  return {
-    credential: syntheticCred,
-    provider,
-    displayNameHint:
-      payload.displayNameHint ||
-      deriveFriendlyName(activeUser.displayName, null, activeUser.email),
-    emailHint: (payload.emailHint || activeUser.email || "").toLowerCase(),
-    isNewUser: Boolean(payload.isNewUser),
-    authorizationCode: payload.authorizationCode,
-  };
+  throw new Error("Impossibile attivare la sessione sul dispositivo. Riprova.");
 }
 
 /**
@@ -395,6 +408,8 @@ async function signInViaNativeOAuthBridge(
     let settled = false;
     let pollTimer: number | null = null;
     let timeoutTimer: number | null = null;
+    let resumeTimer: number | null = null;
+    const openedAt = Date.now();
 
     const cleanup = () => {
       if (pollTimer !== null) {
@@ -405,8 +420,14 @@ async function signInViaNativeOAuthBridge(
         window.clearTimeout(timeoutTimer);
         timeoutTimer = null;
       }
+      if (resumeTimer !== null) {
+        window.clearTimeout(resumeTimer);
+        resumeTimer = null;
+      }
       window.removeEventListener("sforbicia-native-oauth-callback", onDeepLinkCallback as EventListener);
       window.removeEventListener("sforbicia-native-oauth-cancelled", onSheetCancelled as EventListener);
+      window.removeEventListener("focus", onAppResumed);
+      document.removeEventListener("visibilitychange", onVisibilityChanged);
     };
 
     const failCancelled = () => {
@@ -428,26 +449,33 @@ async function signInViaNativeOAuthBridge(
     };
 
     const onSheetCancelled = () => {
-      failCancelled();
+      // Wait 450ms in case a deep-link completion event arrives right as the sheet closes
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer);
+      resumeTimer = window.setTimeout(async () => {
+        if (settled) return;
+        await pollOnce();
+        if (!settled) {
+          failCancelled();
+        }
+      }, 450);
     };
 
-    const onDeepLinkCallback = (event: Event) => {
-      const customEv = event as CustomEvent<{ url?: string }>;
-      const rawUrl = customEv?.detail?.url || "";
-      if (!rawUrl) return;
+    const parseAndHandleCallbackUrl = (rawUrl: string) => {
+      if (!rawUrl || settled) return;
       try {
-        const parsed = new URL(rawUrl);
-        const cbSessionId = parsed.searchParams.get("session_id");
-        if (cbSessionId && cbSessionId !== sessionId) return;
-        const status = parsed.searchParams.get("status");
-        if (status === "cancelled") {
+        const sessionMatch = /[?#&]session_id=([^&#]+)/.exec(rawUrl);
+        if (sessionMatch?.[1]) {
+          const cbSessionId = decodeURIComponent(sessionMatch[1]);
+          if (cbSessionId && cbSessionId !== sessionId) return;
+        }
+        const statusMatch = /[?#&]status=([^&#]+)/.exec(rawUrl);
+        if (statusMatch?.[1] === "cancelled") {
           failCancelled();
           return;
         }
-        const hash = parsed.hash || "";
-        const payloadMatch = /payload=([^&]+)/.exec(hash);
+        const payloadMatch = /[?#&]payload=([^&#]+)/.exec(rawUrl);
         if (payloadMatch?.[1]) {
-          const decoded = decodeBase64UrlJson(payloadMatch[1]);
+          const decoded = decodeBase64UrlJson(decodeURIComponent(payloadMatch[1]));
           if (decoded && decoded.status === "completed" && decoded.userJson) {
             completeWithPayload({
               provider,
@@ -465,11 +493,20 @@ async function signInViaNativeOAuthBridge(
       }
     };
 
-    window.addEventListener("sforbicia-native-oauth-callback", onDeepLinkCallback as EventListener);
-    window.addEventListener("sforbicia-native-oauth-cancelled", onSheetCancelled as EventListener);
+    const onDeepLinkCallback = (event: Event) => {
+      const customEv = event as CustomEvent<{ url?: string }>;
+      const rawUrl = customEv?.detail?.url || (window as any).__sforbiciaLastOAuthCallbackUrl || "";
+      parseAndHandleCallbackUrl(rawUrl);
+    };
 
     const pollOnce = async () => {
       if (settled) return;
+      const pendingGlobalUrl = (window as any).__sforbiciaLastOAuthCallbackUrl;
+      if (typeof pendingGlobalUrl === "string" && pendingGlobalUrl.includes(sessionId)) {
+        (window as any).__sforbiciaLastOAuthCallbackUrl = "";
+        parseAndHandleCallbackUrl(pendingGlobalUrl);
+        if (settled) return;
+      }
       try {
         const pollUrl = resolveApiUrl(
           `/api/auth/native-oauth/poll?session_id=${encodeURIComponent(sessionId)}`
@@ -501,7 +538,23 @@ async function signInViaNativeOAuthBridge(
       }
     };
 
-    pollTimer = window.setInterval(pollOnce, 1200);
+    const onAppResumed = () => {
+      if (settled || Date.now() - openedAt < 1200) return;
+      pollOnce();
+    };
+
+    const onVisibilityChanged = () => {
+      if (document.visibilityState === "visible") {
+        onAppResumed();
+      }
+    };
+
+    window.addEventListener("sforbicia-native-oauth-callback", onDeepLinkCallback as EventListener);
+    window.addEventListener("sforbicia-native-oauth-cancelled", onSheetCancelled as EventListener);
+    window.addEventListener("focus", onAppResumed);
+    document.addEventListener("visibilitychange", onVisibilityChanged);
+
+    pollTimer = window.setInterval(pollOnce, 1000);
 
     // Safety timeout (2 minutes) so the button never stays permanently in Elaborazione...
     timeoutTimer = window.setTimeout(() => {
