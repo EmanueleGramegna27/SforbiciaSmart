@@ -427,6 +427,125 @@ app.use(express.json({
   }
 }));
 
+// ==========================================
+// NATIVE iOS / ANDROID OAUTH BRIDGE SESSIONS
+// ==========================================
+interface NativeOAuthSessionRecord {
+  status: "pending" | "completed" | "cancelled";
+  provider?: "apple" | "google";
+  userJson?: Record<string, any> | null;
+  credentialJson?: Record<string, any> | null;
+  displayNameHint?: string;
+  emailHint?: string;
+  isNewUser?: boolean;
+  authorizationCode?: string;
+  createdAt: number;
+}
+
+const nativeOAuthSessions = new Map<string, NativeOAuthSessionRecord>();
+const NATIVE_OAUTH_SESSION_TTL_MS = 5 * 60 * 1000;
+
+function pruneNativeOAuthSessions() {
+  const now = Date.now();
+  for (const [key, val] of nativeOAuthSessions.entries()) {
+    if (now - val.createdAt > NATIVE_OAUTH_SESSION_TTL_MS) {
+      nativeOAuthSessions.delete(key);
+    }
+  }
+}
+
+function isValidNativeOAuthSessionId(id: unknown): id is string {
+  return typeof id === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(id);
+}
+
+app.post("/api/auth/native-oauth/complete", requireAuth, async (req: AuthenticatedRequest, res) => {
+  try {
+    pruneNativeOAuthSessions();
+    const {
+      sessionId,
+      provider,
+      userJson,
+      credentialJson,
+      displayNameHint,
+      emailHint,
+      isNewUser,
+      authorizationCode,
+    } = req.body || {};
+
+    if (!isValidNativeOAuthSessionId(sessionId)) {
+      return res.status(400).json({ success: false, error: "ID sessione OAuth non valido." });
+    }
+    if (provider !== "apple" && provider !== "google") {
+      return res.status(400).json({ success: false, error: "Provider OAuth non supportato." });
+    }
+    if (!userJson || typeof userJson !== "object" || userJson.uid !== req.authUser?.uid) {
+      return res.status(403).json({ success: false, error: "Identità sessione OAuth non corrispondente." });
+    }
+
+    nativeOAuthSessions.set(sessionId, {
+      status: "completed",
+      provider,
+      userJson,
+      credentialJson: credentialJson && typeof credentialJson === "object" ? credentialJson : null,
+      displayNameHint: typeof displayNameHint === "string" ? displayNameHint.slice(0, 120) : "",
+      emailHint: typeof emailHint === "string" ? emailHint.slice(0, 180) : "",
+      isNewUser: Boolean(isNewUser),
+      authorizationCode: typeof authorizationCode === "string" ? authorizationCode.slice(0, 512) : undefined,
+      createdAt: Date.now(),
+    });
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    console.error("[Native OAuth Complete] Error:", err);
+    return res.status(500).json({ success: false, error: "Errore salvataggio sessione OAuth." });
+  }
+});
+
+app.post("/api/auth/native-oauth/cancel", (req, res) => {
+  pruneNativeOAuthSessions();
+  const { sessionId } = req.body || {};
+  if (!isValidNativeOAuthSessionId(sessionId)) {
+    return res.status(400).json({ success: false, error: "ID sessione OAuth non valido." });
+  }
+  nativeOAuthSessions.set(sessionId, {
+    status: "cancelled",
+    createdAt: Date.now(),
+  });
+  return res.json({ success: true });
+});
+
+app.get("/api/auth/native-oauth/poll", (req, res) => {
+  pruneNativeOAuthSessions();
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  const sessionId = String(req.query.session_id || "").trim();
+  if (!isValidNativeOAuthSessionId(sessionId)) {
+    return res.status(400).json({ status: "invalid", error: "ID sessione OAuth non valido." });
+  }
+
+  const record = nativeOAuthSessions.get(sessionId);
+  if (!record || record.status === "pending") {
+    return res.json({ status: "pending" });
+  }
+
+  // Delete once consumed so tokens never linger in server memory
+  nativeOAuthSessions.delete(sessionId);
+
+  if (record.status === "cancelled") {
+    return res.json({ status: "cancelled" });
+  }
+
+  return res.json({
+    status: "completed",
+    provider: record.provider,
+    userJson: record.userJson,
+    credentialJson: record.credentialJson,
+    displayNameHint: record.displayNameHint || "",
+    emailHint: record.emailHint || "",
+    isNewUser: Boolean(record.isNewUser),
+    authorizationCode: record.authorizationCode,
+  });
+});
+
 let aiClient: GoogleGenAI | null = null;
 let lastApiKeyUsed = "";
 

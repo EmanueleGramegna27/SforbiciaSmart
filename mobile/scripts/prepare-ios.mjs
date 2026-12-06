@@ -4,8 +4,8 @@
  * Cosa fa automaticamente dopo `npx cap add ios`:
  * 1. Copia `mobile/ios/PrivacyInfo.xcprivacy` dentro `ios/App/App/PrivacyInfo.xcprivacy` e `ios/App/App/public/PrivacyInfo.xcprivacy`
  * 2. Copia l'icona 1024x1024 RGB senza canale alpha in `ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png`
- * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, `ITSAppUsesNonExemptEncryption = false` e `UIApplicationSceneManifest` (richiesto da iOS 27 / Xcode 27+)
- * 4. Aggiorna `ios/App/App/AppDelegate.swift` con il ciclo di vita `UIScene` (`SceneDelegate` + `UIWindowSceneDelegate`) compatibile da iOS 15.0 fino a iOS 27.2+
+ * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, `ITSAppUsesNonExemptEncryption = false`, `CFBundleURLTypes` (`sforbiciasmart://`) e `UIApplicationSceneManifest` (richiesto da iOS 27 / Xcode 27+)
+ * 4. Aggiorna `ios/App/App/AppDelegate.swift` con il ciclo di vita `UIScene` (`SceneDelegate` + `UIWindowSceneDelegate`) + foglio OAuth in-app (`SFSafariViewController` + `WKScriptMessageHandler`) compatibile da iOS 15.0 fino a iOS 27.2+
  * 5. Imposta `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION` e `IPHONEOS_DEPLOYMENT_TARGET = 15.0` in `project.pbxproj`
  * 6. Aggiorna `ios/App/Podfile` a `platform :ios, '15.0'` e imposta `IPHONEOS_DEPLOYMENT_TARGET = '15.0'` + `CODE_SIGNING_ALLOWED = 'NO'` su tutti i target CocoaPods
  */
@@ -46,7 +46,7 @@ if (fs.existsSync(iconSrc) && fs.existsSync(iconSetDir)) {
   console.log("[prepare-ios] Copiata icona App Store 1024x1024 -> AppIcon-512@2x.png");
 }
 
-// 3. Aggiorna Info.plist con i permessi richiesti da Apple, ITSAppUsesNonExemptEncryption e UIApplicationSceneManifest
+// 3. Aggiorna Info.plist con i permessi richiesti da Apple, ITSAppUsesNonExemptEncryption, CFBundleURLTypes e UIApplicationSceneManifest
 const infoPlistPath = path.join(iosAppDir, "Info.plist");
 if (fs.existsSync(infoPlistPath)) {
   let plist = fs.readFileSync(infoPlistPath, "utf8");
@@ -70,6 +70,20 @@ if (fs.existsSync(infoPlistPath)) {
     {
       key: "ITSAppUsesNonExemptEncryption",
       xml: `\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>`,
+    },
+    {
+      key: "CFBundleURLTypes",
+      xml: `\t<key>CFBundleURLTypes</key>
+\t<array>
+\t\t<dict>
+\t\t\t<key>CFBundleURLName</key>
+\t\t\t<string>app.sforbiciasmart.gestionale</string>
+\t\t\t<key>CFBundleURLSchemes</key>
+\t\t\t<array>
+\t\t\t\t<string>sforbiciasmart</string>
+\t\t\t</array>
+\t\t</dict>
+\t</array>`,
     },
     {
       key: "UIApplicationSceneManifest",
@@ -102,15 +116,17 @@ if (fs.existsSync(infoPlistPath)) {
   }
   fs.writeFileSync(infoPlistPath, plist, "utf8");
   console.log(
-    "[prepare-ios] Aggiornato ios/App/App/Info.plist con permessi Camera/Microfono/Galleria, Encryption e UIApplicationSceneManifest"
+    "[prepare-ios] Aggiornato ios/App/App/Info.plist con permessi Camera/Microfono/Galleria, Encryption, CFBundleURLTypes e UIApplicationSceneManifest"
   );
 }
 
-// 4. Aggiorna AppDelegate.swift con UIScene lifecycle (SceneDelegate + UIWindowSceneDelegate) per compatibilità iOS 15.0 -> iOS 27.2+
+// 4. Aggiorna AppDelegate.swift con UIScene lifecycle + SFSafariViewController OAuth bridge per compatibilità iOS 15.0 -> iOS 27.2+
 const appDelegatePath = path.join(iosAppDir, "AppDelegate.swift");
 if (fs.existsSync(appDelegatePath)) {
   const modernAppDelegateSwift = `import UIKit
 import Capacitor
+import SafariServices
+import WebKit
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -132,6 +148,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        SceneDelegate.activeShared?.handleIncomingURL(url)
         return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
     }
 
@@ -141,11 +158,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
 }
 
-class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerDelegate, WKScriptMessageHandler {
 
+    static weak var activeShared: SceneDelegate?
     var window: UIWindow?
+    private weak var activeSafariVC: SFSafariViewController?
+    private var isOAuthHandlerRegistered = false
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        SceneDelegate.activeShared = self
         guard let windowScene = (scene as? UIWindowScene) else { return }
         if self.window == nil {
             let window = UIWindow(windowScene: windowScene)
@@ -154,7 +175,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             self.window = window
             window.makeKeyAndVisible()
         }
+        registerOAuthMessageHandlerWithRetry()
         if let urlContext = connectionOptions.urlContexts.first {
+            handleIncomingURL(urlContext.url)
             _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: urlContext.url, options: [:])
         }
         if let userActivity = connectionOptions.userActivities.first {
@@ -162,8 +185,98 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
+    private func findBridgeViewController(from vc: UIViewController?) -> CAPBridgeViewController? {
+        if let bridgeVC = vc as? CAPBridgeViewController {
+            return bridgeVC
+        }
+        if let nav = vc as? UINavigationController {
+            return findBridgeViewController(from: nav.viewControllers.first)
+        }
+        for child in vc?.children ?? [] {
+            if let found = findBridgeViewController(from: child) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func currentWebView() -> WKWebView? {
+        return findBridgeViewController(from: self.window?.rootViewController)?.webView
+    }
+
+    private func registerOAuthMessageHandlerWithRetry() {
+        let delays: [Double] = [0.0, 0.15, 0.5, 1.2, 2.5]
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.isOAuthHandlerRegistered else { return }
+                if let webView = self.currentWebView() {
+                    webView.configuration.userContentController.removeScriptMessageHandler(forName: "sforbiciaOAuth")
+                    webView.configuration.userContentController.add(self, name: "sforbiciaOAuth")
+                    self.isOAuthHandlerRegistered = true
+                }
+            }
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "sforbiciaOAuth" else { return }
+        guard let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if action == "open",
+               let urlString = body["url"] as? String,
+               let url = URL(string: urlString) {
+                if let existing = self.activeSafariVC {
+                    existing.dismiss(animated: false, completion: nil)
+                    self.activeSafariVC = nil
+                }
+                let safariVC = SFSafariViewController(url: url)
+                safariVC.delegate = self
+                safariVC.modalPresentationStyle = .pageSheet
+                safariVC.dismissButtonStyle = .cancel
+                self.activeSafariVC = safariVC
+                self.window?.rootViewController?.present(safariVC, animated: true, completion: nil)
+            } else if action == "close" {
+                if let existing = self.activeSafariVC {
+                    existing.dismiss(animated: true, completion: nil)
+                    self.activeSafariVC = nil
+                }
+            }
+        }
+    }
+
+    func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        self.activeSafariVC = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.currentWebView()?.evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-cancelled'));",
+                completionHandler: nil
+            )
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        if url.scheme?.lowercased() == "sforbiciasmart" {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if let existing = self.activeSafariVC {
+                    existing.dismiss(animated: true, completion: nil)
+                    self.activeSafariVC = nil
+                }
+                let raw = url.absoluteString
+                    .replacingOccurrences(of: "\\\\", with: "\\\\\\\\")
+                    .replacingOccurrences(of: "'", with: "\\\\'")
+                let js = "window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-callback', { detail: { url: '\\(raw)' } }));"
+                self.currentWebView()?.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+    }
+
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         for context in URLContexts {
+            handleIncomingURL(context.url)
             _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: context.url, options: [:])
         }
     }
@@ -175,7 +288,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 }
 `;
   fs.writeFileSync(appDelegatePath, modernAppDelegateSwift, "utf8");
-  console.log("[prepare-ios] Aggiornato ios/App/App/AppDelegate.swift con UIScene lifecycle (SceneDelegate)");
+  console.log("[prepare-ios] Aggiornato ios/App/App/AppDelegate.swift con UIScene lifecycle e SFSafariViewController OAuth bridge");
 }
 
 // 5. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e IPHONEOS_DEPLOYMENT_TARGET = 15.0 in project.pbxproj

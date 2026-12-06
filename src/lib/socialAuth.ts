@@ -1,5 +1,6 @@
 import {
   GoogleAuthProvider,
+  OAuthCredential,
   OAuthProvider,
   UserCredential,
   browserPopupRedirectResolver,
@@ -10,6 +11,7 @@ import {
   signInWithPopup,
 } from "firebase/auth";
 import { auth } from "./firebase";
+import { resolveApiUrl } from "./api";
 import { detectIsMobileApp } from "./platform";
 
 export interface SocialSignInResult {
@@ -26,12 +28,35 @@ export interface AppleReauthResult {
   clientType: "ios" | "web";
 }
 
+const DEFAULT_PRODUCTION_API_ORIGIN = "https://sforbiciasmart.app";
+
 const APPLE_WEB_ALLOWED_HOSTS = new Set([
   "sforbiciasmart.app",
   "www.sforbiciasmart.app",
 ]);
 
 let appleJsSdkPromise: Promise<any> | null = null;
+
+function isCapacitorLocalOrigin(): boolean {
+  if (typeof window === "undefined") return false;
+  const proto = window.location.protocol;
+  const host = window.location.hostname;
+  return (
+    proto === "capacitor:" ||
+    proto === "ionic:" ||
+    proto === "file:" ||
+    (detectIsMobileApp() && (host === "localhost" || host === "127.0.0.1"))
+  );
+}
+
+function getPublicOAuthOrigin(): string {
+  const configuredBase = (
+    (import.meta as any).env?.VITE_API_BASE_URL || DEFAULT_PRODUCTION_API_ORIGIN
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  return configuredBase || DEFAULT_PRODUCTION_API_ORIGIN;
+}
 
 function generateCryptoRandomString(length = 32): string {
   const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -42,6 +67,22 @@ function generateCryptoRandomString(length = 32): string {
     out += charset[bytes[i] % charset.length];
   }
   return out;
+}
+
+function decodeBase64UrlJson(encoded: string): Record<string, any> | null {
+  try {
+    const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const jsonStr = new TextDecoder().decode(bytes);
+    return JSON.parse(jsonStr);
+  } catch {
+    return null;
+  }
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -204,15 +245,283 @@ function isUserCancelledAuthError(err: any): boolean {
     code === "auth/cancelled-popup-request" ||
     code === "auth/user-cancelled" ||
     msg.includes("cancel") ||
+    msg.includes("annullat") ||
     msg.includes("1001") // ASAuthorizationErrorCanceled on iOS
   );
 }
 
 export { isUserCancelledAuthError };
 
+interface NativeOAuthBridgePayload {
+  provider: "apple" | "google";
+  userJson?: Record<string, any> | null;
+  credentialJson?: Record<string, any> | null;
+  displayNameHint?: string;
+  emailHint?: string;
+  isNewUser?: boolean;
+  authorizationCode?: string;
+}
+
+function closeNativeOAuthSheet(): void {
+  try {
+    const handler = (window as any).webkit?.messageHandlers?.sforbiciaOAuth;
+    if (handler && typeof handler.postMessage === "function") {
+      handler.postMessage({ action: "close" });
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function openNativeOAuthSheet(url: string): void {
+  try {
+    const handler = (window as any).webkit?.messageHandlers?.sforbiciaOAuth;
+    if (handler && typeof handler.postMessage === "function") {
+      handler.postMessage({ action: "open", url });
+      return;
+    }
+  } catch {
+    // Fallback to window.open below
+  }
+  window.open(url, "_blank");
+}
+
+async function hydrateFirebaseAuthFromBridgePayload(
+  payload: NativeOAuthBridgePayload,
+  provider: "apple" | "google"
+): Promise<SocialSignInResult & { authorizationCode?: string }> {
+  // 1. Try direct signInWithCredential if an OAuthCredential JSON can be replayed
+  if (payload.credentialJson && typeof payload.credentialJson === "object") {
+    try {
+      const restoredCred = OAuthCredential.fromJSON(payload.credentialJson);
+      if (restoredCred) {
+        const cred = await signInWithCredential(auth, restoredCred);
+        const addInfo = getAdditionalUserInfo(cred);
+        const displayNameHint =
+          payload.displayNameHint ||
+          deriveFriendlyName(
+            cred.user.displayName,
+            addInfo?.profile as Record<string, any> | undefined,
+            cred.user.email
+          );
+        return {
+          credential: cred,
+          provider,
+          displayNameHint,
+          emailHint: (payload.emailHint || cred.user.email || "").toLowerCase(),
+          isNewUser: Boolean(payload.isNewUser ?? addInfo?.isNewUser),
+          authorizationCode: payload.authorizationCode,
+        };
+      }
+    } catch (credErr) {
+      console.info(
+        "[NativeOAuthBridge] signInWithCredential non rigiocabile (es. nonce monouso Apple), idratazione diretta sessione Firebase:",
+        (credErr as any)?.code || (credErr as any)?.message || credErr
+      );
+    }
+  }
+
+  // 2. Hydrate Firebase Auth directly from the authenticated User JSON issued on https://sforbiciasmart.app
+  if (!payload.userJson || typeof payload.userJson !== "object" || !payload.userJson.uid) {
+    throw new Error("Sessione autenticata non ricevuta dal server. Riprova.");
+  }
+
+  const apiKey = auth.config.apiKey;
+  const appName = auth.name || "[DEFAULT]";
+  const storageKey = `firebase:authUser:${apiKey}:${appName}`;
+  const normalizedUserJson = {
+    ...payload.userJson,
+    apiKey,
+    appName,
+  };
+
+  window.localStorage.setItem(storageKey, JSON.stringify(normalizedUserJson));
+  window.localStorage.setItem("sm_has_session", "1");
+
+  const authAny = auth as any;
+  if (typeof authAny._onStorageEvent === "function") {
+    await authAny._onStorageEvent();
+  } else if (
+    authAny.assertedPersistence &&
+    typeof authAny.assertedPersistence.getCurrentUser === "function" &&
+    typeof authAny._updateCurrentUser === "function"
+  ) {
+    const restoredUser = await authAny.assertedPersistence.getCurrentUser();
+    if (restoredUser) {
+      await authAny._updateCurrentUser(restoredUser, true);
+    }
+  }
+
+  const activeUser = auth.currentUser;
+  if (!activeUser) {
+    throw new Error("Impossibile attivare la sessione sul dispositivo. Riprova.");
+  }
+
+  const syntheticCred: UserCredential = {
+    user: activeUser,
+    providerId: provider === "apple" ? "apple.com" : "google.com",
+    operationType: "signIn",
+  };
+
+  return {
+    credential: syntheticCred,
+    provider,
+    displayNameHint:
+      payload.displayNameHint ||
+      deriveFriendlyName(activeUser.displayName, null, activeUser.email),
+    emailHint: (payload.emailHint || activeUser.email || "").toLowerCase(),
+    isNewUser: Boolean(payload.isNewUser),
+    authorizationCode: payload.authorizationCode,
+  };
+}
+
 /**
- * Signs in with Apple using the native Capacitor FirebaseAuthentication plugin on iOS/Android
- * when installed, or Firebase Web OAuthProvider('apple.com') on browsers.
+ * Executes Apple or Google OAuth inside Capacitor iOS / Android native containers
+ * by opening an in-app SFSafariViewController sheet on https://sforbiciasmart.app/?native_oauth=...
+ * and synchronizing the resulting Firebase session via both deep-link callback and server polling.
+ */
+async function signInViaNativeOAuthBridge(
+  provider: "apple" | "google"
+): Promise<SocialSignInResult & { authorizationCode?: string }> {
+  const sessionId = generateCryptoRandomString(32);
+  const origin = getPublicOAuthOrigin();
+  const bridgeUrl = `${origin}/?native_oauth=${encodeURIComponent(
+    provider
+  )}&session_id=${encodeURIComponent(sessionId)}`;
+
+  openNativeOAuthSheet(bridgeUrl);
+
+  const rawPayload = await new Promise<NativeOAuthBridgePayload>((resolve, reject) => {
+    let settled = false;
+    let pollTimer: number | null = null;
+    let timeoutTimer: number | null = null;
+
+    const cleanup = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (timeoutTimer !== null) {
+        window.clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      window.removeEventListener("sforbicia-native-oauth-callback", onDeepLinkCallback as EventListener);
+      window.removeEventListener("sforbicia-native-oauth-cancelled", onSheetCancelled as EventListener);
+    };
+
+    const failCancelled = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      closeNativeOAuthSheet();
+      const cancelErr: any = new Error("Accesso annullato dall'utente.");
+      cancelErr.code = "auth/user-cancelled";
+      reject(cancelErr);
+    };
+
+    const completeWithPayload = (data: NativeOAuthBridgePayload) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      closeNativeOAuthSheet();
+      resolve(data);
+    };
+
+    const onSheetCancelled = () => {
+      failCancelled();
+    };
+
+    const onDeepLinkCallback = (event: Event) => {
+      const customEv = event as CustomEvent<{ url?: string }>;
+      const rawUrl = customEv?.detail?.url || "";
+      if (!rawUrl) return;
+      try {
+        const parsed = new URL(rawUrl);
+        const cbSessionId = parsed.searchParams.get("session_id");
+        if (cbSessionId && cbSessionId !== sessionId) return;
+        const status = parsed.searchParams.get("status");
+        if (status === "cancelled") {
+          failCancelled();
+          return;
+        }
+        const hash = parsed.hash || "";
+        const payloadMatch = /payload=([^&]+)/.exec(hash);
+        if (payloadMatch?.[1]) {
+          const decoded = decodeBase64UrlJson(payloadMatch[1]);
+          if (decoded && decoded.status === "completed" && decoded.userJson) {
+            completeWithPayload({
+              provider,
+              userJson: decoded.userJson,
+              credentialJson: decoded.credentialJson || null,
+              displayNameHint: decoded.displayNameHint || "",
+              emailHint: decoded.emailHint || "",
+              isNewUser: Boolean(decoded.isNewUser),
+              authorizationCode: decoded.authorizationCode,
+            });
+          }
+        }
+      } catch {
+        // Fallback to HTTP poll if URL parsing fails
+      }
+    };
+
+    window.addEventListener("sforbicia-native-oauth-callback", onDeepLinkCallback as EventListener);
+    window.addEventListener("sforbicia-native-oauth-cancelled", onSheetCancelled as EventListener);
+
+    const pollOnce = async () => {
+      if (settled) return;
+      try {
+        const pollUrl = resolveApiUrl(
+          `/api/auth/native-oauth/poll?session_id=${encodeURIComponent(sessionId)}`
+        );
+        const res = await fetch(pollUrl, {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.status === "cancelled") {
+          failCancelled();
+          return;
+        }
+        if (data?.status === "completed" && data?.userJson) {
+          completeWithPayload({
+            provider,
+            userJson: data.userJson,
+            credentialJson: data.credentialJson || null,
+            displayNameHint: data.displayNameHint || "",
+            emailHint: data.emailHint || "",
+            isNewUser: Boolean(data.isNewUser),
+            authorizationCode: data.authorizationCode,
+          });
+        }
+      } catch {
+        // Ignore transient network errors while polling
+      }
+    };
+
+    pollTimer = window.setInterval(pollOnce, 1200);
+
+    // Safety timeout (2 minutes) so the button never stays permanently in Elaborazione...
+    timeoutTimer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      closeNativeOAuthSheet();
+      const timeoutErr: any = new Error("Tempo per l'accesso scaduto. Riprova.");
+      timeoutErr.code = "auth/user-cancelled";
+      reject(timeoutErr);
+    }, 120000);
+  });
+
+  return hydrateFirebaseAuthFromBridgePayload(rawPayload, provider);
+}
+
+/**
+ * Signs in with Apple using the native Capacitor FirebaseAuthentication plugin when installed,
+ * the in-app OAuth sheet bridge inside Capacitor iOS/Android (`capacitor://localhost`),
+ * or Firebase Web OAuthProvider('apple.com') on standard web browsers.
  */
 export async function signInWithAppleAccount(): Promise<SocialSignInResult> {
   const nativePlugin = getNativeFirebaseAuthPlugin();
@@ -244,6 +553,10 @@ export async function signInWithAppleAccount(): Promise<SocialSignInResult> {
     };
   }
 
+  if (isCapacitorLocalOrigin()) {
+    return signInViaNativeOAuthBridge("apple");
+  }
+
   const provider = new OAuthProvider("apple.com");
   provider.addScope("email");
   provider.addScope("name");
@@ -266,8 +579,9 @@ export async function signInWithAppleAccount(): Promise<SocialSignInResult> {
 }
 
 /**
- * Signs in with Google using the native Capacitor FirebaseAuthentication plugin on iOS/Android
- * when installed, or Firebase Web GoogleAuthProvider on browsers.
+ * Signs in with Google using the native Capacitor FirebaseAuthentication plugin when installed,
+ * the in-app OAuth sheet bridge inside Capacitor iOS/Android (`capacitor://localhost`),
+ * or Firebase Web GoogleAuthProvider on standard web browsers.
  */
 export async function signInWithGoogleAccount(): Promise<SocialSignInResult> {
   const nativePlugin = getNativeFirebaseAuthPlugin();
@@ -293,6 +607,10 @@ export async function signInWithGoogleAccount(): Promise<SocialSignInResult> {
       emailHint: (nativeRes?.user?.email || cred.user.email || "").toLowerCase(),
       isNewUser: Boolean(nativeRes?.additionalUserInfo?.isNewUser ?? addInfo?.isNewUser),
     };
+  }
+
+  if (isCapacitorLocalOrigin()) {
+    return signInViaNativeOAuthBridge("google");
   }
 
   const provider = new GoogleAuthProvider();
@@ -340,6 +658,14 @@ export async function reauthenticateAppleForDeletion(): Promise<AppleReauthResul
     return {
       authorizationCode: nativeRes?.credential?.authorizationCode || undefined,
       clientType: "ios",
+    };
+  }
+
+  if (isCapacitorLocalOrigin()) {
+    const bridgeRes = await signInViaNativeOAuthBridge("apple");
+    return {
+      authorizationCode: bridgeRes.authorizationCode,
+      clientType: "web",
     };
   }
 
@@ -403,8 +729,6 @@ export async function reauthenticateAppleForDeletion(): Promise<AppleReauthResul
         cancelErr.code = "auth/user-cancelled";
         throw cancelErr;
       }
-      // If Apple JS SDK fails (e.g. redirectURI not yet added in Apple Portal or blocked),
-      // transparently fall back to Firebase Web popup so account deletion never breaks.
       console.warn(
         "[Apple Reauth] Fallback a Firebase popup (Apple JS SDK non disponibile o Return URL non configurato):",
         appleJsErr?.error || appleJsErr?.message || appleJsErr
@@ -446,6 +770,11 @@ export async function reauthenticateGoogleForDeletion(): Promise<void> {
       const googleCred = GoogleAuthProvider.credential(idToken || null, accessToken || null);
       await reauthenticateWithCredential(user, googleCred);
     }
+    return;
+  }
+
+  if (isCapacitorLocalOrigin()) {
+    await signInViaNativeOAuthBridge("google");
     return;
   }
 

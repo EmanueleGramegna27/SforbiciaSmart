@@ -8,6 +8,7 @@ const AuthenticatedApp = lazy(() => import("./AuthenticatedApp"));
 const WaitlistClaimScreen = lazy(() => import("./components/WaitlistClaimScreen"));
 const EmailVerificationHandler = lazy(() => import("./components/auth/EmailVerificationHandler"));
 const PasswordResetHandler = lazy(() => import("./components/auth/PasswordResetHandler"));
+const NativeOAuthBridgeScreen = lazy(() => import("./components/auth/NativeOAuthBridgeScreen"));
 const PublicBookingScreen = lazy(() => import("./components/PublicBookingScreen"));
 const PublicBookingActionScreen = lazy(() => import("./components/PublicBookingActionScreen"));
 const NotFoundScreen = lazy(() => import("./components/NotFoundScreen"));
@@ -107,6 +108,24 @@ function AppBootFallback() {
 }
 
 export default function App() {
+  const [nativeOAuthParams] = useState<{ provider: "apple" | "google"; sessionId: string } | null>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawProvider = params.get("native_oauth");
+      const rawSessionId = params.get("session_id");
+      if (
+        (rawProvider === "apple" || rawProvider === "google") &&
+        rawSessionId &&
+        /^[A-Za-z0-9_-]{16,128}$/.test(rawSessionId)
+      ) {
+        return { provider: rawProvider, sessionId: rawSessionId };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
+
   const [waitlistParams] = useState<{ token: string | null; entryId: string | null }>(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -175,6 +194,17 @@ export default function App() {
       window.removeEventListener("sforbicia:navigate", syncPath);
     };
   }, []);
+
+  if (nativeOAuthParams) {
+    return (
+      <Suspense fallback={<AppBootFallback />}>
+        <NativeOAuthBridgeScreen
+          provider={nativeOAuthParams.provider}
+          sessionId={nativeOAuthParams.sessionId}
+        />
+      </Suspense>
+    );
+  }
 
   const publicBookingRoute = matchPublicBookingRoute(pathname);
   if (publicBookingRoute) {
