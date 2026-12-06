@@ -223,7 +223,12 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   }, [user, userProfile?.name]);
 
   useEffect(() => {
+    const safetyTimer = window.setTimeout(() => {
+      setAuthReady(true);
+    }, 2000);
+
     const unsubscribeAuth = onAuthStateChanged(auth, (firebaseUser) => {
+      window.clearTimeout(safetyTimer);
       setUser(firebaseUser);
       setAuthReady(true);
       try {
@@ -254,8 +259,21 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
         setSettingsReady(false);
       }
     });
-    return () => unsubscribeAuth();
+    return () => {
+      window.clearTimeout(safetyTimer);
+      unsubscribeAuth();
+    };
   }, []);
+
+  // Ensure post-login Firestore listeners never block the UI for more than 3.5 seconds on mobile networks
+  useEffect(() => {
+    if (!user) return;
+    const readyFallbackTimer = window.setTimeout(() => {
+      setRoleReady(true);
+      setSettingsReady(true);
+    }, 3500);
+    return () => window.clearTimeout(readyFallbackTimer);
+  }, [user]);
 
   // Reactive role and owner ID detection
   useEffect(() => {

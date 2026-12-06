@@ -1,5 +1,12 @@
 import { initializeApp, getApps } from "firebase/app";
-import { getAuth } from "firebase/auth";
+import {
+  getAuth,
+  initializeAuth,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  inMemoryPersistence,
+  Auth,
+} from "firebase/auth";
 import {
   initializeAppCheck,
   ReCaptchaEnterpriseProvider,
@@ -18,7 +25,17 @@ import firebaseConfig from "../../firebase-applet-config.json";
 export { firebaseConfig };
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
-export const auth = getAuth(app);
+
+// Avoid indexedDBLocalPersistence on iOS WKWebView (capacitor://localhost) where IndexedDB hangs indefinitely
+let authInstance: Auth;
+try {
+  authInstance = initializeAuth(app, {
+    persistence: [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence],
+  });
+} catch {
+  authInstance = getAuth(app);
+}
+export const auth = authInstance;
 
 // Optional Firebase App Check (activated automatically when VITE_FIREBASE_APPCHECK_RECAPTCHA_SITE_KEY is configured)
 let appCheckInstance: AppCheck | null = null;
