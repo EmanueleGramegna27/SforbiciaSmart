@@ -4,9 +4,10 @@
  * Cosa fa automaticamente dopo `npx cap add ios`:
  * 1. Copia `mobile/ios/PrivacyInfo.xcprivacy` dentro `ios/App/App/PrivacyInfo.xcprivacy` e `ios/App/App/public/PrivacyInfo.xcprivacy`
  * 2. Copia l'icona 1024x1024 RGB senza canale alpha in `ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png`
- * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, versione 1.0 e `ITSAppUsesNonExemptEncryption = false`
- * 4. Imposta `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION` e `IPHONEOS_DEPLOYMENT_TARGET = 15.0` in `project.pbxproj`
- * 5. Aggiorna `ios/App/Podfile` a `platform :ios, '15.0'` e imposta `IPHONEOS_DEPLOYMENT_TARGET = '15.0'` + `CODE_SIGNING_ALLOWED = 'NO'` su tutti i target CocoaPods
+ * 3. Inserisce in `ios/App/App/Info.plist` i permessi Fotocamera, Galleria, Microfono, `ITSAppUsesNonExemptEncryption = false` e `UIApplicationSceneManifest` (richiesto da iOS 27 / Xcode 27+)
+ * 4. Aggiorna `ios/App/App/AppDelegate.swift` con il ciclo di vita `UIScene` (`SceneDelegate` + `UIWindowSceneDelegate`) compatibile da iOS 15.0 fino a iOS 27.2+
+ * 5. Imposta `MARKETING_VERSION = 1.0`, `CURRENT_PROJECT_VERSION` e `IPHONEOS_DEPLOYMENT_TARGET = 15.0` in `project.pbxproj`
+ * 6. Aggiorna `ios/App/Podfile` a `platform :ios, '15.0'` e imposta `IPHONEOS_DEPLOYMENT_TARGET = '15.0'` + `CODE_SIGNING_ALLOWED = 'NO'` su tutti i target CocoaPods
  */
 import fs from "fs";
 import path from "path";
@@ -45,7 +46,7 @@ if (fs.existsSync(iconSrc) && fs.existsSync(iconSetDir)) {
   console.log("[prepare-ios] Copiata icona App Store 1024x1024 -> AppIcon-512@2x.png");
 }
 
-// 3. Aggiorna Info.plist con i permessi richiesti da Apple e ITSAppUsesNonExemptEncryption
+// 3. Aggiorna Info.plist con i permessi richiesti da Apple, ITSAppUsesNonExemptEncryption e UIApplicationSceneManifest
 const infoPlistPath = path.join(iosAppDir, "Info.plist");
 if (fs.existsSync(infoPlistPath)) {
   let plist = fs.readFileSync(infoPlistPath, "utf8");
@@ -70,6 +71,28 @@ if (fs.existsSync(infoPlistPath)) {
       key: "ITSAppUsesNonExemptEncryption",
       xml: `\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>`,
     },
+    {
+      key: "UIApplicationSceneManifest",
+      xml: `\t<key>UIApplicationSceneManifest</key>
+\t<dict>
+\t\t<key>UIApplicationSupportsMultipleScenes</key>
+\t\t<false/>
+\t\t<key>UISceneConfigurations</key>
+\t\t<dict>
+\t\t\t<key>UIWindowSceneSessionRoleApplication</key>
+\t\t\t<array>
+\t\t\t\t<dict>
+\t\t\t\t\t<key>UISceneConfigurationName</key>
+\t\t\t\t\t<string>Default Configuration</string>
+\t\t\t\t\t<key>UISceneDelegateClassName</key>
+\t\t\t\t\t<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+\t\t\t\t\t<key>UISceneStoryboardFile</key>
+\t\t\t\t\t<string>Main</string>
+\t\t\t\t</dict>
+\t\t\t</array>
+\t\t</dict>
+\t</dict>`,
+    },
   ];
 
   for (const item of additions) {
@@ -78,10 +101,84 @@ if (fs.existsSync(infoPlistPath)) {
     }
   }
   fs.writeFileSync(infoPlistPath, plist, "utf8");
-  console.log("[prepare-ios] Aggiornato ios/App/App/Info.plist con permessi Camera/Microfono/Galleria e Encryption");
+  console.log(
+    "[prepare-ios] Aggiornato ios/App/App/Info.plist con permessi Camera/Microfono/Galleria, Encryption e UIApplicationSceneManifest"
+  );
 }
 
-// 4. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e IPHONEOS_DEPLOYMENT_TARGET = 15.0 in project.pbxproj
+// 4. Aggiorna AppDelegate.swift con UIScene lifecycle (SceneDelegate + UIWindowSceneDelegate) per compatibilità iOS 15.0 -> iOS 27.2+
+const appDelegatePath = path.join(iosAppDir, "AppDelegate.swift");
+if (fs.existsSync(appDelegatePath)) {
+  const modernAppDelegateSwift = `import UIKit
+import Capacitor
+
+@UIApplicationMain
+class AppDelegate: UIResponder, UIApplicationDelegate {
+
+    var window: UIWindow?
+
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        return true
+    }
+
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = SceneDelegate.self
+        configuration.storyboard = UIStoryboard(name: "Main", bundle: nil)
+        return configuration
+    }
+
+    func application(_ application: UIApplication, didDiscardSceneSessions sceneSessions: Set<UISceneSession>) {
+    }
+
+    func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        return ApplicationDelegateProxy.shared.application(app, open: url, options: options)
+    }
+
+    func application(_ application: UIApplication, continue userActivity: NSUserActivity, restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void) -> Bool {
+        return ApplicationDelegateProxy.shared.application(application, continue: userActivity, restorationHandler: restorationHandler)
+    }
+
+}
+
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = (scene as? UIWindowScene) else { return }
+        if self.window == nil {
+            let window = UIWindow(windowScene: windowScene)
+            let storyboard = UIStoryboard(name: "Main", bundle: nil)
+            window.rootViewController = storyboard.instantiateInitialViewController() ?? CAPBridgeViewController()
+            self.window = window
+            window.makeKeyAndVisible()
+        }
+        if let urlContext = connectionOptions.urlContexts.first {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: urlContext.url, options: [:])
+        }
+        if let userActivity = connectionOptions.userActivities.first {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: userActivity, restorationHandler: { _ in })
+        }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        for context in URLContexts {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: context.url, options: [:])
+        }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: userActivity, restorationHandler: { _ in })
+    }
+
+}
+`;
+  fs.writeFileSync(appDelegatePath, modernAppDelegateSwift, "utf8");
+  console.log("[prepare-ios] Aggiornato ios/App/App/AppDelegate.swift con UIScene lifecycle (SceneDelegate)");
+}
+
+// 5. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e IPHONEOS_DEPLOYMENT_TARGET = 15.0 in project.pbxproj
 if (fs.existsSync(pbxprojPath)) {
   let pbx = fs.readFileSync(pbxprojPath, "utf8");
   pbx = pbx.replace(/MARKETING_VERSION = [^;]+;/g, "MARKETING_VERSION = 1.0;");
@@ -93,7 +190,7 @@ if (fs.existsSync(pbxprojPath)) {
   );
 }
 
-// 5. Aggiorna Podfile a iOS 15.0 e disabilita Code Signing sui target secondari di CocoaPods
+// 6. Aggiorna Podfile a iOS 15.0 e disabilita Code Signing sui target secondari di CocoaPods
 if (fs.existsSync(podfilePath)) {
   let podfile = fs.readFileSync(podfilePath, "utf8");
   podfile = podfile.replace(/13\.0/g, "15.0");
