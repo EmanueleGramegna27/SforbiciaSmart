@@ -5,6 +5,7 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   inMemoryPersistence,
+  browserPopupRedirectResolver,
   Auth,
 } from "firebase/auth";
 import {
@@ -26,11 +27,13 @@ export { firebaseConfig };
 
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
 
-// Avoid indexedDBLocalPersistence on iOS WKWebView (capacitor://localhost) where IndexedDB hangs indefinitely
+// Avoid indexedDBLocalPersistence on iOS WKWebView (capacitor://localhost) where IndexedDB hangs indefinitely,
+// while providing browserPopupRedirectResolver so signInWithPopup / OAuth flows never throw auth/argument-error
 let authInstance: Auth;
 try {
   authInstance = initializeAuth(app, {
     persistence: [browserLocalPersistence, browserSessionPersistence, inMemoryPersistence],
+    popupRedirectResolver: browserPopupRedirectResolver,
   });
 } catch {
   authInstance = getAuth(app);

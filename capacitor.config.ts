@@ -34,6 +34,7 @@ const config = {
     allowsLinkPreview: false,
     preferredContentMode: "mobile",
     backgroundColor: "#ffffff",
+    zoomEnabled: false,
   },
   android: {
     allowMixedContent: false,

@@ -75,4 +75,28 @@ html, body, #root {
   padding-bottom: 0px;
 }
 
+/* Prevent iOS Safari / WKWebView auto-zoom on form input focus (requires >= 16px font-size) */
+@media screen and (max-width: 768px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
+html, body {
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
+  overscroll-behavior-y: none;
+}
+
+/* Smooth native iOS momentum scrolling & prevent modal scroll chaining to background */
+main,
+form,
+nav,
+.overflow-y-auto {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+}
+
 

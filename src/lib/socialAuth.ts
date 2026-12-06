@@ -2,6 +2,7 @@ import {
   GoogleAuthProvider,
   OAuthProvider,
   UserCredential,
+  browserPopupRedirectResolver,
   getAdditionalUserInfo,
   reauthenticateWithCredential,
   reauthenticateWithPopup,
@@ -248,7 +249,7 @@ export async function signInWithAppleAccount(): Promise<SocialSignInResult> {
   provider.addScope("name");
   provider.setCustomParameters({ locale: "it" });
 
-  const cred = await signInWithPopup(auth, provider);
+  const cred = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
   const addInfo = getAdditionalUserInfo(cred);
   const displayNameHint = deriveFriendlyName(
     cred.user.displayName,
@@ -296,7 +297,7 @@ export async function signInWithGoogleAccount(): Promise<SocialSignInResult> {
 
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: "select_account" });
-  const cred = await signInWithPopup(auth, provider);
+  const cred = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
   const addInfo = getAdditionalUserInfo(cred);
   const displayNameHint = deriveFriendlyName(
     cred.user.displayName,
@@ -415,7 +416,7 @@ export async function reauthenticateAppleForDeletion(): Promise<AppleReauthResul
   provider.addScope("email");
   provider.addScope("name");
   provider.setCustomParameters({ locale: "it" });
-  const reauthRes = await reauthenticateWithPopup(user, provider);
+  const reauthRes = await reauthenticateWithPopup(user, provider, browserPopupRedirectResolver);
   const tokenResp = (reauthRes as any)?._tokenResponse || {};
   const authorizationCode =
     typeof tokenResp.oauthAuthorizationCode === "string" && tokenResp.oauthAuthorizationCode.trim()
@@ -450,5 +451,5 @@ export async function reauthenticateGoogleForDeletion(): Promise<void> {
 
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: "select_account" });
-  await reauthenticateWithPopup(user, provider);
+  await reauthenticateWithPopup(user, provider, browserPopupRedirectResolver);
 }
