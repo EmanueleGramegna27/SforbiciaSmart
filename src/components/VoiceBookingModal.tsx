@@ -1410,20 +1410,117 @@ export default function VoiceBookingModal({
     }
   };
 
-  // Start recording with single-engine priority:
-  // 1) Native SpeechRecognition (Chrome / Safari / Edge / Mobile) -> live words on screen, lightweight text payload, zero proxy issues, single mic permission!
-  // 2) Warm-Stream MediaRecorder fallback (Firefox desktop) -> reuses warm stream so "Allow" is only asked once per session!
+  // Start recording with automatic MediaRecorder fallback:
+  // 1) Inside native iOS/Android apps (WKWebView / Capacitor), use getUserMedia + MediaRecorder directly
+  //    so iOS triggers the native microphone permission alert instead of blocking webkitSpeechRecognition with service-not-allowed.
+  // 2) On Web browsers, try Native SpeechRecognition first and automatically fall back to MediaRecorder if SpeechRecognition is blocked.
+  const startMediaRecorderEngine = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setMicError(
+        "Il dispositivo non supporta la registrazione vocale diretta. Usa il campo di testo qui sotto."
+      );
+      setShowTextInput(true);
+      return;
+    }
+
+    try {
+      const stream = await acquireOrReuseWarmMicStream();
+
+      const mimeType = pickSupportedAudioMime();
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        if (timerIntervalRef.current) {
+          window.clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = null;
+        }
+        muteWarmMicStream();
+        setIsRecording(false);
+
+        const finalMime = recorder.mimeType || mimeType || "audio/mp4";
+        const audioBlob = new Blob(audioChunksRef.current, { type: finalMime });
+        audioChunksRef.current = [];
+
+        if (audioBlob.size < 400) {
+          setMicError("Registrazione troppo breve. Tocca il microfono, parla chiaramente e poi premi Stop.");
+          setStep("record");
+          return;
+        }
+
+        try {
+          const base64 = await blobToBase64(audioBlob);
+          await parseBookingPayload({
+            audioBase64: base64,
+            audioMimeType: finalMime,
+          });
+        } catch (readErr: any) {
+          setMicError(readErr?.message || "Errore lettura registrazione audio.");
+          setStep("record");
+        }
+      };
+
+      recorder.start(250);
+      setIsRecording(true);
+      setRecordingSeconds(0);
+
+      timerIntervalRef.current = window.setInterval(() => {
+        setRecordingSeconds((prev) => {
+          const next = prev + 1;
+          if (next >= MAX_RECORDING_SECONDS) {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+              mediaRecorderRef.current.stop();
+            }
+            return MAX_RECORDING_SECONDS;
+          }
+          return next;
+        });
+      }, 1000);
+    } catch (err: any) {
+      const isDenied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
+      setMicError(
+        isDenied
+          ? "Permesso microfono negato. Abilitalo nelle Impostazioni del dispositivo oppure scrivi nel box qui sotto."
+          : "Impossibile accedere al microfono. Puoi comunque scrivere o dettare il comando nel box qui sotto."
+      );
+      setShowTextInput(true);
+    }
+  };
+
   const handleStartRecording = async () => {
     setMicError("");
     setLiveBrowserTranscript("");
     liveTranscriptRef.current = "";
+
+    const isCapacitorNative =
+      typeof window !== "undefined" &&
+      (window.location.protocol === "capacitor:" ||
+        window.location.protocol === "ionic:" ||
+        Boolean((window as any).Capacitor?.isNativePlatform?.()));
+
+    // Inside native iOS / Android WebView, webkitSpeechRecognition fails with service-not-allowed;
+    // go straight to getUserMedia + MediaRecorder which prompts the native OS microphone permission.
+    if (isCapacitorNative) {
+      await startMediaRecorderEngine();
+      return;
+    }
 
     const SpeechRec =
       typeof window !== "undefined"
         ? (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
         : null;
 
-    // ENGINE 1: Native Browser SpeechRecognition (Primary when available)
+    // ENGINE 1: Native Browser SpeechRecognition (Primary on desktop/web browsers when available)
     if (SpeechRec) {
       try {
         const rec = new SpeechRec();
@@ -1453,11 +1550,10 @@ export default function VoiceBookingModal({
               window.clearInterval(timerIntervalRef.current);
               timerIntervalRef.current = null;
             }
+            speechRecognitionRef.current = null;
             setIsRecording(false);
-            setMicError(
-              "Permesso microfono negato. Abilitalo nelle impostazioni del browser oppure scrivi nel box qui sotto."
-            );
-            setShowTextInput(true);
+            // Automatically fall back to getUserMedia + MediaRecorder (e.g. if Web Speech API service is restricted)
+            void startMediaRecorderEngine();
           }
         };
 
@@ -1510,87 +1606,8 @@ export default function VoiceBookingModal({
       }
     }
 
-    // ENGINE 2: Warm-Stream MediaRecorder (Fallback for browsers without Web Speech API, e.g. Firefox)
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      setMicError(
-        "Il tuo browser non supporta la registrazione vocale diretta. Usa il campo di testo qui sotto."
-      );
-      setShowTextInput(true);
-      return;
-    }
-
-    try {
-      const stream = await acquireOrReuseWarmMicStream();
-
-      const mimeType = pickSupportedAudioMime();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-
-      mediaRecorderRef.current = recorder;
-      audioChunksRef.current = [];
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          audioChunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        if (timerIntervalRef.current) {
-          window.clearInterval(timerIntervalRef.current);
-          timerIntervalRef.current = null;
-        }
-        muteWarmMicStream();
-        setIsRecording(false);
-
-        const finalMime = recorder.mimeType || mimeType || "audio/webm";
-        const audioBlob = new Blob(audioChunksRef.current, { type: finalMime });
-        audioChunksRef.current = [];
-
-        if (audioBlob.size < 400) {
-          setMicError("Registrazione troppo breve. Tocca il microfono, parla chiaramente e poi premi Stop.");
-          setStep("record");
-          return;
-        }
-
-        try {
-          const base64 = await blobToBase64(audioBlob);
-          await parseBookingPayload({
-            audioBase64: base64,
-            audioMimeType: finalMime,
-          });
-        } catch (readErr: any) {
-          setMicError(readErr?.message || "Errore lettura registrazione audio.");
-          setStep("record");
-        }
-      };
-
-      recorder.start(250);
-      setIsRecording(true);
-      setRecordingSeconds(0);
-
-      timerIntervalRef.current = window.setInterval(() => {
-        setRecordingSeconds((prev) => {
-          const next = prev + 1;
-          if (next >= MAX_RECORDING_SECONDS) {
-            if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
-              mediaRecorderRef.current.stop();
-            }
-            return MAX_RECORDING_SECONDS;
-          }
-          return next;
-        });
-      }, 1000);
-    } catch (err: any) {
-      const isDenied = err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError";
-      setMicError(
-        isDenied
-          ? "Permesso microfono negato. Abilitalo nelle impostazioni del browser oppure scrivi nel box qui sotto."
-          : "Impossibile accedere al microfono. Puoi comunque scrivere o dettare il comando nel box qui sotto."
-      );
-      setShowTextInput(true);
-    }
+    // ENGINE 2: Warm-Stream MediaRecorder fallback
+    await startMediaRecorderEngine();
   };
 
   const handleStopRecording = () => {

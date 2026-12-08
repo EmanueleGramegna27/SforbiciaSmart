@@ -68,6 +68,10 @@ if (fs.existsSync(infoPlistPath)) {
       xml: `\t<key>NSMicrophoneUsageDescription</key>\n\t<string>SforbiciaSmart utilizza il microfono per la Prenotazione Vocale AI degli appuntamenti in agenda.</string>`,
     },
     {
+      key: "NSSpeechRecognitionUsageDescription",
+      xml: `\t<key>NSSpeechRecognitionUsageDescription</key>\n\t<string>SforbiciaSmart utilizza il riconoscimento vocale per trascrivere i comandi della Prenotazione Vocale AI in agenda.</string>`,
+    },
+    {
       key: "ITSAppUsesNonExemptEncryption",
       xml: `\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>`,
     },

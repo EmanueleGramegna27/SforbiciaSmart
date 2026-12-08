@@ -296,7 +296,7 @@ export default function NativeOAuthBridgeScreen({
 
         <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight">SforbiciaSmart</h1>
         <p className="text-sm text-slate-500 mt-1 mb-6">
-          Accesso sicuro per l&apos;app iOS &amp; Android
+          Accesso sicuro al tuo account SforbiciaSmart
         </p>
 
         {status === "completed" ? (

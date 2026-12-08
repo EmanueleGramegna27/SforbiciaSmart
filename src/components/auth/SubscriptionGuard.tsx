@@ -127,11 +127,11 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
       return;
     }
     const cleanPhoneBody = localOwnerPhoneBody.replace(/[\s\-\.\(\)]/g, "");
-    if (!isCurrentPhoneFormatValid) {
+    if (cleanPhoneBody.length > 0 && !isCurrentPhoneFormatValid) {
       setFormError(
         localOwnerPhonePrefix === "+39"
-          ? "Inserisci un numero di cellulare italiano valido (prefisso 3xx di 9 o 10 cifre, es: 333 1234567)."
-          : "Inserisci un numero di cellulare valido."
+          ? "Inserisci un numero di cellulare italiano valido (prefisso 3xx di 9 o 10 cifre, es: 333 1234567) oppure lascia il campo vuoto."
+          : "Inserisci un numero di cellulare valido oppure lascia il campo vuoto."
       );
       return;
     }
@@ -139,7 +139,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
     setFormSaving(true);
 
     try {
-      const combinedPhone = `${localOwnerPhonePrefix}${cleanPhoneBody}`;
+      const combinedPhone = cleanPhoneBody ? `${localOwnerPhonePrefix}${cleanPhoneBody}` : "";
 
       // Update business_settings preserving server-managed subscription fields on existing documents
       const updatedPayload: Partial<BusinessSettings> = {
@@ -475,10 +475,9 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
   };
 
 
-  const existingPhone = (businessSettings?.ownerTelefono || user?.phoneNumber || "").trim();
-  const splitExisting = splitPhoneNumber(existingPhone);
-  const isExistingPhoneValid = isValidMobilePhone(splitExisting.prefix || "+39", splitExisting.number || "");
-  const isPhoneMissing = userRole === "owner" && !isExistingPhoneValid;
+  // Apple App Store Guideline 5.1.1(v): Personal information such as phone number ("Numero cellulare")
+  // must be optional and never block the user from accessing the app after registration or Sign in with Apple.
+  const isPhoneMissing = false;
 
   if (isPhoneMissing && userRole === "owner") {
 
@@ -518,7 +517,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
               Completa il tuo Profilo Gestore
             </h2>
             <p className="text-gray-500 text-xs md:text-sm max-w-md mx-auto leading-relaxed">
-              Benvenuto! Inserisci il tuo recapito telefonico per attivare il profilo e iniziare subito a gestire i tuoi saloni.
+              Benvenuto! Conferma il tuo nome per attivare il profilo e iniziare subito a gestire i tuoi saloni.
             </p>
           </div>
 
@@ -579,11 +578,11 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
               </div>
             </div>
 
-            {/* Numero di Telefono */}
+            {/* Numero di Telefono (Facoltativo) */}
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">
-                  Numero di Cellulare Titolare *
+                  Numero di Cellulare Titolare (Facoltativo)
                 </label>
                 {isCurrentPhoneFormatValid ? (
                   <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100 flex items-center gap-1">
@@ -614,8 +613,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
                   </span>
                   <input
                     type="tel"
-                    required
-                    placeholder="333 1234567"
+                    placeholder="333 1234567 (opzionale)"
                     value={localOwnerPhoneBody}
                     onChange={(e) => setLocalOwnerPhoneBody(e.target.value)}
                     className="w-full bg-gray-50 border border-gray-200 rounded-xl pl-10 pr-4 py-2.5 text-xs text-gray-900 font-medium outline-none focus:border-[#1a3a8f] transition-all"

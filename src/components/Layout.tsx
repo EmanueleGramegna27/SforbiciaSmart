@@ -180,7 +180,7 @@ export default function Layout({
   };
 
   return (
-    <div className="h-[100dvh] w-full bg-[#f0f2f5] flex text-[#1a2035] font-sans overflow-hidden">
+    <div className="h-full w-full bg-[#f0f2f5] flex text-[#1a2035] font-sans overflow-hidden">
       {/* Sidebar - Tablet & Desktop (Collapsible Slim/Full Mode) */}
       <aside
         className={`hidden md:flex flex-col bg-white border-r border-slate-200/80 shrink-0 sticky top-0 h-full overflow-hidden shadow-2xs transition-all duration-200 ${

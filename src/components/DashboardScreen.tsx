@@ -518,7 +518,7 @@ export default function DashboardScreen({ setCurrentTab }: DashboardScreenProps)
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         
         {/* Left Card: Timeline Prossimi Appuntamenti (col-span-7) */}
-        <div className="lg:col-span-7 bg-white border border-slate-200/80 rounded-3xl shadow-2xs flex flex-col h-[390px] overflow-hidden">
+        <div className="lg:col-span-7 bg-white border border-slate-200/80 rounded-3xl shadow-2xs flex flex-col max-h-[390px] lg:h-[390px] overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/60 shrink-0">
             <div className="flex items-center gap-2.5">
               <div>
@@ -648,8 +648,8 @@ export default function DashboardScreen({ setCurrentTab }: DashboardScreenProps)
           </div>
         </div>
 
-        {/* Right Card: Rendimento Sedi with fixed height (390px) and internal scroll (col-span-5) */}
-        <div className="lg:col-span-5 bg-white border border-slate-200/80 rounded-3xl shadow-2xs flex flex-col h-[390px] overflow-hidden">
+        {/* Right Card: Rendimento Sedi with fixed height on desktop (390px) and auto height on mobile (col-span-5) */}
+        <div className="lg:col-span-5 bg-white border border-slate-200/80 rounded-3xl shadow-2xs flex flex-col max-h-[390px] lg:h-[390px] overflow-hidden">
           <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-slate-50/60 shrink-0">
             <div>
               <div className="flex items-center gap-2">

@@ -54,7 +54,7 @@ const loginSchema = z.object({
 const registerSchema = z.object({
   firstName: z.string().min(2, "Il nome deve contenere almeno 2 caratteri"),
   lastName: z.string().min(2, "Il cognome deve contenere almeno 2 caratteri"),
-  phone: z.string().min(8, "Inserisci un numero di cellulare valido (almeno 8 cifre)"),
+  phone: z.string().optional(),
   email: z.string().email("Inserisci un indirizzo email valido"),
   password: z.string().min(6, "La password deve contenere almeno 6 caratteri"),
 });
@@ -310,11 +310,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
         return;
       }
 
-      if (!isValidMobilePhone(phonePrefix, cleanPhoneBody)) {
+      if (cleanPhoneBody.length > 0 && !isValidMobilePhone(phonePrefix, cleanPhoneBody)) {
         setValidationErrors({
           phone: phonePrefix === "+39"
-            ? "Inserisci un numero di cellulare italiano valido (prefisso 3xx di 9-10 cifre)"
-            : "Inserisci un numero di cellulare valido"
+            ? "Inserisci un numero di cellulare italiano valido (prefisso 3xx di 9-10 cifre) oppure lascia il campo vuoto"
+            : "Inserisci un numero di cellulare valido oppure lascia il campo vuoto"
         });
         setErrorMessage("Verifica il numero di cellulare inserito.");
         setLoading(false);
@@ -936,10 +936,10 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
                 </div>
               </div>
 
-              {/* Phone number with country prefix */}
+              {/* Phone number with country prefix (Optional per Apple Guideline 5.1.1(v)) */}
               <div className="space-y-1 animate-fadeIn">
                 <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500 mb-1">
-                  Numero di Telefono / Cellulare *
+                  Numero di Telefono / Cellulare (Facoltativo)
                 </label>
                 <div className="flex gap-2">
                   <select
@@ -959,8 +959,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
                     </span>
                     <input
                       type="tel"
-                      required
-                      placeholder="333 1234567"
+                      placeholder="333 1234567 (opzionale)"
                       value={phoneBody}
                       onChange={(e) => setPhoneBody(e.target.value)}
                       className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${

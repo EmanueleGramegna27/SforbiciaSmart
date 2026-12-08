@@ -507,7 +507,7 @@ const FAQ_ITEMS = [
   },
   {
     q: "Quanto tempo serve per iniziare? Devo installare programmi sul PC?",
-    a: "Zero installazioni: SforbiciaSmart è una Web App cloud (PWA) accessibile subito da PC Windows, Mac, iPad, Tablet Android e Smartphone. Ti registri in 30 secondi, carichi il tuo listino o importi i clienti da Excel e in meno di 3 minuti sei pronto a prendere appuntamenti."
+    a: "Zero installazioni: SforbiciaSmart è una Web App cloud (PWA) accessibile subito da PC Windows, Mac, iPad, Tablet e Smartphone. Ti registri in 30 secondi, carichi il tuo listino o importi i clienti da Excel e in meno di 3 minuti sei pronto a prendere appuntamenti."
   },
   {
     q: "Il Piano Gratis (€ 0/mese) scade dopo un periodo di prova?",
