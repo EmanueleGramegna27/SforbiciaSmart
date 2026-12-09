@@ -1,13 +1,13 @@
 @import "tailwindcss";
 
 html, body, #root {
-  height: 100%;
-  min-height: 100%;
+  height: 100dvh;
+  min-height: 100dvh;
   width: 100%;
   overflow-x: hidden;
   margin: 0;
   padding: 0;
-  background-color: #f0f2f5;
+  background-color: #f8f9fc;
 }
 
 @theme {
@@ -67,13 +67,13 @@ html, body, #root {
   scrollbar-color: rgba(0, 0, 0, 0.08) transparent;
 }
 
-/* Safe-area padding utilities: native iOS WKWebView (contentInset: automatic) already insets below status bar */
+/* Safe-area padding utilities for iOS Dynamic Island / Notch & Home Indicator */
 .pt-safe {
-  padding-top: 0px;
+  padding-top: env(safe-area-inset-top, 0px);
 }
 
 .pb-safe {
-  padding-bottom: 0px;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* Prevent iOS Safari / WKWebView auto-zoom on form input focus (requires >= 16px font-size) */

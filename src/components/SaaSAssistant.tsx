@@ -207,7 +207,10 @@ export default function SaaSAssistant({ currentTab: _currentTab, setCurrentTab: 
   };
 
   return (
-    <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-40 font-sans">
+    <div
+      className="fixed right-4 sm:right-6 z-40 font-sans"
+      style={{ bottom: "calc(1rem + env(safe-area-inset-bottom, 0px))" }}
+    >
       {/* Floating Toggle Button */}
       <motion.button
         onClick={handleOpenToggle}

@@ -749,7 +749,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
   }
 
   return (
-    <div className="min-h-[100dvh] bg-[#f0f2f5] flex items-center justify-center py-8 px-4 relative overflow-x-hidden font-sans">
+    <div className="min-h-[100dvh] bg-[#f0f2f5] flex items-center justify-center py-8 px-4 pt-safe pb-safe relative overflow-x-hidden font-sans">
       {/* Lightweight Decorative Radial Glows (GPU-friendly for iOS Safari) */}
       <div
         aria-hidden="true"

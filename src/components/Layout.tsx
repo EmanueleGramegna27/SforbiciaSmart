@@ -180,10 +180,10 @@ export default function Layout({
   };
 
   return (
-    <div className="h-full w-full bg-[#f0f2f5] flex text-[#1a2035] font-sans overflow-hidden">
+    <div className="fixed inset-0 h-[100dvh] w-full bg-[#f8f9fc] flex text-[#1a2035] font-sans overflow-hidden">
       {/* Sidebar - Tablet & Desktop (Collapsible Slim/Full Mode) */}
       <aside
-        className={`hidden md:flex flex-col bg-white border-r border-slate-200/80 shrink-0 sticky top-0 h-full overflow-hidden shadow-2xs transition-all duration-200 ${
+        className={`hidden md:flex flex-col bg-white border-r border-slate-200/80 shrink-0 sticky top-0 h-full overflow-hidden shadow-2xs transition-all duration-200 pt-safe pb-safe ${
           isSidebarCollapsed ? "w-20" : "w-64"
         }`}
       >
@@ -519,7 +519,7 @@ export default function Layout({
         <EmailVerificationBanner onGoToProfile={() => setCurrentTab("account_info")} />
 
         {/* Dynamic Page Content with safe bottom padding for floating assistant */}
-        <main className={`flex-1 p-3 sm:p-5 md:p-6 ${isOperator ? "pb-10" : "pb-24 sm:pb-24"} overflow-y-auto max-w-7xl w-full mx-auto`}>
+        <main className={`flex-1 p-3 sm:p-5 md:p-6 ${isOperator ? "pb-[calc(2.5rem+env(safe-area-inset-bottom,0px))]" : "pb-[calc(6rem+env(safe-area-inset-bottom,0px))]"} overflow-y-auto max-w-7xl w-full mx-auto`}>
           {children}
         </main>
         

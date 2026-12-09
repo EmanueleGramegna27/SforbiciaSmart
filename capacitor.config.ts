@@ -30,17 +30,17 @@ const config = {
     ],
   },
   ios: {
-    contentInset: "automatic",
+    contentInset: "never",
     allowsLinkPreview: false,
     preferredContentMode: "mobile",
-    backgroundColor: "#ffffff",
+    backgroundColor: "#f8f9fc",
     zoomEnabled: false,
   },
   android: {
     allowMixedContent: false,
     captureInput: true,
     webContentsDebuggingEnabled: false,
-    backgroundColor: "#ffffff",
+    backgroundColor: "#f8f9fc",
   },
   plugins: {
     SplashScreen: {

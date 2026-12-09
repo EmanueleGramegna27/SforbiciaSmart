@@ -484,7 +484,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
     return (
       <div className="fixed inset-0 z-[9999] bg-slate-50 flex flex-col font-sans text-gray-900 overflow-y-auto animate-pageFade">
         {/* Header bar with Logout */}
-        <header className="bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between shadow-sm sticky top-0 z-50">
+        <header className="bg-white border-b border-gray-200 px-6 py-4 pt-safe flex items-center justify-between shadow-sm sticky top-0 z-50">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-[#1a3a8f] border border-blue-100">
               <Scissors className="w-5 h-5 animate-pulse" />
@@ -714,7 +714,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
       <div className="fixed inset-0 z-[9999] bg-slate-50 flex flex-col font-sans text-gray-900 overflow-y-auto">
 
         {/* Header bar with Logout */}
-        <header className="bg-white border-b border-gray-200 px-6 py-4 flex items-center justify-between shadow-sm sticky top-0 z-50">
+        <header className="bg-white border-b border-gray-200 px-6 py-4 pt-safe flex items-center justify-between shadow-sm sticky top-0 z-50">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-indigo-50 flex items-center justify-center text-[#1a3a8f]">
               <Scissors className="w-5 h-5" />
@@ -963,7 +963,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
 
     return (
       <div className="fixed inset-0 z-[9999] bg-[#f0f2f5] flex flex-col font-sans text-[#1a2035] overflow-y-auto">
-        <header className="bg-white border-b border-slate-200/80 px-6 py-4 flex items-center justify-between shadow-2xs sticky top-0 z-50">
+        <header className="bg-white border-b border-slate-200/80 px-6 py-4 pt-safe flex items-center justify-between shadow-2xs sticky top-0 z-50">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/10 flex items-center justify-center text-[#1a3a8f]">
               <Scissors className="w-5 h-5" />
@@ -1022,7 +1022,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
     return (
       <div className="fixed inset-0 z-[9999] bg-[#f0f2f5] flex flex-col font-sans text-[#1a2035] overflow-y-auto">
         {/* Header bar with Logout */}
-        <header className="bg-white border-b border-slate-200/80 px-6 py-4 flex items-center justify-between shadow-2xs sticky top-0 z-50">
+        <header className="bg-white border-b border-slate-200/80 px-6 py-4 pt-safe flex items-center justify-between shadow-2xs sticky top-0 z-50">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/10 flex items-center justify-center text-[#1a3a8f]">
               <Scissors className="w-5 h-5" />

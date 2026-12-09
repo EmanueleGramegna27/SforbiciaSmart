@@ -212,11 +212,16 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
         let delays: [Double] = [0.0, 0.15, 0.5, 1.2, 2.5]
         for delay in delays {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self = self, !self.isOAuthHandlerRegistered else { return }
+                guard let self = self else { return }
                 if let webView = self.currentWebView() {
-                    webView.configuration.userContentController.removeScriptMessageHandler(forName: "sforbiciaOAuth")
-                    webView.configuration.userContentController.add(self, name: "sforbiciaOAuth")
-                    self.isOAuthHandlerRegistered = true
+                    webView.scrollView.contentInsetAdjustmentBehavior = .never
+                    webView.backgroundColor = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
+                    webView.scrollView.backgroundColor = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
+                    if !self.isOAuthHandlerRegistered {
+                        webView.configuration.userContentController.removeScriptMessageHandler(forName: "sforbiciaOAuth")
+                        webView.configuration.userContentController.add(self, name: "sforbiciaOAuth")
+                        self.isOAuthHandlerRegistered = true
+                    }
                 }
             }
         }
