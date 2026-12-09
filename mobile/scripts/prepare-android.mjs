@@ -296,6 +296,10 @@ if (fs.existsSync(appBuildGradlePath)) {
   }
 
   if (!gradle.includes("CM_KEYSTORE_PATH")) {
+    gradle = gradle.replace(
+      /release\s*\{/,
+      `release {\n            if (System.getenv("CM_KEYSTORE_PATH")) {\n                signingConfig signingConfigs.release\n            }`
+    );
     const signingBlock = `    signingConfigs {
         release {
             if (System.getenv("CM_KEYSTORE_PATH")) {
@@ -308,10 +312,6 @@ if (fs.existsSync(appBuildGradlePath)) {
     }
     buildTypes {`;
     gradle = gradle.replace(/buildTypes\s*\{/, signingBlock);
-    gradle = gradle.replace(
-      /release\s*\{/,
-      `release {\n            if (System.getenv("CM_KEYSTORE_PATH")) {\n                signingConfig signingConfigs.release\n            }`
-    );
   }
 
   fs.writeFileSync(appBuildGradlePath, gradle, "utf8");
