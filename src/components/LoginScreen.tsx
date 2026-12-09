@@ -65,6 +65,7 @@ interface LoginScreenProps {
 }
 
 export default function LoginScreen({ initialMode = "login", onBackToLanding }: LoginScreenProps = {}) {
+  const isNativeApp = detectIsMobileApp();
   const openLegalPage = (path: "/privacy" | "/termini" | "/dpa") => {
     window.history.pushState({}, "", path);
     window.dispatchEvent(new Event("sforbicia:navigate"));
@@ -87,7 +88,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     }
   });
 
-  const [isRegister, setIsRegister] = useState(initialMode === "register");
+  const [isRegister, setIsRegister] = useState(!isNativeApp && initialMode === "register");
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
   const [phonePrefix, setPhonePrefix] = useState("+39");
@@ -288,8 +289,10 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     const cleanPhoneBody = phoneBody.replace(/\s+/g, "");
     const fullPhone = cleanPhoneBody ? `${phonePrefix}${cleanPhoneBody}` : "";
 
+    const effectiveRegister = !isNativeApp && isRegister;
+
     // Validate inputs with Zod
-    if (isRegister) {
+    if (effectiveRegister) {
       const result = registerSchema.safeParse({
         firstName,
         lastName,
@@ -345,7 +348,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     }
 
     try {
-      if (isRegister) {
+      if (effectiveRegister) {
         const userCredential = await createUserWithEmailAndPassword(auth, emailClean, passwordClean);
         const user = userCredential.user;
         
@@ -418,7 +421,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
         case "auth/invalid-credential":
         case "auth/wrong-password":
         case "auth/user-not-found":
-          setErrorMessage("Email o password non corretti. Verifica le tue credenziali e riprova, oppure registrati come nuovo gestore.");
+          setErrorMessage(
+            isNativeApp
+              ? "Email o password non corretti. Verifica le tue credenziali e riprova."
+              : "Email o password non corretti. Verifica le tue credenziali e riprova, oppure registrati come nuovo gestore."
+          );
           break;
         case "auth/too-many-requests":
           setErrorMessage("Troppi tentativi di accesso non riusciti. L'accesso da questo dispositivo è temporaneamente bloccato per motivi di sicurezza.");
@@ -735,7 +742,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               Sito Web SforbiciaSmart
             </button>
           )}
-          {isRegister && (
+          {!isNativeApp && isRegister && (
             <button
               type="button"
               onClick={() => {
@@ -761,10 +768,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
             SforbiciaSmart
           </h1>
           <p className="text-gray-500 text-xs mt-1 text-center font-medium px-2">
-            {isRegister 
-              ? "Crea il tuo account ed entra nel workspace" 
-              : "Gestisci i tuoi saloni con semplicità ed efficienza"
-            }
+            {!isNativeApp && isRegister
+              ? "Crea il tuo account ed entra nel workspace"
+              : isNativeApp
+              ? "Accedi al tuo account per entrare nell'area operativa"
+              : "Gestisci i tuoi saloni con semplicità ed efficienza"}
           </p>
         </div>
 
@@ -883,7 +891,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
 
         {/* Email/Password Auth Form */}
         <form onSubmit={handleSubmit} className="space-y-3">
-          {isRegister && (
+          {!isNativeApp && isRegister && (
             <>
               {/* Names row */}
               <div className="grid grid-cols-2 gap-3 animate-fadeIn">
@@ -987,7 +995,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               <input
                 type="email"
                 required
-                placeholder="nome@salone.it"
+                placeholder={isNativeApp ? "nome@email.it" : "nome@salone.it"}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
@@ -1006,7 +1014,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
                 Password
               </label>
-              {!isRegister && (
+              {(!isRegister || isNativeApp) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1040,7 +1048,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
             )}
           </div>
 
-          {isRegister && (
+          {!isNativeApp && isRegister && (
             <div className="pt-1 space-y-1 animate-fadeIn">
               <label className="flex items-start gap-2.5 cursor-pointer select-none">
                 <input
@@ -1116,31 +1124,35 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               </>
             ) : (
               <>
-                {isRegister ? "Registrati ora" : "Accedi adesso"}
+                {!isNativeApp && isRegister ? "Registrati ora" : "Accedi adesso"}
                 <ArrowRight className="w-3.5 h-3.5" />
               </>
             )}
           </button>
         </form>
 
-        {/* Toggle Mode */}
+        {/* Toggle Mode (Web Only — Apple Guideline 3.1.1 prohibits business account registration inside the native app) */}
         <div className="mt-5 pt-4 border-t border-gray-100 flex flex-col items-center gap-1">
-          <p className="text-[11px] text-gray-500 font-medium">
-            {isRegister ? "Hai già un account gestore?" : "Nuovo gestore? Registra il tuo negozio"}
-          </p>
-          <button
-            type="button"
-            onClick={() => {
-              setIsRegister(!isRegister);
-              setErrorCode("");
-              setErrorMessage("");
-              setValidationErrors({});
-            }}
-            className="text-[11px] font-bold text-[#1a3a8f] hover:text-[#152f73] underline-offset-4 hover:underline transition-all cursor-pointer"
-          >
-            {isRegister ? "Ritorna alla schermata di login" : "Crea un account gestore"}
-          </button>
-          <div className="mt-3 pt-2.5 border-t border-gray-100 w-full flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] text-gray-400 font-medium">
+          {!isNativeApp && (
+            <>
+              <p className="text-[11px] text-gray-500 font-medium">
+                {isRegister ? "Hai già un account gestore?" : "Nuovo gestore? Registra il tuo negozio"}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsRegister(!isRegister);
+                  setErrorCode("");
+                  setErrorMessage("");
+                  setValidationErrors({});
+                }}
+                className="text-[11px] font-bold text-[#1a3a8f] hover:text-[#152f73] underline-offset-4 hover:underline transition-all cursor-pointer"
+              >
+                {isRegister ? "Ritorna alla schermata di login" : "Crea un account gestore"}
+              </button>
+            </>
+          )}
+          <div className={`${!isNativeApp ? "mt-3 pt-2.5 border-t border-gray-100" : ""} w-full flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] text-gray-400 font-medium`}>
             <button
               type="button"
               onClick={() => openLegalPage("/privacy")}

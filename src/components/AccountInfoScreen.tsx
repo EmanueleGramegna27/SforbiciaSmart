@@ -1143,14 +1143,14 @@ export default function AccountInfoScreen() {
               : userRole === "receptionist"
               ? "Profilo Collaboratore"
               : detectIsMobileApp()
-              ? "Account & Profilo Azienda"
+              ? "Profilo & Account"
               : "Account, Profilo Azienda & Piani"}
           </h1>
           <p className="text-slate-500 text-xs sm:text-sm leading-relaxed">
             {userRole !== "owner"
               ? "Gestisci le informazioni personali del tuo profilo e controlla le tue sedi operative."
               : detectIsMobileApp()
-              ? "Gestisci il tuo profilo personale, i dati fiscali aziendali e le impostazioni del tuo account."
+              ? "Gestisci il tuo profilo personale, le sedi operative e le impostazioni del tuo account."
               : "Gestisci il tuo profilo personale, i dati fiscali aziendali e il piano di abbonamento attivo."}
           </p>
         </div>
@@ -1172,7 +1172,11 @@ export default function AccountInfoScreen() {
 
       {/* Responsive Segmented Pill Tabs Navigation */}
       <div className={`bg-slate-100/90 p-1.5 rounded-2xl border border-slate-200/60 shadow-2xs grid gap-1.5 ${
-        userRole !== "owner" ? "grid-cols-1" : "grid-cols-2 lg:grid-cols-4"
+        userRole !== "owner"
+          ? "grid-cols-1"
+          : detectIsMobileApp()
+          ? "grid-cols-2"
+          : "grid-cols-2 lg:grid-cols-4"
       }`}>
         <button
           type="button"
@@ -1194,7 +1198,7 @@ export default function AccountInfoScreen() {
           </span>
         </button>
 
-        {userRole === "owner" && (
+        {userRole === "owner" && !detectIsMobileApp() && (
           <button
             type="button"
             onClick={() => {
@@ -1238,7 +1242,7 @@ export default function AccountInfoScreen() {
           </button>
         )}
 
-        {userRole === "owner" && (
+        {userRole === "owner" && !detectIsMobileApp() && (
           <button
             type="button"
             onClick={() => {
@@ -1254,8 +1258,8 @@ export default function AccountInfoScreen() {
           >
             <CreditCard className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span className="truncate">
-              <span className="sm:hidden">{detectIsMobileApp() ? "Account" : "Piani"}</span>
-              <span className="hidden sm:inline">{detectIsMobileApp() ? "Stato Account" : "Piani & Abbonamento"}</span>
+              <span className="sm:hidden">Piani</span>
+              <span className="hidden sm:inline">Piani & Abbonamento</span>
             </span>
           </button>
         )}
@@ -1750,7 +1754,9 @@ export default function AccountInfoScreen() {
                         >
                           <option value="">Preferisco non specificare</option>
                           <option value="Stavo solo provando l'applicazione">Stavo solo provando l&apos;applicazione</option>
-                          <option value="Prezzo dei piani Pro / Elite AI">Prezzo dei piani Pro / Elite AI</option>
+                          {!detectIsMobileApp() && (
+                            <option value="Prezzo dei piani Pro / Elite AI">Prezzo dei piani Pro / Elite AI</option>
+                          )}
                           <option value="Manca una funzionalità che cercavo">Manca una funzionalità che cercavo</option>
                           <option value="Chiusura o cambio attività del salone">Chiusura o cambio attività del salone</option>
                           <option value="Altro motivo">Altro motivo</option>
@@ -1906,7 +1912,7 @@ export default function AccountInfoScreen() {
       {/* ===================================================================
           TAB 2: PROFILO AZIENDA & DATI DI FATTURAZIONE (Full-Width Tablet, Sticky 8/4 Split PC)
           =================================================================== */}
-      {activeTab === "fatturazione" && userRole === "owner" && (
+      {activeTab === "fatturazione" && userRole === "owner" && !detectIsMobileApp() && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           {/* Main Billing Form (100% on Smartphone & Tablet, 8 cols on PC) */}
           <div className="xl:col-span-8 bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs">
@@ -2261,13 +2267,15 @@ export default function AccountInfoScreen() {
           TAB 3: EMAIL AUTOMATICHE (PROMEMORIA 24H & AUGURI COMPLEANNO)
           =================================================================== */}
       {activeTab === "automazioni" && userRole === "owner" && (
-        <EmailRemindersPanel onGoToPlans={() => setActiveTab("abbonamento")} />
+        <EmailRemindersPanel
+          onGoToPlans={detectIsMobileApp() ? undefined : () => setActiveTab("abbonamento")}
+        />
       )}
 
       {/* ===================================================================
           TAB 4: PIANI & ABBONAMENTO SAAS (Full-Width Responsive)
           =================================================================== */}
-      {activeTab === "abbonamento" && userRole === "owner" && (() => {
+      {activeTab === "abbonamento" && userRole === "owner" && !detectIsMobileApp() && (() => {
         const isNativeApp = detectIsMobileApp();
         return (
           <div className="space-y-6">

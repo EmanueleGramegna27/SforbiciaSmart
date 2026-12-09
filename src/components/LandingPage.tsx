@@ -656,7 +656,17 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
   };
 
   const openGuidesPage = () => navigateToPage("guides");
-  const returnHomeTop = () => navigateToPage("home");
+  const returnHomeTop = () => {
+    if (isNativeApp) {
+      if (window.location.pathname !== "/") {
+        window.history.pushState({}, "", "/");
+        window.dispatchEvent(new Event("sforbicia:navigate"));
+      }
+      onOpenAuth("login");
+      return;
+    }
+    navigateToPage("home");
+  };
 
   const activeMoment = TIMELINE_MOMENTS[activeMomentIdx];
   const activeCoachPrompt = COACH_PROMPTS.find((p) => p.id === selectedPromptId) || COACH_PROMPTS[0];
@@ -2442,24 +2452,26 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                 </div>
               )}
 
-              {/* Bottom CTA in Guides Page */}
-              <div className="rounded-3xl bg-gradient-to-br from-[#1a3a8f] to-[#132c6e] text-white p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg">
-                <div className="space-y-1">
-                  <h3 className="text-lg sm:text-xl font-bold">
-                    Pronto a mettere in pratica questi metodi nel tuo salone?
-                  </h3>
-                  <p className="text-xs sm:text-sm text-blue-100">
-                    Crea il tuo spazio gratuito SforbiciaSmart in 30 secondi su PC, Tablet o Smartphone.
-                  </p>
+              {/* Bottom CTA in Guides Page (Web Only) */}
+              {!isNativeApp && (
+                <div className="rounded-3xl bg-gradient-to-br from-[#1a3a8f] to-[#132c6e] text-white p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg">
+                  <div className="space-y-1">
+                    <h3 className="text-lg sm:text-xl font-bold">
+                      Pronto a mettere in pratica questi metodi nel tuo salone?
+                    </h3>
+                    <p className="text-xs sm:text-sm text-blue-100">
+                      Crea il tuo spazio gratuito SforbiciaSmart in 30 secondi su PC, Tablet o Smartphone.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuth("register")}
+                    className="min-h-[48px] px-6 py-3 rounded-2xl bg-white text-[#1a3a8f] hover:bg-[#eef2ff] text-xs sm:text-sm font-bold uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {isAuthenticated ? "Torna al Gestionale" : "Inizia Gratis (€0)"}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onOpenAuth("register")}
-                  className="min-h-[48px] px-6 py-3 rounded-2xl bg-white text-[#1a3a8f] hover:bg-[#eef2ff] text-xs sm:text-sm font-bold uppercase tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {isAuthenticated ? "Torna al Gestionale" : "Inizia Gratis (€0)"}
-                </button>
-              </div>
+              )}
             </div>
           </section>
         </main>
@@ -2479,7 +2491,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                 className="inline-flex items-center gap-2 min-h-[44px] px-4 py-2 rounded-2xl bg-white/15 hover:bg-white/25 text-xs sm:text-sm font-bold text-white cursor-pointer transition-colors"
               >
                 <ArrowLeft className="w-4 h-4" />
-                <span>Torna alla Home</span>
+                <span>{isNativeApp ? "Torna all'App" : "Torna alla Home"}</span>
               </a>
 
               <div className="space-y-2">
@@ -2837,14 +2849,16 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                         {LEGAL_CONFIG.brandName} utilizza cookie tecnici e token di archiviazione locale strettamente necessari per mantenere attiva e sicura la sessione dell&apos;utente (Firebase Authentication), salvare le preferenze sui cookie e memorizzare la sede operativa selezionata. Tali strumenti non richiedono consenso preventivo.
                       </p>
                     </div>
-                    <div className="space-y-2">
-                      <h2 className="text-lg font-bold text-[#1a2035]">
-                        2. Spazi Pubblicitari sul Piano Gratis e Partner (Google AdSense)
-                      </h2>
-                      <p>
-                        Esclusivamente nel <strong>Piano Gratis (€0/mese)</strong> su Web possono essere mostrati spazi pubblicitari conformi alle policy Google AdSense e partner di settore. Gli script pubblicitari e gli eventuali cookie di profilazione non vengono caricati prima del consenso esplicito dell&apos;utente (o dell&apos;eventuale piattaforma CMP certificata). Passando ai piani <strong>Pro</strong> o <strong>Elite AI</strong>, ogni spazio pubblicitario viene automaticamente disattivato.
-                      </p>
-                    </div>
+                    {!isNativeApp && (
+                      <div className="space-y-2">
+                        <h2 className="text-lg font-bold text-[#1a2035]">
+                          2. Spazi Pubblicitari sul Piano Gratis e Partner (Google AdSense)
+                        </h2>
+                        <p>
+                          Esclusivamente nel <strong>Piano Gratis (€0/mese)</strong> su Web possono essere mostrati spazi pubblicitari conformi alle policy Google AdSense e partner di settore. Gli script pubblicitari e gli eventuali cookie di profilazione non vengono caricati prima del consenso esplicito dell&apos;utente (o dell&apos;eventuale piattaforma CMP certificata). Passando ai piani <strong>Pro</strong> o <strong>Elite AI</strong>, ogni spazio pubblicitario viene automaticamente disattivato.
+                        </p>
+                      </div>
+                    )}
                     <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
                       <p className="text-xs sm:text-sm text-slate-600">
                         Puoi rivedere o revocare in qualsiasi momento le tue preferenze sui cookie non essenziali.
@@ -2866,20 +2880,28 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                       <h2 className="text-lg font-bold text-[#1a2035]">
                         1. Fornitore del Servizio e Configurazioni Cloud
                       </h2>
-                      <p>
-                        {LEGAL_CONFIG.brandName} ({LEGAL_CONFIG.domain}) è una piattaforma software cloud gestionale per saloni di acconciatura, centri unisex e barber shop, disponibile in tre livelli operativi sincronizzati:
-                      </p>
-                      <ul className="list-disc list-inside space-y-1.5">
-                        <li>
-                          <strong>Profilo Gratis{isNativeApp ? "" : " (€0/mese)"}:</strong> 1 sede operativa, fino a 2 collaboratori, clienti/appuntamenti/servizi/magazzino illimitati, note tecniche cliente, cassa, performance del mese corrente, Coach AI 24/7 e 1 export Excel/mese per sezione.
-                        </li>
-                        <li>
-                          <strong>Profilo Pro{isNativeApp ? "" : " (€20/mese oppure €216/anno)"}:</strong> fino a 3 sedi, collaboratori illimitati + <strong>Account Receptionist</strong> e <strong>Account Operatore</strong> dedicati, <strong>Prenotazioni Online 24/7</strong> (link pubblico e QR Code per sede), <strong>Cronologia Schede Tecniche Cliente</strong>, <strong>Prenotazione Vocale AI</strong>, provvigioni collaboratori, storico performance completo, Utile Netto &amp; spese personalizzabili, export/import Excel illimitati, listini VIP, email promemoria 24h e Lista d&apos;Attesa WhatsApp.
-                        </li>
-                        <li>
-                          <strong>Profilo Elite AI{isNativeApp ? "" : " (€40/mese oppure €420/anno)"}:</strong> tutto il profilo Pro più sedi illimitate, Cruscotto Analista del Salone, email recensioni Google post check-out, email compleanni, recupero clienti inattivi &amp; Promo Flash WhatsApp, AI Up-selling in cassa e Specchio Look AI (150 crediti mensili).
-                        </li>
-                      </ul>
+                      {isNativeApp ? (
+                        <p>
+                          {LEGAL_CONFIG.brandName} ({LEGAL_CONFIG.domain}) è una piattaforma software cloud gestionale sincronizzata per saloni di acconciatura, centri unisex e barber shop, comprendente agenda appuntamenti multi-operatore, anagrafiche clienti e schede tecniche, prenotazioni online 24/7, gestione collaboratori, cassa, magazzino, analisi delle performance e strumenti di assistenza AI.
+                        </p>
+                      ) : (
+                        <>
+                          <p>
+                            {LEGAL_CONFIG.brandName} ({LEGAL_CONFIG.domain}) è una piattaforma software cloud gestionale per saloni di acconciatura, centri unisex e barber shop, disponibile in tre livelli operativi sincronizzati:
+                          </p>
+                          <ul className="list-disc list-inside space-y-1.5">
+                            <li>
+                              <strong>Profilo Gratis (€0/mese):</strong> 1 sede operativa, fino a 2 collaboratori, clienti/appuntamenti/servizi/magazzino illimitati, note tecniche cliente, cassa, performance del mese corrente, Coach AI 24/7 e 1 export Excel/mese per sezione.
+                            </li>
+                            <li>
+                              <strong>Profilo Pro (€20/mese oppure €216/anno):</strong> fino a 3 sedi, collaboratori illimitati + <strong>Account Receptionist</strong> e <strong>Account Operatore</strong> dedicati, <strong>Prenotazioni Online 24/7</strong> (link pubblico e QR Code per sede), <strong>Cronologia Schede Tecniche Cliente</strong>, <strong>Prenotazione Vocale AI</strong>, provvigioni collaboratori, storico performance completo, Utile Netto &amp; spese personalizzabili, export/import Excel illimitati, listini VIP, email promemoria 24h e Lista d&apos;Attesa WhatsApp.
+                            </li>
+                            <li>
+                              <strong>Profilo Elite AI (€40/mese oppure €420/anno):</strong> tutto il profilo Pro più sedi illimitate, Cruscotto Analista del Salone, email recensioni Google post check-out, email compleanni, recupero clienti inattivi &amp; Promo Flash WhatsApp, AI Up-selling in cassa e Specchio Look AI (150 crediti mensili).
+                            </li>
+                          </ul>
+                        </>
+                      )}
                       {hasFiscalEntityDetails() ? (
                         <p className="text-xs sm:text-sm bg-[#f8f9fc] border border-slate-200/80 rounded-2xl p-4 text-slate-700">
                           <strong>Soggetto gestore:</strong> {LEGAL_CONFIG.ragioneSociale}
@@ -2921,7 +2943,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                         4. Modello Self-Service, Assistenza Asincrona e Disponibilità
                       </h2>
                       <p>
-                        {LEGAL_CONFIG.brandName} è erogato come piattaforma software cloud <strong>100% self-service e automatizzata</strong>, fornita nello stato in cui si trova (<em>&ldquo;as-is&rdquo;</em>) tramite Web, PWA e app mobile. L&apos;attivazione dell&apos;account, l&apos;importazione dati Excel, la gestione del salone, i cambi piano e la cancellazione GDPR operano in autonomia senza intervento manuale.
+                        {LEGAL_CONFIG.brandName} è erogato come piattaforma software cloud <strong>100% self-service e automatizzata</strong>, fornita nello stato in cui si trova (<em>&ldquo;as-is&rdquo;</em>) tramite Web, PWA e app mobile. L&apos;operatività quotidiana, l&apos;importazione dati Excel, la gestione delle sedi e la cancellazione GDPR operano in autonomia senza intervento manuale.
                       </p>
                       <p>
                         Il supporto operativo di primo livello è fornito h24/7 dall&apos;assistente automatico integrato <strong>SforbiciaSmart AI Coach</strong> e dalle guide pubbliche. <strong>Non sono previsti assistenza telefonica, canali WhatsApp, live chat con operatore umano, servizi di reperibilità né SLA di risposta o intervento in tempo reale.</strong> Eventuali comunicazioni amministrative o tecniche inviate a <strong>{LEGAL_CONFIG.contactEmail}</strong> vengono gestite esclusivamente in modalità asincrona, con tempi indicativi di riscontro di 3–5 giorni lavorativi (esclusi festivi, periodi di sospensione o manutenzioni programmate).
@@ -2933,7 +2955,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                 {pageView === "contact" && (
                   <>
                     <p>
-                      {LEGAL_CONFIG.brandName} è progettato per essere utilizzato in completa autonomia: registrazione, configurazione sedi, <strong>importazione massiva Excel</strong> di clienti/listini/team, gestione abbonamenti e cancellazione GDPR sono <strong>100% self-service</strong> dentro il gestionale, con il supporto immediato delle <a href="/guide" onClick={(e) => { e.preventDefault(); navigateToPage("guides"); }} className="text-[#1a3a8f] font-bold hover:underline">Guide Operative</a> e dell&apos;<strong>AI Coach integrato 24/7</strong>.
+                      {LEGAL_CONFIG.brandName} è progettato per essere utilizzato in completa autonomia: configurazione sedi, <strong>importazione massiva Excel</strong> di clienti/listini/team e cancellazione GDPR sono <strong>100% self-service</strong> dentro il gestionale, con il supporto immediato dell&apos;<strong>AI Coach integrato 24/7</strong>.
                     </p>
                     <div className="bg-[#f8f9fc] border border-slate-200/80 rounded-2xl p-5 sm:p-6 space-y-3 text-[#1a2035]">
                       <p>
@@ -2974,7 +2996,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                         </div>
                       )}
                       <p>
-                        <strong>Assistente AI Coach automatico in-app:</strong> disponibile 24 ore su 24, 7 giorni su 7 direttamente all&apos;interno del gestionale subito dopo l&apos;accesso gratuito.
+                        <strong>Assistente AI Coach automatico in-app:</strong> disponibile 24 ore su 24, 7 giorni su 7 direttamente all&apos;interno del gestionale.
                       </p>
                     </div>
                   </>
@@ -3003,28 +3025,28 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
               </p>
             </div>
 
-            <div className="space-y-2">
-              <span className="font-bold text-[#1a2035] block">Esplora</span>
-              <ul className="space-y-2">
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => navigateToSection("come-funziona")}
-                    className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left"
-                  >
-                    Specchio AI & Schede Tecniche
-                  </button>
-                </li>
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => navigateToSection("funzionalita")}
-                    className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left"
-                  >
-                    Timeline Funzionalità 09:00–20:00
-                  </button>
-                </li>
-                {!isNativeApp && (
+            {!isNativeApp && (
+              <div className="space-y-2">
+                <span className="font-bold text-[#1a2035] block">Esplora</span>
+                <ul className="space-y-2">
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => navigateToSection("come-funziona")}
+                      className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left"
+                    >
+                      Specchio AI & Schede Tecniche
+                    </button>
+                  </li>
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => navigateToSection("funzionalita")}
+                      className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left"
+                    >
+                      Timeline Funzionalità 09:00–20:00
+                    </button>
+                  </li>
                   <li>
                     <button
                       type="button"
@@ -3034,21 +3056,21 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                       Prezzi (Gratis / Pro / Elite AI)
                     </button>
                   </li>
-                )}
-                <li>
-                  <a
-                    href="/guide"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      openGuidesPage();
-                    }}
-                    className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left font-bold text-[#1a3a8f] inline-block"
-                  >
-                    Accademia & Guide Operative
-                  </a>
-                </li>
-              </ul>
-            </div>
+                  <li>
+                    <a
+                      href="/guide"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        openGuidesPage();
+                      }}
+                      className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left font-bold text-[#1a3a8f] inline-block"
+                    >
+                      Accademia & Guide Operative
+                    </a>
+                  </li>
+                </ul>
+              </div>
+            )}
 
             <div className="space-y-2">
               <span className="font-bold text-[#1a2035] block">Informazioni Legali</span>
@@ -3220,16 +3242,18 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                 >
                   Chiudi Articolo
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedGuide(null);
-                    onOpenAuth("register");
-                  }}
-                  className="min-h-[42px] px-4 py-2 text-xs font-bold text-white bg-[#1a3a8f] hover:bg-[#132c6e] rounded-2xl cursor-pointer"
-                >
-                  {isAuthenticated ? "Torna al Gestionale" : "Prova Gratis SforbiciaSmart"}
-                </button>
+                {!isNativeApp && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedGuide(null);
+                      onOpenAuth("register");
+                    }}
+                    className="min-h-[42px] px-4 py-2 text-xs font-bold text-white bg-[#1a3a8f] hover:bg-[#132c6e] rounded-2xl cursor-pointer"
+                  >
+                    {isAuthenticated ? "Torna al Gestionale" : "Prova Gratis SforbiciaSmart"}
+                  </button>
+                )}
               </div>
             </div>
           </div>

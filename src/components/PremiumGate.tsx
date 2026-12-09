@@ -37,7 +37,7 @@ export default function PremiumGate({
           <div className="bg-slate-50/80 rounded-2xl p-5 text-left border border-slate-200/70">
             <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block mb-3">
               {isNativeApp
-                ? "Funzionalità incluse nei profili Pro ed Elite AI:"
+                ? "Funzionalità incluse in questa sezione:"
                 : "Vantaggi dei piani Pro (€20) & Elite AI (€40):"}
             </span>
             <ul className="space-y-2.5 text-xs text-slate-600">
@@ -49,7 +49,11 @@ export default function PremiumGate({
               </li>
               <li className="flex items-start gap-2">
                 <Check className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                <span>Gestione fino a 3 sedi (Pro) o sedi illimitate (Elite AI).</span>
+                <span>
+                  {isNativeApp
+                    ? "Gestione multi-sede e coordinamento operativo centralizzato."
+                    : "Gestione fino a 3 sedi (Pro) o sedi illimitate (Elite AI)."}
+                </span>
               </li>
               <li className="flex items-start gap-2">
                 <Check className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
@@ -64,7 +68,9 @@ export default function PremiumGate({
               <li className="flex items-start gap-2">
                 <Check className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                 <span>
-                  Consulenza Look Studio AI (150 crediti/mese) inclusa nel piano Elite AI.
+                  {isNativeApp
+                    ? "Consulenza Look Studio AI con simulazione fotografica in poltrona."
+                    : "Consulenza Look Studio AI (150 crediti/mese) inclusa nel piano Elite AI."}
                 </span>
               </li>
             </ul>
