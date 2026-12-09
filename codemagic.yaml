@@ -69,6 +69,8 @@ workflows:
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
+      android_signing:
+        - sforbiciasmart_keystore
       vars:
         PACKAGE_NAME: "app.sforbiciasmart.gestionale"
       node: 22
@@ -87,36 +89,15 @@ workflows:
           npx cap add android
           npx cap sync android
           node mobile/scripts/prepare-android.mjs
-      - name: Configurazione Keystore di firma produzione e compilazione Android App Bundle (.aab)
+      - name: Compilazione Android App Bundle (.aab) firmato con Keystore criptato Codemagic
         script: |
-          mkdir -p build/android/keystore
           if [ -z "$CM_KEYSTORE_PATH" ]; then
-            export CM_KEYSTORE_PATH="$PWD/build/android/keystore/sforbiciasmart-upload-keystore.jks"
-            export CM_KEYSTORE_PASSWORD="SforbiciaUploadKey2026!"
-            export CM_KEY_ALIAS="sforbiciasmart"
-            export CM_KEY_PASSWORD="SforbiciaUploadKey2026!"
-            keytool -genkeypair -v \
-              -keystore "$CM_KEYSTORE_PATH" \
-              -alias "$CM_KEY_ALIAS" \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass "$CM_KEYSTORE_PASSWORD" \
-              -keypass "$CM_KEY_PASSWORD" \
-              -dname "CN=SforbiciaSmart, OU=SaaS, O=SforbiciaSmart, L=Roma, S=RM, C=IT"
-            cat <<EOF > build/android/keystore/IMPORTANTE-credenziali-keystore.txt
-          CONSERVA QUESTO FILE E IL FILE sforbiciasmart-upload-keystore.jks IN UN POSTO SICURO!
-          Ti serviranno per caricare tutti i futuri aggiornamenti su Google Play Console (sezione Signing / Keystore di Codemagic):
-          Keystore file: sforbiciasmart-upload-keystore.jks
-          Keystore password: SforbiciaUploadKey2026!
-          Key alias: sforbiciasmart
-          Key password: SforbiciaUploadKey2026!
-          EOF
+            echo "ERRORE: Keystore non configurato nelle impostazioni Android Code Signing di Codemagic (riferimento: sforbiciasmart_keystore)."
+            exit 1
           fi
           cd android
           chmod +x gradlew
           ./gradlew bundleRelease
     artifacts:
       - android/app/build/outputs/bundle/release/*.aab
-      - build/android/keystore/*
 

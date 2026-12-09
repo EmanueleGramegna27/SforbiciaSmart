@@ -618,7 +618,7 @@ service cloud.firestore {
       allow read, list: if isSignedIn() && isOwnerOrReceptionist(existing().ownerId);
       allow create: if isSignedIn() && isValidId(reportId) && isValidReportHistory(incoming());
       allow update: if false;
-      allow delete: if isSignedIn() && isValidId(reportId) && isOwnerOrReceptionist(existing().ownerId);
+      allow delete: if isSignedIn() && isValidId(reportId) && isStrictOwner(existing().ownerId);
     }
 
     match /campaigns/{campaignId} {

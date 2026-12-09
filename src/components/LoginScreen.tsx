@@ -7,7 +7,8 @@ import {
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
   updateProfile,
-  sendPasswordResetEmail
+  sendPasswordResetEmail,
+  signOut
 } from "firebase/auth";
 import { 
   doc, 
@@ -163,6 +164,40 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     }
 
     if (!userSnap.exists()) {
+      if (isNativeApp) {
+        // Apple Guideline 3.1.1: Native app must not register new business accounts.
+        // Allow sign-in only if this user already has a pre-existing owner or staff record.
+        let hasPreExistingAccount = false;
+        try {
+          const [bizSnap, teamUidSnap, teamEmailSnap] = await Promise.all([
+            getDoc(doc(db, "business_settings", authUser.uid)).catch(() => null),
+            getDoc(doc(db, "team", authUser.uid)).catch(() => null),
+            resolvedEmail
+              ? getDoc(doc(db, "team", resolvedEmail)).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          hasPreExistingAccount = Boolean(
+            bizSnap?.exists() || teamUidSnap?.exists() || teamEmailSnap?.exists()
+          );
+        } catch {
+          hasPreExistingAccount = false;
+        }
+
+        if (!hasPreExistingAccount) {
+          try {
+            await authUser.delete();
+          } catch {
+            // Ignore if delete requires recent login
+          }
+          await signOut(auth).catch(() => {});
+          const blockedErr: any = new Error(
+            "Nessun account attivo trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
+          );
+          blockedErr.code = "auth/native-registration-disabled";
+          throw blockedErr;
+        }
+      }
+
       const verified = Boolean(authUser.emailVerified || res.provider === "apple");
 
       const nowIso = new Date().toISOString();

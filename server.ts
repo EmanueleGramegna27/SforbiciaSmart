@@ -182,14 +182,22 @@ function escapeHtmlStr(input: unknown): string {
 }
 
 function getClientIp(req: express.Request): string {
+  // With app.set("trust proxy", 1), req.ip is resolved from the rightmost trusted load-balancer hop,
+  // preventing attackers from spoofing X-Forwarded-For headers to bypass rate limiters.
+  if (req.ip && typeof req.ip === "string" && req.ip.trim()) {
+    return req.ip.replace(/^::ffff:/, "").trim();
+  }
   const xff = req.headers["x-forwarded-for"];
   if (typeof xff === "string" && xff.trim()) {
-    return xff.split(",")[0].trim();
+    const hops = xff.split(",").map((h) => h.trim()).filter(Boolean);
+    if (hops.length > 0) {
+      return hops[hops.length - 1].replace(/^::ffff:/, "");
+    }
   }
   if (Array.isArray(xff) && xff.length > 0) {
-    return String(xff[0]).trim();
+    return String(xff[xff.length - 1]).replace(/^::ffff:/, "").trim();
   }
-  return req.ip || req.socket?.remoteAddress || "unknown";
+  return (req.socket?.remoteAddress || "unknown").replace(/^::ffff:/, "");
 }
 
 const rateLimitStore = new Map<string, number[]>();
@@ -384,6 +392,9 @@ function isServerEliteAI(plan: string): boolean {
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
+// Trust first reverse-proxy hop (Cloud Run Google Front End) for accurate req.ip resolution
+app.set("trust proxy", 1);
+
 // Gzip compression for all JS/CSS/HTML/SVG/JSON responses (~70% network payload reduction)
 app.use(compression({ threshold: 1024 }));
 
@@ -401,8 +412,11 @@ const NATIVE_ALLOWED_CORS_ORIGINS = new Set([
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "geolocation=(), payment=(self), usb=()");
   if (process.env.NODE_ENV === "production") {
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    res.setHeader("X-Frame-Options", "SAMEORIGIN");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'self'");
   }
 
   const origin = req.headers.origin;
@@ -444,6 +458,7 @@ interface NativeOAuthSessionRecord {
 
 const nativeOAuthSessions = new Map<string, NativeOAuthSessionRecord>();
 const NATIVE_OAUTH_SESSION_TTL_MS = 5 * 60 * 1000;
+const MAX_NATIVE_OAUTH_SESSIONS = 1000;
 
 function pruneNativeOAuthSessions() {
   const now = Date.now();
@@ -452,6 +467,11 @@ function pruneNativeOAuthSessions() {
       nativeOAuthSessions.delete(key);
     }
   }
+  while (nativeOAuthSessions.size >= MAX_NATIVE_OAUTH_SESSIONS) {
+    const oldestKey = nativeOAuthSessions.keys().next().value;
+    if (!oldestKey) break;
+    nativeOAuthSessions.delete(oldestKey);
+  }
 }
 
 function isValidNativeOAuthSessionId(id: unknown): id is string {
@@ -459,6 +479,11 @@ function isValidNativeOAuthSessionId(id: unknown): id is string {
 }
 
 app.post("/api/auth/native-oauth/complete", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`native_oauth_complete:${clientIp}`, 20, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Troppe richieste ravvicinate. Riprova tra poco." });
+  }
   try {
     pruneNativeOAuthSessions();
     const {
@@ -481,6 +506,9 @@ app.post("/api/auth/native-oauth/complete", requireAuth, async (req: Authenticat
     if (!userJson || typeof userJson !== "object" || userJson.uid !== req.authUser?.uid) {
       return res.status(403).json({ success: false, error: "Identità sessione OAuth non corrispondente." });
     }
+    if (JSON.stringify(userJson).length > 32768 || (credentialJson && JSON.stringify(credentialJson).length > 32768)) {
+      return res.status(400).json({ success: false, error: "Payload sessione OAuth troppo grande." });
+    }
 
     nativeOAuthSessions.set(sessionId, {
       status: "completed",
@@ -502,10 +530,19 @@ app.post("/api/auth/native-oauth/complete", requireAuth, async (req: Authenticat
 });
 
 app.post("/api/auth/native-oauth/cancel", (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`native_oauth_cancel:${clientIp}`, 25, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Troppe richieste." });
+  }
   pruneNativeOAuthSessions();
   const { sessionId } = req.body || {};
   if (!isValidNativeOAuthSessionId(sessionId)) {
     return res.status(400).json({ success: false, error: "ID sessione OAuth non valido." });
+  }
+  const existing = nativeOAuthSessions.get(sessionId);
+  if (existing && existing.status === "completed") {
+    return res.json({ success: true });
   }
   nativeOAuthSessions.set(sessionId, {
     status: "cancelled",
@@ -515,6 +552,11 @@ app.post("/api/auth/native-oauth/cancel", (req, res) => {
 });
 
 app.get("/api/auth/native-oauth/poll", (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`native_oauth_poll:${clientIp}`, 120, 5 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ status: "rate_limited", error: "Troppe richieste di polling." });
+  }
   pruneNativeOAuthSessions();
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   const sessionId = String(req.query.session_id || "").trim();
@@ -2338,7 +2380,7 @@ export async function deleteUserAccount(
   };
 }
 
-// API Route for GDPR Account Deletion (Owner authenticated only)
+// API Route for GDPR Account Deletion (Strict Owner authenticated only)
 app.post("/api/account/delete", requireAuth, async (req: AuthenticatedRequest, res) => {
   const {
     userId,
@@ -2356,6 +2398,24 @@ app.post("/api/account/delete", requireAuth, async (req: AuthenticatedRequest, r
 
   if (req.authUser?.uid !== String(userId)) {
     return res.status(403).json({ success: false, error: "Operazione non consentita: puoi eliminare solo il tuo account." });
+  }
+
+  const rl = checkRateLimit(`acct_delete:${req.authUser.uid}`, 3, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: "Troppi tentativi ravvicinati. Attendi qualche minuto prima di riprovare.",
+    });
+  }
+
+  if (adminCredentialsConfigured) {
+    const isStrictOwner = await verifyStrictOwnerCaller(req.authUser.uid, req.authUser.email);
+    if (!isStrictOwner) {
+      return res.status(403).json({
+        success: false,
+        error: "Solo il Titolare del salone può eseguire la cancellazione definitiva dell'account aziendale.",
+      });
+    }
   }
 
   const sanitizedAppleCode =
@@ -3941,8 +4001,10 @@ Restituisci esclusivamente la proposta di testo dell'e-mail da inviare, inserend
 });
 
 app.post("/api/marketing/send", requireAuth, async (req: AuthenticatedRequest, res) => {
+  let tenantOwnerId = req.authUser!.uid;
   try {
     const tenant = await resolveTenantAccess(req.authUser!.uid, req.authUser?.email);
+    tenantOwnerId = tenant.ownerId;
     if (tenant.role === "operator") {
       return res.status(403).json({ success: false, error: "Gli account Operatore non sono abilitati a questa funzione." });
     }
@@ -3966,7 +4028,46 @@ app.post("/api/marketing/send", requireAuth, async (req: AuthenticatedRequest, r
   const MAX_RECIPIENTS = 50;
   const boundedRecipients = recipients.slice(0, MAX_RECIPIENTS);
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-  const cleanSalonName = String(salonName || "SforbiciaSmart").trim().slice(0, 128);
+  let verifiedCustomerEmails: Set<string> | null = null;
+  let verifiedSalonNames: Set<string> = new Set();
+  let fallbackVerifiedSalonName = "";
+
+  if (adminCredentialsConfigured) {
+    try {
+      const db = getAdminDb();
+      const [custSnap, salonsSnap, bizSnap] = await Promise.all([
+        db.collection("customers").where("ownerId", "==", tenantOwnerId).get(),
+        db.collection("salons").where("ownerId", "==", tenantOwnerId).get(),
+        db.collection("business_settings").doc(tenantOwnerId).get(),
+      ]);
+      verifiedCustomerEmails = new Set(
+        custSnap.docs
+          .map((d) => String(d.data()?.email || "").trim().toLowerCase())
+          .filter(Boolean)
+      );
+      salonsSnap.docs.forEach((d) => {
+        const sName = String(d.data()?.name || "").trim();
+        if (sName) {
+          verifiedSalonNames.add(sName.toLowerCase());
+          if (!fallbackVerifiedSalonName) fallbackVerifiedSalonName = sName;
+        }
+      });
+      const ragSoc = String(bizSnap.data()?.ragioneSociale || bizSnap.data()?.ownerNome || "").trim();
+      if (ragSoc) {
+        verifiedSalonNames.add(ragSoc.toLowerCase());
+        if (!fallbackVerifiedSalonName) fallbackVerifiedSalonName = ragSoc;
+      }
+    } catch (verifyErr) {
+      console.error("[Marketing Send Recipient Verification Error]:", verifyErr);
+      return res.status(503).json({ success: false, error: "Impossibile verificare i destinatari in rubrica." });
+    }
+  }
+
+  const requestedSalonName = String(salonName || "").trim().slice(0, 128);
+  const cleanSalonName =
+    requestedSalonName && (verifiedSalonNames.size === 0 || verifiedSalonNames.has(requestedSalonName.toLowerCase()))
+      ? requestedSalonName
+      : fallbackVerifiedSalonName || requestedSalonName || "SforbiciaSmart";
   const safeSalonName = escapeHtmlStr(cleanSalonName);
   const cleanText = text.slice(0, 5000);
 
@@ -3977,13 +4078,24 @@ app.post("/api/marketing/send", requireAuth, async (req: AuthenticatedRequest, r
   for (const recipient of boundedRecipients) {
     const firstName = recipient?.name ? String(recipient.name).trim().split(" ")[0] : "Cliente";
     const personalizedText = cleanText.replace(/\[Nome\]/g, firstName);
-    const contact = typeof recipient?.email === "string" ? recipient.email.trim() : "";
+    const contact = typeof recipient?.email === "string" ? recipient.email.trim().toLowerCase() : "";
 
     if (!contact || !emailRegex.test(contact)) {
       processedDeliveries.push({
         recipientName: recipient?.name || "Cliente",
         contact: "N/A",
         status: "Saltato (email non valida)",
+        realSent: false,
+        sentAt: new Date().toISOString()
+      });
+      continue;
+    }
+
+    if (verifiedCustomerEmails && !verifiedCustomerEmails.has(contact)) {
+      processedDeliveries.push({
+        recipientName: recipient?.name || "Cliente",
+        contact,
+        status: "Saltato (non presente in rubrica clienti)",
         realSent: false,
         sentAt: new Date().toISOString()
       });
@@ -4498,16 +4610,13 @@ app.post("/api/upsell/suggest", requireAuth, async (req: AuthenticatedRequest, r
 // ==========================================
 // 5. AI CONSULENZA LOOK (FOTO TAGLIO & COLORE) - HYBRID WATERFALL + ZERO-COST DEV ENGINE
 // ==========================================
-app.get("/api/look-studio/status", async (req, res) => {
+app.get("/api/look-studio/status", requireAuth, async (_req: AuthenticatedRequest, res) => {
   const hasKey = Boolean(sanitizeEnv(process.env.GEMINI_API_KEY));
   const isCachedZeroBalance = Date.now() < prepayDepletedUntil;
   return res.json({
     success: true,
-    hasApiKey: hasKey,
     liveAiActive: hasKey && !isCachedZeroBalance,
     devZeroCostActive: !hasKey || isCachedZeroBalance,
-    activeImageModel: cachedWorkingImageModel || IMAGE_MODELS_WATERFALL[0] || "gemini-3.1-flash-lite-image",
-    waterfallModels: IMAGE_MODELS_WATERFALL,
   });
 });
 
@@ -4770,42 +4879,70 @@ import {
   declineWaitlistOffer 
 } from "./server/waitlistService";
 
-// 1. Get public offer details by token
+function isValidWaitlistToken(token: unknown): token is string {
+  return typeof token === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(token.trim());
+}
+
+// 1. Get public offer details by token (rate-limited & validated)
 app.get("/api/waitlist/offer/:token", async (req, res) => {
-  const { token } = req.params;
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`waitlist_offer:${clientIp}`, 40, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Troppe richieste ravvicinate. Riprova tra qualche minuto." });
+  }
+  const token = String(req.params.token || "").trim();
+  if (!isValidWaitlistToken(token)) {
+    return res.status(400).json({ success: false, reason: "NOT_FOUND", error: "Link non valido." });
+  }
   try {
     const db = getAdminDb();
     const result = await getWaitlistOffer(db, token);
     return res.json(result);
   } catch (err: any) {
     console.error("[Waitlist Get Offer Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: "Impossibile caricare i dettagli dell'offerta." });
   }
 });
 
-// 2. Atomic Claim slot
+// 2. Atomic Claim slot (rate-limited & validated)
 app.post("/api/waitlist/claim/:token", async (req, res) => {
-  const { token } = req.params;
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`waitlist_claim:${clientIp}`, 15, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Troppe richieste ravvicinate. Riprova tra qualche minuto." });
+  }
+  const token = String(req.params.token || "").trim();
+  if (!isValidWaitlistToken(token)) {
+    return res.status(400).json({ success: false, reason: "NOT_FOUND", error: "Link non valido." });
+  }
   try {
     const db = getAdminDb();
     const result = await claimWaitlistOffer(db, token);
     return res.json(result);
   } catch (err: any) {
     console.error("[Waitlist Claim Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: "Errore durante la conferma del posto." });
   }
 });
 
-// 3. Decline slot
+// 3. Decline slot (rate-limited & validated)
 app.post("/api/waitlist/decline/:token", async (req, res) => {
-  const { token } = req.params;
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`waitlist_decline:${clientIp}`, 15, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, error: "Troppe richieste ravvicinate. Riprova tra qualche minuto." });
+  }
+  const token = String(req.params.token || "").trim();
+  if (!isValidWaitlistToken(token)) {
+    return res.status(400).json({ success: false, error: "Link non valido." });
+  }
   try {
     const db = getAdminDb();
     const result = await declineWaitlistOffer(db, token);
     return res.json(result);
   } catch (err: any) {
     console.error("[Waitlist Decline Error]:", err);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: "Errore durante il rifiuto dell'offerta." });
   }
 });
 
