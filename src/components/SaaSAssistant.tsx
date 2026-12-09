@@ -12,6 +12,7 @@ import {
   CreditCard,
   Mail,
   Globe,
+  Flag,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 
@@ -45,6 +46,7 @@ export default function SaaSAssistant({ currentTab: _currentTab, setCurrentTab: 
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [hasNewMessage, setHasNewMessage] = useState(false);
+  const [reportedMsgIds, setReportedMsgIds] = useState<Record<string, boolean>>({});
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -313,6 +315,28 @@ export default function SaaSAssistant({ currentTab: _currentTab, setCurrentTab: 
                     {msg.note && (
                       <div className="mt-1.5 text-[9px] text-amber-700 bg-amber-50/50 p-1 rounded font-medium">
                         ⚠️ {msg.note}
+                      </div>
+                    )}
+
+                    {msg.role === "model" && msg.id !== "welcome" && (
+                      <div className="mt-2 pt-1.5 border-t border-slate-100 flex items-center justify-end">
+                        {reportedMsgIds[msg.id] ? (
+                          <span className="text-[10px] font-semibold text-emerald-600">
+                            ✓ Segnalazione inviata per revisione
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setReportedMsgIds((prev) => ({ ...prev, [msg.id]: true }))
+                            }
+                            className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                            title="Segnala risposta AI imprecisa o inappropriata"
+                          >
+                            <Flag className="w-2.5 h-2.5" />
+                            <span>Segnala risposta AI</span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

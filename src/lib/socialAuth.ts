@@ -268,6 +268,10 @@ function closeNativeOAuthSheet(): void {
     if (handler && typeof handler.postMessage === "function") {
       handler.postMessage({ action: "close" });
     }
+    const customTabBridge = (window as any).SforbiciaNativeOAuth;
+    if (customTabBridge && typeof customTabBridge.closeOAuthSheet === "function") {
+      customTabBridge.closeOAuthSheet();
+    }
   } catch {
     // Ignore
   }
@@ -278,6 +282,11 @@ function openNativeOAuthSheet(url: string): void {
     const handler = (window as any).webkit?.messageHandlers?.sforbiciaOAuth;
     if (handler && typeof handler.postMessage === "function") {
       handler.postMessage({ action: "open", url });
+      return;
+    }
+    const customTabBridge = (window as any).SforbiciaNativeOAuth;
+    if (customTabBridge && typeof customTabBridge.openOAuthSheet === "function") {
+      customTabBridge.openOAuthSheet(url);
       return;
     }
   } catch {

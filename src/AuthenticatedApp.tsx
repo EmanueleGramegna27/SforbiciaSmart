@@ -12,6 +12,7 @@ import { Loader2 } from "lucide-react";
 const PUBLIC_PAGE_PATHS = new Set([
   "/guide",
   "/privacy",
+  "/elimina-account",
   "/termini",
   "/cookie",
   "/dpa",
@@ -22,6 +23,7 @@ const KNOWN_FRONTEND_PATHS = new Set([
   "/",
   "/guide",
   "/privacy",
+  "/elimina-account",
   "/termini",
   "/cookie",
   "/dpa",

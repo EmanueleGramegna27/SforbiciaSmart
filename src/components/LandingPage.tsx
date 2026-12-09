@@ -103,6 +103,7 @@ function getPublicViewFromPath(pathname: string): PublicPageView {
     case "/guide":
       return "guides";
     case "/privacy":
+    case "/elimina-account":
       return "privacy";
     case "/cookie":
       return "cookie";
@@ -2645,6 +2646,35 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                       <p>
                         In ogni momento puoi esercitare i diritti di accesso, rettifica, cancellazione, limitazione, portabilità e opposizione scrivendo a <strong>{LEGAL_CONFIG.contactEmail}</strong> (riscontro entro 30 giorni ai sensi dell&apos;Art. 12, par. 3 GDPR). Resta sempre salvo il diritto di proporre reclamo all&apos;<strong>Autorità Garante per la Protezione dei Dati Personali</strong> (<a href="https://www.garanteprivacy.it" target="_blank" rel="noopener noreferrer" className="text-[#1a3a8f] font-bold hover:underline">www.garanteprivacy.it</a>) o all&apos;autorità di controllo competente.
                       </p>
+                    </div>
+
+                    <div id="elimina-account" className="bg-[#f8f9fc] border border-slate-200/80 rounded-2xl p-5 space-y-3">
+                      <h2 className="text-base sm:text-lg font-bold text-[#1a2035]">
+                        7. Procedura di Eliminazione Account e Dati Personali (Art. 17 GDPR)
+                      </h2>
+                      <p className="text-xs sm:text-sm text-slate-600">
+                        Gli utenti di <strong>{LEGAL_CONFIG.brandName}</strong> possono richiedere ed eseguire in qualsiasi momento l&apos;eliminazione definitiva del proprio account e di tutti i dati associati tramite due modalità:
+                      </p>
+                      <ol className="list-decimal list-inside space-y-1.5 text-xs sm:text-sm text-slate-700">
+                        <li>
+                          <strong>Eliminazione istantanea self-service (da App o da Web):</strong> accedi al tuo account, apri la sezione <strong>Profilo &amp; Account → Eliminazione Account &amp; GDPR</strong> e premi <strong>&ldquo;Elimina Account e Tutti i Dati&rdquo;</strong>. L&apos;operazione cancella immediatamente l&apos;account, le credenziali, i saloni, i clienti, gli appuntamenti, le schede tecniche e i collaboratori, rilasciando il <em>Certificato di Cancellazione Legal-Hash</em>.
+                        </li>
+                        <li>
+                          <strong>Richiesta via email (anche dopo aver disinstallato l&apos;app):</strong> invia un&apos;email dall&apos;indirizzo associato al tuo account a <strong>{LEGAL_CONFIG.contactEmail}</strong> con oggetto <em>&ldquo;Richiesta Eliminazione Account SforbiciaSmart&rdquo;</em>; la cancellazione totale viene completata entro 72 ore lavorative senza necessità di reinstallare l&apos;app.
+                        </li>
+                      </ol>
+                      <div className="pt-1 flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => onOpenAuth("login")}
+                          className="px-4 py-2.5 rounded-xl bg-[#1a3a8f] hover:bg-[#152f73] text-white text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          Accedi per Eliminare l&apos;Account
+                        </button>
+                        <span className="text-[11px] text-slate-500">
+                          Dati eliminati subito: profilo, saloni, clienti, agenda, schede tecniche. Conservati per soli obblighi di legge: eventuali documenti fiscali/contabili (10 anni ex art. 2220 c.c.).
+                        </span>
+                      </div>
                     </div>
                   </>
                 )}

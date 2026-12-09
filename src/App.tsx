@@ -16,6 +16,7 @@ const NotFoundScreen = lazy(() => import("./components/NotFoundScreen"));
 const PUBLIC_PAGE_PATHS = new Set([
   "/guide",
   "/privacy",
+  "/elimina-account",
   "/termini",
   "/cookie",
   "/dpa",
@@ -26,6 +27,7 @@ const KNOWN_FRONTEND_PATHS = new Set([
   "/",
   "/guide",
   "/privacy",
+  "/elimina-account",
   "/termini",
   "/cookie",
   "/dpa",

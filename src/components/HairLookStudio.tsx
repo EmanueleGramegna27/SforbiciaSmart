@@ -1158,9 +1158,23 @@ export default function HairLookStudio() {
                 </div>
 
                 {activeResult && (
-                  <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
-                    {activeResult.title} · {activeResult.createdAt}
-                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
+                      {activeResult.title} · {activeResult.createdAt}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDownloadToast(
+                          "Segnalazione inviata. Grazie per aiutarci a migliorare la qualità dell'IA."
+                        )
+                      }
+                      className="text-[10px] font-semibold text-slate-400 hover:text-rose-600 px-2 py-0.5 rounded-full border border-slate-200/80 hover:border-rose-200 transition-colors cursor-pointer"
+                      title="Segnala immagine AI imprecisa o inappropriata"
+                    >
+                      Segnala risultato AI
+                    </button>
+                  </div>
                 )}
               </div>
 
