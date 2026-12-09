@@ -124,13 +124,70 @@ if (fs.existsSync(infoPlistPath)) {
   );
 }
 
-// 4. Aggiorna AppDelegate.swift con UIScene lifecycle + SFSafariViewController OAuth bridge per compatibilità iOS 15.0 -> iOS 27.2+
+// 4. Aggiorna AppDelegate.swift e Main.storyboard con SforbiciaBridgeViewController (elimina la fascia bianca inferiore da 34pt mantenendo intatto il margine superiore Dynamic Island) + UIScene lifecycle + SFSafariViewController OAuth bridge
+const storyboardPath = path.join(iosAppDir, "Base.lproj", "Main.storyboard");
+if (fs.existsSync(storyboardPath)) {
+  let sb = fs.readFileSync(storyboardPath, "utf8");
+  sb = sb.replace(
+    /customClass="CAPBridgeViewController"\s+customModule="Capacitor"/g,
+    'customClass="SforbiciaBridgeViewController" customModule="App" customModuleProvider="target"'
+  );
+  fs.writeFileSync(storyboardPath, sb, "utf8");
+  console.log("[prepare-ios] Aggiornato Main.storyboard con SforbiciaBridgeViewController");
+}
+
 const appDelegatePath = path.join(iosAppDir, "AppDelegate.swift");
 if (fs.existsSync(appDelegatePath)) {
   const modernAppDelegateSwift = `import UIKit
 import Capacitor
 import SafariServices
 import WebKit
+
+class SforbiciaWebView: WKWebView {
+    override var safeAreaInsets: UIEdgeInsets {
+        let s = super.safeAreaInsets
+        return UIEdgeInsets(top: s.top, left: s.left, bottom: 0, right: s.right)
+    }
+}
+
+@objc(SforbiciaBridgeViewController)
+class SforbiciaBridgeViewController: CAPBridgeViewController {
+
+    override func webView(with frame: CGRect, configuration: WKWebViewConfiguration) -> WKWebView {
+        let wv = SforbiciaWebView(frame: frame, configuration: configuration)
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        let appBg = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
+        wv.backgroundColor = appBg
+        wv.scrollView.backgroundColor = appBg
+        return wv
+    }
+
+    private func removeBottomSafeAreaInset() {
+        let windowBottom = self.view.window?.safeAreaInsets.bottom ?? 0
+        if windowBottom > 0 && self.additionalSafeAreaInsets.bottom != -windowBottom {
+            self.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: -windowBottom, right: 0)
+        }
+        if let scrollView = self.webView?.scrollView {
+            if scrollView.contentInset.bottom != 0 {
+                scrollView.contentInset.bottom = 0
+            }
+            if scrollView.verticalScrollIndicatorInsets.bottom != 0 {
+                scrollView.verticalScrollIndicatorInsets.bottom = 0
+            }
+        }
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        removeBottomSafeAreaInset()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        removeBottomSafeAreaInset()
+    }
+
+}
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -174,8 +231,8 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
         guard let windowScene = (scene as? UIWindowScene) else { return }
         if self.window == nil {
             let window = UIWindow(windowScene: windowScene)
-            let storyboard = UIStoryboard(name: "Main", bundle: nil)
-            window.rootViewController = storyboard.instantiateInitialViewController() ?? CAPBridgeViewController()
+            window.backgroundColor = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
+            window.rootViewController = SforbiciaBridgeViewController()
             self.window = window
             window.makeKeyAndVisible()
         }
@@ -213,10 +270,19 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
         for delay in delays {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self = self else { return }
+                if let bridgeVC = self.findBridgeViewController(from: self.window?.rootViewController) {
+                    let windowBottom = self.window?.safeAreaInsets.bottom ?? 0
+                    if windowBottom > 0 && bridgeVC.additionalSafeAreaInsets.bottom != -windowBottom {
+                        bridgeVC.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: -windowBottom, right: 0)
+                    }
+                }
                 if let webView = self.currentWebView() {
                     webView.scrollView.contentInsetAdjustmentBehavior = .never
-                    webView.backgroundColor = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
-                    webView.scrollView.backgroundColor = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
+                    webView.scrollView.contentInset.bottom = 0
+                    webView.scrollView.verticalScrollIndicatorInsets.bottom = 0
+                    let appBg = UIColor(red: 248.0/255.0, green: 249.0/255.0, blue: 252.0/255.0, alpha: 1.0)
+                    webView.backgroundColor = appBg
+                    webView.scrollView.backgroundColor = appBg
                     if !self.isOAuthHandlerRegistered {
                         webView.configuration.userContentController.removeScriptMessageHandler(forName: "sforbiciaOAuth")
                         webView.configuration.userContentController.add(self, name: "sforbiciaOAuth")
@@ -303,7 +369,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
 }
 `;
   fs.writeFileSync(appDelegatePath, modernAppDelegateSwift, "utf8");
-  console.log("[prepare-ios] Aggiornato ios/App/App/AppDelegate.swift con UIScene lifecycle e SFSafariViewController OAuth bridge");
+  console.log("[prepare-ios] Aggiornato ios/App/App/AppDelegate.swift con SforbiciaBridgeViewController, UIScene lifecycle e SFSafariViewController OAuth bridge");
 }
 
 // 5. Aggiorna MARKETING_VERSION, CURRENT_PROJECT_VERSION e IPHONEOS_DEPLOYMENT_TARGET = 15.0 in project.pbxproj

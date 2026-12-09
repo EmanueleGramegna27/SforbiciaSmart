@@ -180,7 +180,7 @@ export default function Layout({
   };
 
   return (
-    <div className="fixed inset-0 h-[100dvh] w-full bg-[#f8f9fc] flex text-[#1a2035] font-sans overflow-hidden">
+    <div className="fixed inset-0 h-full w-full bg-[#f8f9fc] flex text-[#1a2035] font-sans overflow-hidden">
       {/* Sidebar - Tablet & Desktop (Collapsible Slim/Full Mode) */}
       <aside
         className={`hidden md:flex flex-col bg-white border-r border-slate-200/80 shrink-0 sticky top-0 h-full overflow-hidden shadow-2xs transition-all duration-200 pt-safe pb-safe ${
@@ -342,7 +342,7 @@ export default function Layout({
             onClick={() => setMobileMenuOpen(false)}
           />
           {/* Drawer content */}
-          <div className="relative flex flex-col w-76 max-w-[86%] bg-white h-full shadow-2xl animate-fadeIn z-10 rounded-r-3xl overflow-hidden border-r border-slate-200/80 pt-safe pb-safe">
+          <div className="relative flex flex-col w-76 max-w-[86%] bg-white h-full shadow-2xl animate-fadeIn z-10 rounded-r-3xl overflow-hidden border-r border-slate-200/80 pt-safe">
             <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-white">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-2xl bg-[#eef2ff] border border-[#1a3a8f]/10 flex items-center justify-center text-[#1a3a8f] shadow-2xs">
@@ -406,7 +406,7 @@ export default function Layout({
               })}
             </nav>
 
-            <div className="p-4 border-t border-slate-100 space-y-2 bg-slate-50/70">
+            <div className="p-4 pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))] border-t border-slate-100 space-y-2 bg-slate-50/70">
               <button
                 onClick={() => {
                   setCurrentTab("account_info");
