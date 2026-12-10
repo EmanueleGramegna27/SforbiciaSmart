@@ -1,5 +1,5 @@
 // SforbiciaSmart Service Worker - Offline Resilience & Full App Chunk Caching
-const CACHE_NAME = 'sforbiciasmart-v4';
+const CACHE_NAME = 'sforbiciasmart-v5';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -45,26 +45,7 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Cache Google Fonts stylesheets & font files for crisp offline typography
-  if (url.origin === 'https://fonts.googleapis.com' || url.origin === 'https://fonts.gstatic.com') {
-    event.respondWith(
-      caches.match(request).then((cached) => {
-        if (cached) return cached;
-        return fetch(request)
-          .then((response) => {
-            if (response && (response.status === 200 || response.type === 'opaque')) {
-              const clone = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-            }
-            return response;
-          })
-          .catch(() => new Response('', { status: 503, statusText: 'Offline' }));
-      })
-    );
-    return;
-  }
-
-  // Skip other cross-origin requests, API endpoints, and Vite dev/preview paths
+  // Skip cross-origin requests, API endpoints, and Vite dev/preview paths
   if (
     url.origin !== self.location.origin ||
     url.pathname.startsWith('/api/') ||

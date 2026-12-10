@@ -442,6 +442,12 @@ async function signInViaNativeOAuthBridge(
     provider
   )}&session_id=${encodeURIComponent(sessionId)}`;
 
+  try {
+    (window as any).__sforbiciaLastOAuthCallbackUrl = "";
+  } catch {
+    // Ignore
+  }
+
   openNativeOAuthSheet(bridgeUrl);
 
   const rawPayload = await new Promise<NativeOAuthBridgePayload>((resolve, reject) => {
@@ -449,6 +455,7 @@ async function signInViaNativeOAuthBridge(
     let pollTimer: number | null = null;
     let timeoutTimer: number | null = null;
     let resumeTimer: number | null = null;
+    let resumeRetryTimer: number | null = null;
     const openedAt = Date.now();
 
     const cleanup = () => {
@@ -463,6 +470,10 @@ async function signInViaNativeOAuthBridge(
       if (resumeTimer !== null) {
         window.clearTimeout(resumeTimer);
         resumeTimer = null;
+      }
+      if (resumeRetryTimer !== null) {
+        window.clearTimeout(resumeRetryTimer);
+        resumeRetryTimer = null;
       }
       window.removeEventListener("sforbicia-native-oauth-callback", onDeepLinkCallback as EventListener);
       window.removeEventListener("sforbicia-native-oauth-cancelled", onSheetCancelled as EventListener);
@@ -599,14 +610,47 @@ async function signInViaNativeOAuthBridge(
       }
     };
 
+    const scheduleForegroundRelease = () => {
+      if (resumeRetryTimer !== null) window.clearTimeout(resumeRetryTimer);
+      if (resumeTimer !== null) window.clearTimeout(resumeTimer);
+
+      // Second poll 650ms after returning to foreground to catch any in-flight /complete or deep link
+      resumeRetryTimer = window.setTimeout(() => {
+        if (!settled) {
+          pollOnce();
+        }
+      }, 650);
+
+      // Final safety check 1600ms after the app is visibly back in foreground:
+      // if no completed/unregistered status arrived, release the loading spinner cleanly.
+      resumeTimer = window.setTimeout(async () => {
+        const isPageHidden = () => document.visibilityState === "hidden";
+        if (settled || isPageHidden()) return;
+        await pollOnce();
+        if (!settled && !isPageHidden()) {
+          failCancelled();
+        }
+      }, 1600);
+    };
+
     const onAppResumed = () => {
       if (settled || Date.now() - openedAt < 1200) return;
       pollOnce();
+      scheduleForegroundRelease();
     };
 
     const onVisibilityChanged = () => {
       if (document.visibilityState === "visible") {
         onAppResumed();
+      } else {
+        if (resumeRetryTimer !== null) {
+          window.clearTimeout(resumeRetryTimer);
+          resumeRetryTimer = null;
+        }
+        if (resumeTimer !== null) {
+          window.clearTimeout(resumeTimer);
+          resumeTimer = null;
+        }
       }
     };
 
@@ -720,99 +764,12 @@ export async function signInWithAppleAccount(
     return signInViaNativeOAuthBridge("apple");
   }
 
-  // Web Login mode (allowRegistration === false): use zero-UID Apple JS SDK pre-check on production host
+  // Web Login mode (allowRegistration === false):
+  // Call signInWithPopup synchronously (zero preceding awaits so Safari never throws auth/popup-blocked),
+  // while socialLoginVerificationPending keeps the Dashboard gated until the server confirms registration.
   if (!allowRegistration) {
     setSocialLoginVerificationPending(true);
     try {
-      const currentHost = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
-      if (
-        typeof window !== "undefined" &&
-        typeof crypto !== "undefined" &&
-        Boolean(crypto.subtle) &&
-        APPLE_WEB_ALLOWED_HOSTS.has(currentHost)
-      ) {
-        let appleSdkHandled = false;
-        let appleCredResult: SocialSignInResult | null = null;
-        try {
-          const AppleID = await loadAppleJsSdk();
-          const clientId = (
-            (import.meta as any).env?.VITE_APPLE_SERVICES_ID || "app.sforbiciasmart.web"
-          ).trim();
-          const redirectUri = `${window.location.origin}/auth/apple/callback`;
-          const rawNonce = generateCryptoRandomString(32);
-          const hashedNonce = await sha256Hex(rawNonce);
-          const state = generateCryptoRandomString(24);
-
-          AppleID.auth.init({
-            clientId,
-            scope: "name email",
-            redirectURI: redirectUri,
-            state,
-            nonce: hashedNonce,
-            usePopup: true,
-          });
-
-          const appleResponse = await AppleID.auth.signIn();
-          const idToken = appleResponse?.authorization?.id_token;
-          const authorizationCode = appleResponse?.authorization?.code;
-          if (idToken) {
-            const preRes = await fetch(resolveApiUrl("/api/auth/apple-precheck"), {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                idToken,
-                rawNonce,
-                authorizationCode: typeof authorizationCode === "string" ? authorizationCode : undefined,
-                redirectUri,
-              }),
-            });
-            const preData = await preRes.json().catch(() => ({}));
-            if (preRes.ok && preData?.allowed === false) {
-              const err: any = new Error(
-                'Nessun account registrato trovato per questo indirizzo email. Per creare un nuovo account usa la sezione "Crea un account gestore".'
-              );
-              err.code = "auth/account-not-registered";
-              throw err;
-            }
-            if (!preRes.ok || !preData?.allowed) {
-              throw new Error(preData?.error || "Impossibile verificare l'identità Apple.");
-            }
-
-            const provider = new OAuthProvider("apple.com");
-            const oauthCred = provider.credential({ idToken, rawNonce });
-            const cred = await signInWithCredential(auth, oauthCred);
-            const addInfo = getAdditionalUserInfo(cred);
-            appleCredResult = {
-              credential: cred,
-              provider: "apple",
-              displayNameHint: deriveFriendlyName(
-                cred.user.displayName,
-                addInfo?.profile as Record<string, any> | undefined,
-                cred.user.email
-              ),
-              emailHint: (cred.user.email || "").toLowerCase(),
-              isNewUser: Boolean(addInfo?.isNewUser),
-            };
-            appleSdkHandled = true;
-          }
-        } catch (sdkErr: any) {
-          const code = String(sdkErr?.code || sdkErr?.error || "").toLowerCase();
-          if (
-            code === "auth/account-not-registered" ||
-            code.includes("popup_closed_by_user") ||
-            code.includes("user_cancelled") ||
-            isUserCancelledAuthError(sdkErr)
-          ) {
-            throw sdkErr;
-          }
-        }
-
-        if (appleSdkHandled && appleCredResult) {
-          return appleCredResult;
-        }
-      }
-
-      // Fallback Web Login mode (e.g. non-production preview domains): popup + immediate server check
       const provider = new OAuthProvider("apple.com");
       provider.addScope("email");
       provider.addScope("name");

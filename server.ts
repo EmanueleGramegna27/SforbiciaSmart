@@ -459,7 +459,9 @@ interface NativeOAuthSessionRecord {
 
 const nativeOAuthSessions = new Map<string, NativeOAuthSessionRecord>();
 const NATIVE_OAUTH_SESSION_TTL_MS = 5 * 60 * 1000;
+const NATIVE_OAUTH_TERMINAL_RETAIN_MS = 30 * 1000;
 const MAX_NATIVE_OAUTH_SESSIONS = 1000;
+const NATIVE_OAUTH_COLLECTION = "native_oauth_sessions";
 
 function pruneNativeOAuthSessions() {
   const now = Date.now();
@@ -477,6 +479,63 @@ function pruneNativeOAuthSessions() {
 
 function isValidNativeOAuthSessionId(id: unknown): id is string {
   return typeof id === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(id);
+}
+
+async function saveNativeOAuthSession(
+  sessionId: string,
+  record: NativeOAuthSessionRecord
+): Promise<void> {
+  pruneNativeOAuthSessions();
+  nativeOAuthSessions.set(sessionId, record);
+  try {
+    const db = getAdminDb();
+    const cleanDoc: Record<string, any> = {
+      expiresAt: record.createdAt + NATIVE_OAUTH_SESSION_TTL_MS,
+    };
+    for (const [k, v] of Object.entries(record)) {
+      if (v !== undefined) {
+        cleanDoc[k] = v;
+      }
+    }
+    await db.collection(NATIVE_OAUTH_COLLECTION).doc(sessionId).set(cleanDoc);
+  } catch (err: any) {
+    console.warn("[NativeOAuth] Firestore session write fallback to RAM:", err?.message || err);
+  }
+}
+
+async function getNativeOAuthSession(
+  sessionId: string
+): Promise<NativeOAuthSessionRecord | null> {
+  pruneNativeOAuthSessions();
+  const cached = nativeOAuthSessions.get(sessionId);
+  if (cached && Date.now() - cached.createdAt <= NATIVE_OAUTH_SESSION_TTL_MS) {
+    return cached;
+  }
+  try {
+    const db = getAdminDb();
+    const snap = await db.collection(NATIVE_OAUTH_COLLECTION).doc(sessionId).get();
+    if (!snap.exists) return null;
+    const data = snap.data() as (NativeOAuthSessionRecord & { expiresAt?: number }) | undefined;
+    if (!data || typeof data.createdAt !== "number") return null;
+    if (Date.now() - data.createdAt > NATIVE_OAUTH_SESSION_TTL_MS) {
+      db.collection(NATIVE_OAUTH_COLLECTION).doc(sessionId).delete().catch(() => {});
+      return null;
+    }
+    return data;
+  } catch (err: any) {
+    console.warn("[NativeOAuth] Firestore session read fallback to RAM:", err?.message || err);
+    return null;
+  }
+}
+
+async function deleteNativeOAuthSession(sessionId: string): Promise<void> {
+  nativeOAuthSessions.delete(sessionId);
+  try {
+    const db = getAdminDb();
+    await db.collection(NATIVE_OAUTH_COLLECTION).doc(sessionId).delete();
+  } catch {
+    // Non-blocking cleanup
+  }
 }
 
 /**
@@ -647,8 +706,7 @@ app.post("/api/auth/apple-precheck", async (req, res) => {
     const isRegistered = await hasRegisteredAccountInFirestore(existingUid, email);
     if (!isRegistered) {
       if (isValidNativeOAuthSessionId(sessionId)) {
-        pruneNativeOAuthSessions();
-        nativeOAuthSessions.set(sessionId, {
+        await saveNativeOAuthSession(sessionId, {
           status: "unregistered",
           errorMessage:
             "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.",
@@ -778,7 +836,7 @@ app.post("/api/auth/native-oauth/complete", requireAuth, async (req: Authenticat
       }
       const blockedMsg =
         "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.";
-      nativeOAuthSessions.set(sessionId, {
+      await saveNativeOAuthSession(sessionId, {
         status: "unregistered",
         errorMessage: blockedMsg,
         createdAt: Date.now(),
@@ -790,7 +848,7 @@ app.post("/api/auth/native-oauth/complete", requireAuth, async (req: Authenticat
       });
     }
 
-    nativeOAuthSessions.set(sessionId, {
+    await saveNativeOAuthSession(sessionId, {
       status: "completed",
       provider,
       userJson,
@@ -809,54 +867,55 @@ app.post("/api/auth/native-oauth/complete", requireAuth, async (req: Authenticat
   }
 });
 
-app.post("/api/auth/native-oauth/cancel", (req, res) => {
+app.post("/api/auth/native-oauth/cancel", async (req, res) => {
   const clientIp = getClientIp(req);
   const rl = checkRateLimit(`native_oauth_cancel:${clientIp}`, 25, 10 * 60 * 1000);
   if (!rl.allowed) {
     return res.status(429).json({ success: false, error: "Troppe richieste." });
   }
-  pruneNativeOAuthSessions();
   const { sessionId } = req.body || {};
   if (!isValidNativeOAuthSessionId(sessionId)) {
     return res.status(400).json({ success: false, error: "ID sessione OAuth non valido." });
   }
-  const existing = nativeOAuthSessions.get(sessionId);
+  const existing = await getNativeOAuthSession(sessionId);
   if (existing && (existing.status === "completed" || existing.status === "unregistered")) {
     return res.json({ success: true });
   }
-  nativeOAuthSessions.set(sessionId, {
+  await saveNativeOAuthSession(sessionId, {
     status: "cancelled",
     createdAt: Date.now(),
   });
   return res.json({ success: true });
 });
 
-app.get("/api/auth/native-oauth/poll", (req, res) => {
+app.get("/api/auth/native-oauth/poll", async (req, res) => {
   const clientIp = getClientIp(req);
   const rl = checkRateLimit(`native_oauth_poll:${clientIp}`, 120, 5 * 60 * 1000);
   if (!rl.allowed) {
     return res.status(429).json({ status: "rate_limited", error: "Troppe richieste di polling." });
   }
-  pruneNativeOAuthSessions();
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   const sessionId = String(req.query.session_id || "").trim();
   if (!isValidNativeOAuthSessionId(sessionId)) {
     return res.status(400).json({ status: "invalid", error: "ID sessione OAuth non valido." });
   }
 
-  const record = nativeOAuthSessions.get(sessionId);
+  const record = await getNativeOAuthSession(sessionId);
   if (!record || record.status === "pending") {
     return res.json({ status: "pending" });
   }
 
-  // Delete once consumed so tokens never linger in server memory
-  nativeOAuthSessions.delete(sessionId);
-
   if (record.status === "cancelled") {
+    if (Date.now() - record.createdAt > NATIVE_OAUTH_TERMINAL_RETAIN_MS) {
+      await deleteNativeOAuthSession(sessionId);
+    }
     return res.json({ status: "cancelled" });
   }
 
   if (record.status === "unregistered") {
+    if (Date.now() - record.createdAt > NATIVE_OAUTH_TERMINAL_RETAIN_MS) {
+      await deleteNativeOAuthSession(sessionId);
+    }
     return res.json({
       status: "unregistered",
       error:
@@ -864,6 +923,9 @@ app.get("/api/auth/native-oauth/poll", (req, res) => {
         "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.",
     });
   }
+
+  // Delete completed session immediately once consumed so auth tokens never linger
+  await deleteNativeOAuthSession(sessionId);
 
   return res.json({
     status: "completed",

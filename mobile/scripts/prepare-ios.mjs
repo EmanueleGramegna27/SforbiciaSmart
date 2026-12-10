@@ -219,7 +219,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
 }
 
-class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerDelegate, WKScriptMessageHandler {
+class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerDelegate, UIAdaptivePresentationControllerDelegate, WKScriptMessageHandler {
 
     static weak var activeShared: SceneDelegate?
     var window: UIWindow?
@@ -311,6 +311,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
                 safariVC.delegate = self
                 safariVC.modalPresentationStyle = .pageSheet
                 safariVC.dismissButtonStyle = .cancel
+                safariVC.presentationController?.delegate = self
                 self.activeSafariVC = safariVC
                 self.window?.rootViewController?.present(safariVC, animated: true, completion: nil)
             } else if action == "close" {
@@ -322,7 +323,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
         }
     }
 
-    func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+    private func notifyOAuthSheetDismissed() {
         self.activeSafariVC = nil
         let js = "window.dispatchEvent(new CustomEvent('sforbicia-native-oauth-cancelled'));"
         let delays: [Double] = [0.0, 0.25, 0.6]
@@ -330,6 +331,16 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate, SFSafariViewControllerD
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.currentWebView()?.evaluateJavaScript(js, completionHandler: nil)
             }
+        }
+    }
+
+    func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        notifyOAuthSheetDismissed()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        if presentationController.presentedViewController is SFSafariViewController {
+            notifyOAuthSheetDismissed()
         }
     }
 
