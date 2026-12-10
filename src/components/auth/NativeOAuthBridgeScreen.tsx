@@ -5,17 +5,83 @@ import {
   UserCredential,
   browserPopupRedirectResolver,
   getAdditionalUserInfo,
+  signInWithCredential,
   signInWithPopup,
+  signOut,
   updateProfile,
 } from "firebase/auth";
 import { auth } from "../../lib/firebase";
-import { authFetch } from "../../lib/api";
+import { authFetch, resolveApiUrl } from "../../lib/api";
 import { isUserCancelledAuthError } from "../../lib/socialAuth";
 import { CheckCircle2, Loader2, Scissors, ShieldCheck, AlertCircle } from "lucide-react";
 
 interface NativeOAuthBridgeScreenProps {
   provider: "apple" | "google";
   sessionId: string;
+}
+
+const APPLE_WEB_ALLOWED_HOSTS = new Set([
+  "sforbiciasmart.app",
+  "www.sforbiciasmart.app",
+]);
+
+function generateRandomString(length = 32): string {
+  const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += charset[bytes[i] % charset.length];
+  }
+  return out;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const data = new TextEncoder().encode(value);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function loadAppleJsSdk(): Promise<any> {
+  const existing = (window as any).AppleID;
+  if (existing?.auth) return Promise.resolve(existing);
+  return new Promise((resolve, reject) => {
+    const existingScript = document.querySelector(
+      'script[src*="appleid.auth.js"]'
+    ) as HTMLScriptElement | null;
+    if (existingScript) {
+      const iv = window.setInterval(() => {
+        if ((window as any).AppleID?.auth) {
+          window.clearInterval(iv);
+          resolve((window as any).AppleID);
+        }
+      }, 100);
+      window.setTimeout(() => {
+        window.clearInterval(iv);
+        if ((window as any).AppleID?.auth) {
+          resolve((window as any).AppleID);
+        } else {
+          reject(new Error("Apple JS SDK timeout"));
+        }
+      }, 4500);
+      return;
+    }
+    const script = document.createElement("script");
+    script.src =
+      "https://appleid.cdn-apple.com/appleauth/static/jsapi/appleid/1/en_US/appleid.auth.js";
+    script.async = true;
+    script.onload = () => {
+      if ((window as any).AppleID?.auth) {
+        resolve((window as any).AppleID);
+      } else {
+        reject(new Error("Apple JS SDK not initialized"));
+      }
+    };
+    script.onerror = () => reject(new Error("Apple JS SDK load error"));
+    document.head.appendChild(script);
+  });
 }
 
 function encodeBase64Url(jsonString: string): string {
@@ -84,7 +150,23 @@ export default function NativeOAuthBridgeScreen({
   const [deepLinkUrl, setDeepLinkUrl] = useState<string>("");
   const autoAttemptedRef = useRef(false);
 
-  const finalizeNativeOAuth = async (cred: UserCredential) => {
+  const redirectUnregisteredToApp = (message: string) => {
+    const unregisteredUrl = `sforbiciasmart://oauth-callback?session_id=${encodeURIComponent(
+      sessionId
+    )}&status=unregistered`;
+    setDeepLinkUrl(unregisteredUrl);
+    setErrorMessage(message);
+    setStatus("error");
+    window.setTimeout(() => {
+      try {
+        window.location.href = unregisteredUrl;
+      } catch {
+        // Polling fallback will close the sheet cleanly
+      }
+    }, 350);
+  };
+
+  const finalizeNativeOAuth = async (cred: UserCredential, appleAuthCodeOverride?: string) => {
     const addInfo = getAdditionalUserInfo(cred);
     const profile = (addInfo?.profile as Record<string, any> | undefined) || null;
     const displayNameHint = deriveFriendlyName(cred.user.displayName, profile, cred.user.email);
@@ -108,9 +190,10 @@ export default function NativeOAuthBridgeScreen({
     const userJson = cred.user.toJSON() as Record<string, any>;
     const tokenResp = (cred as any)?._tokenResponse || {};
     const authorizationCode =
-      typeof tokenResp.oauthAuthorizationCode === "string" && tokenResp.oauthAuthorizationCode.trim()
+      appleAuthCodeOverride ||
+      (typeof tokenResp.oauthAuthorizationCode === "string" && tokenResp.oauthAuthorizationCode.trim()
         ? tokenResp.oauthAuthorizationCode.trim()
-        : undefined;
+        : undefined);
 
     const payload = {
       sessionId,
@@ -123,13 +206,44 @@ export default function NativeOAuthBridgeScreen({
       authorizationCode,
     };
 
+    // Authoritative server-side registration gate (Apple Guideline 3.1.1):
+    // NEVER send a completed session back to the native app unless the server explicitly
+    // verifies that this user already owns/belongs to a registered workspace in Firestore.
+    let serverApproved = false;
+    let serverErrorMsg = "";
+    let serverUnregistered = false;
+
     try {
-      await authFetch("/api/auth/native-oauth/complete", {
+      const response = await authFetch("/api/auth/native-oauth/complete", {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      const json = await response.json().catch(() => ({}));
+      if (response.ok && json?.success) {
+        serverApproved = true;
+      } else if (response.status === 403 || json?.code === "auth/account-not-registered") {
+        serverUnregistered = true;
+        serverErrorMsg =
+          json?.error ||
+          "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.";
+      } else {
+        serverErrorMsg =
+          json?.error || "Impossibile verificare l'account sul server. Riprova tra poco.";
+      }
     } catch (postErr) {
-      console.warn("[NativeOAuthBridge] Warning saving session on backend:", postErr);
+      console.error("[NativeOAuthBridge] Server verification failed:", postErr);
+      serverErrorMsg = "Errore di connessione durante la verifica dell'account. Riprova.";
+    }
+
+    if (!serverApproved) {
+      await signOut(auth).catch(() => {});
+      if (serverUnregistered) {
+        redirectUnregisteredToApp(serverErrorMsg);
+      } else {
+        setErrorMessage(serverErrorMsg);
+        setStatus("error");
+      }
+      return;
     }
 
     const encodedPayload = encodeBase64Url(
@@ -156,11 +270,115 @@ export default function NativeOAuthBridgeScreen({
     }, 300);
   };
 
+  /**
+   * Zero-UID-creation Sign in with Apple path on sforbiciasmart.app:
+   * Obtains Apple's signed id_token via Apple JS SDK and validates it on /api/auth/apple-precheck
+   * BEFORE Firebase Auth is ever invoked. Returns true if handled (either completed or blocked).
+   */
+  const tryAppleZeroUidPrecheckFlow = async (): Promise<boolean> => {
+    const currentHost = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
+    if (!APPLE_WEB_ALLOWED_HOSTS.has(currentHost) || typeof crypto === "undefined" || !crypto.subtle) {
+      return false;
+    }
+
+    let AppleID: any;
+    try {
+      AppleID = await loadAppleJsSdk();
+    } catch {
+      return false;
+    }
+
+    const clientId = (
+      (import.meta as any).env?.VITE_APPLE_SERVICES_ID || "app.sforbiciasmart.web"
+    ).trim();
+    const redirectUri = `${window.location.origin}/auth/apple/callback`;
+    const rawNonce = generateRandomString(32);
+    const hashedNonce = await sha256Hex(rawNonce);
+    const state = generateRandomString(24);
+
+    AppleID.auth.init({
+      clientId,
+      scope: "name email",
+      redirectURI: redirectUri,
+      state,
+      nonce: hashedNonce,
+      usePopup: true,
+    });
+
+    let appleResponse: any;
+    try {
+      appleResponse = await AppleID.auth.signIn();
+    } catch (appleErr: any) {
+      const errCode = String(appleErr?.error || appleErr?.code || "").toLowerCase();
+      if (
+        errCode.includes("popup_closed_by_user") ||
+        errCode.includes("user_cancelled") ||
+        isUserCancelledAuthError(appleErr)
+      ) {
+        setStatus("ready");
+        return true;
+      }
+      // Fallback to Firebase popup if Apple JS SDK is unavailable or blocked
+      return false;
+    }
+
+    const idToken = appleResponse?.authorization?.id_token;
+    const authorizationCode = appleResponse?.authorization?.code;
+    if (!idToken || typeof idToken !== "string") {
+      return false;
+    }
+
+    // Verify Apple JWT + Firestore account existence on backend BEFORE calling Firebase Auth
+    const precheckRes = await fetch(resolveApiUrl("/api/auth/apple-precheck"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        idToken,
+        rawNonce,
+        sessionId,
+        authorizationCode: typeof authorizationCode === "string" ? authorizationCode : undefined,
+        redirectUri,
+      }),
+    });
+    const precheckData = await precheckRes.json().catch(() => ({}));
+
+    if (precheckRes.ok && precheckData?.allowed === false) {
+      redirectUnregisteredToApp(
+        precheckData?.error ||
+          "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
+      );
+      return true;
+    }
+
+    if (!precheckRes.ok || !precheckData?.allowed) {
+      setErrorMessage(
+        precheckData?.error || "Impossibile verificare l'identità Apple sul server. Riprova."
+      );
+      setStatus("error");
+      return true;
+    }
+
+    // Account confirmed existing in Firestore: sign into the existing Firebase user
+    const appleProvider = new OAuthProvider("apple.com");
+    const oauthCred = appleProvider.credential({ idToken, rawNonce });
+    const cred = await signInWithCredential(auth, oauthCred);
+    await finalizeNativeOAuth(
+      cred,
+      typeof authorizationCode === "string" ? authorizationCode : undefined
+    );
+    return true;
+  };
+
   const handleStartOAuth = async (isAutoStart = false) => {
     setStatus("authenticating");
     setErrorMessage("");
 
     try {
+      if (provider === "apple" && !isAutoStart) {
+        const handled = await tryAppleZeroUidPrecheckFlow();
+        if (handled) return;
+      }
+
       let cred: UserCredential;
       if (provider === "apple") {
         const appleProvider = new OAuthProvider("apple.com");
@@ -226,6 +444,12 @@ export default function NativeOAuthBridgeScreen({
   useEffect(() => {
     if (autoAttemptedRef.current) return;
     autoAttemptedRef.current = true;
+    // For Apple on sforbiciasmart.app, let the user tap the primary button so Apple JS SDK
+    // popup runs with a valid user gesture and zero-UID pre-check executes before Firebase Auth.
+    if (provider === "apple") {
+      setStatus("ready");
+      return;
+    }
     handleStartOAuth(true);
   }, []);
 
@@ -240,7 +464,7 @@ export default function NativeOAuthBridgeScreen({
 
         <h1 className="text-2xl font-extrabold text-slate-900 tracking-tight">SforbiciaSmart</h1>
         <p className="text-sm text-slate-500 mt-1 mb-6">
-          Accesso sicuro al tuo account SforbiciaSmart
+          Accesso riservato agli account SforbiciaSmart già registrati
         </p>
 
         {status === "completed" ? (

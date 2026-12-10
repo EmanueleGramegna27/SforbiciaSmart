@@ -4,6 +4,11 @@ import { onAuthStateChanged, signOut, User } from "firebase/auth";
 import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { authFetch } from "../lib/api";
 import { getPlanLimits } from "../lib/plans";
+import { detectIsMobileApp } from "../lib/platform";
+import {
+  isSocialLoginVerificationPending,
+  subscribeSocialLoginVerification,
+} from "../lib/socialAuth";
 import { Salon, Service, Category, Customer, BusinessSettings, UserProfile, ReceptionistPermissions } from "../types";
 
 export interface ResolvedReceptionistPermissions {
@@ -93,14 +98,25 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
   const [receptionistPermissions, setReceptionistPermissions] = useState<ResolvedReceptionistPermissions>(ALL_PERMISSIONS_GRANTED);
   const [userSalonIds, setUserSalonIds] = useState<string[] | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [profileReady, setProfileReady] = useState(false);
   const [roleReady, setRoleReady] = useState(false);
   const [settingsReady, setSettingsReady] = useState(false);
+  const [socialCheckPending, setSocialCheckPending] = useState(() =>
+    isSocialLoginVerificationPending()
+  );
   const [allSalons, setAllSalons] = useState<Salon[]>([]);
   const [services, setServices] = useState<Service[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [permissionError, setPermissionError] = useState<string | null>(null);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings | null>(null);
+  const isNativeApp = detectIsMobileApp();
+
+  useEffect(() => {
+    return subscribeSocialLoginVerification((pending) => {
+      setSocialCheckPending(pending);
+    });
+  }, []);
 
   const resetPermissionError = React.useCallback(() => setPermissionError(null), []);
 
@@ -125,11 +141,13 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
   // Listen to Firestore /users/{uid} document for profile and email verification status
   useEffect(() => {
-    if (!user) {
+    if (!user || socialCheckPending) {
       setUserProfile(null);
+      setProfileReady(true);
       return;
     }
 
+    setProfileReady(false);
     const unsubUser = onSnapshot(doc(db, "users", user.uid), (snap) => {
       if (snap.exists()) {
         const data = snap.data() as UserProfile;
@@ -137,12 +155,14 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       } else {
         setUserProfile(null);
       }
+      setProfileReady(true);
     }, (err) => {
       console.warn("Could not read users doc:", err);
+      setProfileReady(true);
     });
 
     return () => unsubUser();
-  }, [user]);
+  }, [user, socialCheckPending]);
 
   // Email verification status: verified via Firestore flag OR trusted Auth provider (e.g. Google Sign-In)
   const isEmailVerified = Boolean(userProfile?.emailVerified || user?.emailVerified);
@@ -252,9 +272,11 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
         setCustomers([]);
         setPermissionError(null);
         setBusinessSettings(null);
+        setProfileReady(true);
         setRoleReady(true);
         setSettingsReady(true);
       } else {
+        setProfileReady(false);
         setRoleReady(false);
         setSettingsReady(false);
       }
@@ -267,17 +289,18 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
   // Ensure post-login Firestore listeners never block the UI for more than 3.5 seconds on mobile networks
   useEffect(() => {
-    if (!user) return;
+    if (!user || socialCheckPending) return;
     const readyFallbackTimer = window.setTimeout(() => {
+      setProfileReady(true);
       setRoleReady(true);
       setSettingsReady(true);
     }, 3500);
     return () => window.clearTimeout(readyFallbackTimer);
-  }, [user]);
+  }, [user, socialCheckPending]);
 
   // Reactive role and owner ID detection
   useEffect(() => {
-    if (!user) return;
+    if (!user || socialCheckPending) return;
 
     // Default values
     setOwnerId(user.uid);
@@ -471,10 +494,10 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       unsubEmailQuery();
       unsubAltEmailQuery();
     };
-  }, [user]);
+  }, [user, socialCheckPending]);
 
   useEffect(() => {
-    if (!user || !ownerId) return;
+    if (!user || !ownerId || socialCheckPending) return;
 
     const handleLocalError = (error: any, path: string) => {
       const isPermission = error?.message?.toLowerCase().includes("permission") || 
@@ -570,30 +593,14 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
     const unsubscribeSettings = onSnapshot(
       doc(db, "business_settings", ownerId),
-      async (snap) => {
+      (snap) => {
         if (snap.exists()) {
           const data = snap.data() as BusinessSettings;
           setBusinessSettings(data);
         } else {
-          // Auto-initialize Gratis plan for Owner (no trial expiration needed)
-          if (userRole === "owner") {
-            const newSettings: BusinessSettings = {
-              ownerId: ownerId,
-              partitaIvaPrincipale: "",
-              sedeLegale: "",
-              userPlan: "free",
-              subscriptionStatus: "active",
-              updatedAt: new Date().toISOString()
-            };
-            try {
-              await setDoc(doc(db, "business_settings", ownerId), newSettings);
-              setBusinessSettings(newSettings);
-            } catch (err) {
-              console.error("Error auto-initializing default free plan settings:", err);
-            }
-          } else {
-            setBusinessSettings(null);
-          }
+          // Never auto-create business_settings here: account/workspace provisioning happens
+          // exclusively during explicit Web registration (Apple Guideline 3.1.1).
+          setBusinessSettings(null);
         }
         setSettingsReady(true);
       },
@@ -610,7 +617,28 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       unsubscribeCustomers();
       unsubscribeSettings();
     };
-  }, [user, ownerId, userRole, userSalonIds]);
+  }, [user, ownerId, userRole, userSalonIds, socialCheckPending]);
+
+  // Defense-in-depth on native iOS/Android app: if an unregistered Auth user somehow exists
+  // with no pre-existing Firestore profile, settings, salons, or staff role, sign out immediately
+  // without ever exposing the Dashboard.
+  const isUnregisteredNativeSession = Boolean(
+    isNativeApp &&
+      user &&
+      !socialCheckPending &&
+      profileReady &&
+      roleReady &&
+      settingsReady &&
+      !userProfile &&
+      !businessSettings &&
+      allSalons.length === 0 &&
+      userRole === "owner"
+  );
+
+  useEffect(() => {
+    if (!isUnregisteredNativeSession) return;
+    signOut(auth).catch(() => {});
+  }, [isUnregisteredNativeSession]);
 
   const { salons, pausedSalonsCount } = React.useMemo(() => {
     const maxSalons = getPlanLimits(businessSettings?.userPlan).maxSalons;
@@ -621,7 +649,10 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
     };
   }, [allSalons, businessSettings?.userPlan]);
 
-  const loading = !authReady || (Boolean(user) && (!roleReady || !settingsReady));
+  const effectiveUser = socialCheckPending || isUnregisteredNativeSession ? null : user;
+  const loading =
+    !authReady ||
+    (Boolean(effectiveUser) && (!profileReady || !roleReady || !settingsReady));
 
   const resolvedReceptionistPerms = React.useMemo(
     () =>
@@ -635,7 +666,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
 
   const contextValue = React.useMemo(
     () => ({
-      user,
+      user: effectiveUser,
       userProfile,
       ownerId,
       userRole,
@@ -658,7 +689,7 @@ export function BusinessProvider({ children }: { children: React.ReactNode }) {
       sendVerificationEmail,
     }),
     [
-      user,
+      effectiveUser,
       userProfile,
       ownerId,
       userRole,

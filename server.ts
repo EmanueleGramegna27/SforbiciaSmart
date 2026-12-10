@@ -442,10 +442,10 @@ app.use(express.json({
 }));
 
 // ==========================================
-// NATIVE iOS / ANDROID OAUTH BRIDGE SESSIONS
+// NATIVE iOS / ANDROID OAUTH BRIDGE SESSIONS & SERVER-SIDE REGISTRATION GUARD
 // ==========================================
 interface NativeOAuthSessionRecord {
-  status: "pending" | "completed" | "cancelled";
+  status: "pending" | "completed" | "cancelled" | "unregistered";
   provider?: "apple" | "google";
   userJson?: Record<string, any> | null;
   credentialJson?: Record<string, any> | null;
@@ -453,6 +453,7 @@ interface NativeOAuthSessionRecord {
   emailHint?: string;
   isNewUser?: boolean;
   authorizationCode?: string;
+  errorMessage?: string;
   createdAt: number;
 }
 
@@ -477,6 +478,250 @@ function pruneNativeOAuthSessions() {
 function isValidNativeOAuthSessionId(id: unknown): id is string {
   return typeof id === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(id);
 }
+
+/**
+ * Authoritative server-side check (Firebase Admin SDK) verifying whether a user
+ * already owns or belongs to a registered SforbiciaSmart workspace in Firestore.
+ * Used to strictly enforce Apple Guideline 3.1.1 (no account creation inside native app)
+ * and prevent unregistered logins on the Login tab without any client-side race window.
+ */
+async function hasRegisteredAccountInFirestore(
+  uid: string | null | undefined,
+  email: string | null | undefined
+): Promise<boolean> {
+  const cleanUid = typeof uid === "string" ? uid.trim() : "";
+  const cleanEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+  if (!cleanUid && !cleanEmail) return false;
+
+  const db = getAdminDb();
+  const checks: Promise<boolean>[] = [];
+
+  if (cleanUid) {
+    checks.push(
+      db.collection("users").doc(cleanUid).get().then((s) => s.exists).catch(() => false),
+      db.collection("business_settings").doc(cleanUid).get().then((s) => s.exists).catch(() => false),
+      db.collection("team").doc(cleanUid).get().then((s) => s.exists).catch(() => false),
+      db.collection("salons").where("ownerId", "==", cleanUid).limit(1).get().then((s) => !s.empty).catch(() => false)
+    );
+  }
+
+  if (cleanEmail) {
+    checks.push(
+      db.collection("team").doc(cleanEmail).get().then((s) => s.exists).catch(() => false),
+      db.collection("team").where("email", "==", cleanEmail).limit(1).get().then((s) => !s.empty).catch(() => false),
+      db.collection("users").where("email", "==", cleanEmail).limit(1).get().then((s) => !s.empty).catch(() => false)
+    );
+  }
+
+  const results = await Promise.all(checks);
+  return results.some(Boolean);
+}
+
+// Cached Apple public JWKS for cryptographic verification of Apple identity tokens BEFORE touching Firebase Auth
+let cachedAppleJwks: { keys: any[]; fetchedAt: number } | null = null;
+const APPLE_JWKS_TTL_MS = 60 * 60 * 1000;
+
+async function fetchAppleJwks(forceRefresh = false): Promise<any[]> {
+  if (!forceRefresh && cachedAppleJwks && Date.now() - cachedAppleJwks.fetchedAt < APPLE_JWKS_TTL_MS) {
+    return cachedAppleJwks.keys;
+  }
+  const res = await fetch("https://appleid.apple.com/auth/keys", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    throw new Error(`Impossibile recuperare le chiavi pubbliche Apple (HTTP ${res.status}).`);
+  }
+  const json: any = await res.json();
+  const keys = Array.isArray(json?.keys) ? json.keys : [];
+  cachedAppleJwks = { keys, fetchedAt: Date.now() };
+  return keys;
+}
+
+function decodeBase64UrlToBuffer(str: string): Buffer {
+  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
+  return Buffer.from(padded, "base64");
+}
+
+async function verifyAppleIdentityToken(
+  idToken: string,
+  rawNonce?: string
+): Promise<{ sub: string; email: string }> {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Token Apple non valido.");
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(decodeBase64UrlToBuffer(headerB64).toString("utf8"));
+  const payload = JSON.parse(decodeBase64UrlToBuffer(payloadB64).toString("utf8"));
+
+  if (header?.alg !== "RS256" || typeof header?.kid !== "string") {
+    throw new Error("Algoritmo firma Apple non supportato.");
+  }
+
+  let keys = await fetchAppleJwks(false);
+  let jwk = keys.find((k: any) => k && k.kid === header.kid);
+  if (!jwk) {
+    keys = await fetchAppleJwks(true);
+    jwk = keys.find((k: any) => k && k.kid === header.kid);
+  }
+  if (!jwk) {
+    throw new Error("Chiave pubblica Apple non trovata.");
+  }
+
+  const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
+  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
+  const signature = decodeBase64UrlToBuffer(sigB64);
+  const validSig = crypto.verify("RSA-SHA256", signingInput, publicKey, signature);
+  if (!validSig) {
+    throw new Error("Firma del token Apple non valida.");
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload?.iss !== "https://appleid.apple.com") {
+    throw new Error("Issuer del token Apple non valido.");
+  }
+  if (typeof payload?.exp !== "number" || payload.exp < nowSec - 30) {
+    throw new Error("Token Apple scaduto.");
+  }
+
+  const allowedAudiences = new Set(
+    [
+      sanitizeEnv(process.env.APPLE_SERVICES_ID) || "app.sforbiciasmart.web",
+      sanitizeEnv(process.env.APPLE_BUNDLE_ID) || "app.sforbiciasmart.gestionale",
+    ].filter(Boolean)
+  );
+  if (typeof payload?.aud !== "string" || !allowedAudiences.has(payload.aud)) {
+    throw new Error("Audience del token Apple non autorizzata.");
+  }
+
+  if (typeof rawNonce === "string" && rawNonce.trim()) {
+    const expectedNonceHash = crypto.createHash("sha256").update(rawNonce.trim()).digest("hex");
+    if (payload?.nonce !== expectedNonceHash) {
+      throw new Error("Nonce del token Apple non corrispondente.");
+    }
+  }
+
+  const sub = typeof payload?.sub === "string" ? payload.sub.trim() : "";
+  const email = typeof payload?.email === "string" ? payload.email.trim().toLowerCase() : "";
+  if (!sub) {
+    throw new Error("Soggetto Apple mancante nel token.");
+  }
+
+  return { sub, email };
+}
+
+/**
+ * Zero-UID-creation pre-check for Sign in with Apple:
+ * Verifies the Apple identity token cryptographically BEFORE Firebase Auth is ever invoked.
+ * If no registered account exists in Firestore / Firebase Auth, rejects immediately without
+ * creating any Firebase UID.
+ */
+app.post("/api/auth/apple-precheck", async (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`apple_precheck:${clientIp}`, 25, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, allowed: false, error: "Troppe richieste ravvicinate. Riprova tra poco." });
+  }
+  try {
+    const { idToken, rawNonce, sessionId, authorizationCode, redirectUri } = req.body || {};
+    if (typeof idToken !== "string" || idToken.length < 40 || idToken.length > 8192) {
+      return res.status(400).json({ success: false, allowed: false, error: "Token Apple mancante o non valido." });
+    }
+
+    const { email } = await verifyAppleIdentityToken(
+      idToken,
+      typeof rawNonce === "string" ? rawNonce : undefined
+    );
+
+    let existingUid: string | null = null;
+    if (email) {
+      try {
+        const userRecord = await getAuth().getUserByEmail(email);
+        existingUid = userRecord.uid;
+      } catch {
+        existingUid = null;
+      }
+    }
+
+    const isRegistered = await hasRegisteredAccountInFirestore(existingUid, email);
+    if (!isRegistered) {
+      if (isValidNativeOAuthSessionId(sessionId)) {
+        pruneNativeOAuthSessions();
+        nativeOAuthSessions.set(sessionId, {
+          status: "unregistered",
+          errorMessage:
+            "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.",
+          createdAt: Date.now(),
+        });
+      }
+      if (typeof authorizationCode === "string" && authorizationCode.trim()) {
+        revokeAppleSignInToken(
+          authorizationCode.trim(),
+          "web",
+          typeof redirectUri === "string" ? redirectUri : "https://sforbiciasmart.app/auth/apple/callback"
+        ).catch(() => {});
+      }
+      return res.json({
+        success: true,
+        allowed: false,
+        code: "auth/account-not-registered",
+        error:
+          "Nessun account registrato trovato per questo indirizzo email. Accedi con un account già esistente.",
+      });
+    }
+
+    return res.json({ success: true, allowed: true });
+  } catch (err: any) {
+    console.warn("[Apple Precheck] Verification failed:", err?.message || err);
+    return res.status(401).json({
+      success: false,
+      allowed: false,
+      error: "Impossibile verificare l'identità Apple. Riprova.",
+    });
+  }
+});
+
+/**
+ * Authoritative server-side verification for social Login (non-registration mode).
+ * If an OAuth provider auto-created a brand new Firebase Auth user without an existing
+ * Firestore workspace/profile, this endpoint immediately deletes that temporary Auth record
+ * via Admin SDK and rejects the sign-in.
+ */
+app.post("/api/auth/verify-social-login", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`verify_social_login:${clientIp}`, 25, 10 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({ success: false, allowed: false, error: "Troppe richieste ravvicinate. Riprova tra poco." });
+  }
+  try {
+    const uid = req.authUser?.uid || "";
+    const email = (req.authUser?.email || "").toLowerCase();
+    const isRegistered = await hasRegisteredAccountInFirestore(uid, email);
+
+    if (!isRegistered) {
+      if (uid) {
+        try {
+          await getAuth().deleteUser(uid);
+        } catch (delErr: any) {
+          console.warn("[Verify Social Login] Unable to remove unregistered Auth user:", delErr?.message || delErr);
+        }
+      }
+      return res.status(403).json({
+        success: false,
+        allowed: false,
+        code: "auth/account-not-registered",
+        error:
+          "Nessun account registrato trovato per questo indirizzo email. Per creare un nuovo account usa la sezione \"Crea un account gestore\".",
+      });
+    }
+
+    return res.json({ success: true, allowed: true });
+  } catch (err: any) {
+    console.error("[Verify Social Login] Error:", err);
+    return res.status(500).json({ success: false, allowed: false, error: "Errore verifica account." });
+  }
+});
 
 app.post("/api/auth/native-oauth/complete", requireAuth, async (req: AuthenticatedRequest, res) => {
   const clientIp = getClientIp(req);
@@ -510,6 +755,41 @@ app.post("/api/auth/native-oauth/complete", requireAuth, async (req: Authenticat
       return res.status(400).json({ success: false, error: "Payload sessione OAuth troppo grande." });
     }
 
+    // Apple Guideline 3.1.1: Native iOS/Android app strictly allows sign-in ONLY for pre-existing accounts.
+    // Verify via Firebase Admin SDK BEFORE ever issuing a native bridge session.
+    const verifiedUid = req.authUser?.uid || "";
+    const verifiedEmail = (req.authUser?.email || "").toLowerCase();
+    const isRegistered = await hasRegisteredAccountInFirestore(verifiedUid, verifiedEmail);
+
+    if (!isRegistered) {
+      if (verifiedUid) {
+        try {
+          await getAuth().deleteUser(verifiedUid);
+        } catch (delErr: any) {
+          console.warn("[Native OAuth Complete] Unable to remove unregistered Auth user:", delErr?.message || delErr);
+        }
+      }
+      if (provider === "apple" && typeof authorizationCode === "string" && authorizationCode.trim()) {
+        revokeAppleSignInToken(
+          authorizationCode.trim(),
+          "web",
+          "https://fluted-cycling-tdzmz.firebaseapp.com/__/auth/handler"
+        ).catch(() => {});
+      }
+      const blockedMsg =
+        "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.";
+      nativeOAuthSessions.set(sessionId, {
+        status: "unregistered",
+        errorMessage: blockedMsg,
+        createdAt: Date.now(),
+      });
+      return res.status(403).json({
+        success: false,
+        code: "auth/account-not-registered",
+        error: blockedMsg,
+      });
+    }
+
     nativeOAuthSessions.set(sessionId, {
       status: "completed",
       provider,
@@ -541,7 +821,7 @@ app.post("/api/auth/native-oauth/cancel", (req, res) => {
     return res.status(400).json({ success: false, error: "ID sessione OAuth non valido." });
   }
   const existing = nativeOAuthSessions.get(sessionId);
-  if (existing && existing.status === "completed") {
+  if (existing && (existing.status === "completed" || existing.status === "unregistered")) {
     return res.json({ success: true });
   }
   nativeOAuthSessions.set(sessionId, {
@@ -574,6 +854,15 @@ app.get("/api/auth/native-oauth/poll", (req, res) => {
 
   if (record.status === "cancelled") {
     return res.json({ status: "cancelled" });
+  }
+
+  if (record.status === "unregistered") {
+    return res.json({
+      status: "unregistered",
+      error:
+        record.errorMessage ||
+        "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.",
+    });
   }
 
   return res.json({

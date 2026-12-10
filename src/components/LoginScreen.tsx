@@ -164,38 +164,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     }
 
     if (!userSnap.exists()) {
-      if (isNativeApp) {
-        // Apple Guideline 3.1.1: Native app must not register new business accounts.
-        // Allow sign-in only if this user already has a pre-existing owner or staff record.
-        let hasPreExistingAccount = false;
-        try {
-          const [bizSnap, teamUidSnap, teamEmailSnap] = await Promise.all([
-            getDoc(doc(db, "business_settings", authUser.uid)).catch(() => null),
-            getDoc(doc(db, "team", authUser.uid)).catch(() => null),
-            resolvedEmail
-              ? getDoc(doc(db, "team", resolvedEmail)).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-          hasPreExistingAccount = Boolean(
-            bizSnap?.exists() || teamUidSnap?.exists() || teamEmailSnap?.exists()
-          );
-        } catch {
-          hasPreExistingAccount = false;
-        }
-
-        if (!hasPreExistingAccount) {
-          try {
-            await authUser.delete();
-          } catch {
-            // Ignore if delete requires recent login
-          }
-          await signOut(auth).catch(() => {});
-          const blockedErr: any = new Error(
-            "Nessun account attivo trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
-          );
-          blockedErr.code = "auth/native-registration-disabled";
-          throw blockedErr;
-        }
+      const canProvisionNewAccount = !isNativeApp && isRegister;
+      if (!canProvisionNewAccount) {
+        // Login mode and Native App strictly allow sign-in ONLY for pre-existing accounts.
+        // Do NOT create any owner/workspace documents here.
+        return;
       }
 
       const verified = Boolean(authUser.emailVerified || res.provider === "apple");
@@ -256,6 +229,14 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
 
   const formatSocialAuthError = (err: any, providerLabel: "Apple" | "Google"): string => {
     const code = String(err?.code || "");
+    if (code === "auth/native-registration-disabled") {
+      return "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati.";
+    }
+    if (code === "auth/account-not-registered") {
+      return isNativeApp
+        ? "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
+        : 'Nessun account registrato trovato per questo indirizzo email. Clicca su "Crea un account gestore" qui sotto per registrarti.';
+    }
     if (code === "auth/account-exists-with-different-credential") {
       return "Esiste già un account registrato con questa email usando un altro metodo di accesso (es. Email e Password o un altro provider). Accedi con il metodo originale.";
     }
@@ -280,8 +261,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     setErrorMessage("");
     setValidationErrors({});
     try {
-      const res = await signInWithAppleAccount();
-      await provisionSocialOwnerProfile(res);
+      const allowRegistration = !isNativeApp && isRegister;
+      const res = await signInWithAppleAccount({ allowRegistration });
+      if (allowRegistration) {
+        await provisionSocialOwnerProfile(res);
+      }
     } catch (err: any) {
       if (!isUserCancelledAuthError(err)) {
         console.error("Apple Auth error:", err);
@@ -299,8 +283,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
     setErrorMessage("");
     setValidationErrors({});
     try {
-      const res = await signInWithGoogleAccount();
-      await provisionSocialOwnerProfile(res);
+      const allowRegistration = !isNativeApp && isRegister;
+      const res = await signInWithGoogleAccount({ allowRegistration });
+      if (allowRegistration) {
+        await provisionSocialOwnerProfile(res);
+      }
     } catch (err: any) {
       if (!isUserCancelledAuthError(err)) {
         console.error("Google Auth error:", err);
@@ -887,33 +874,35 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
             </svg>
             Accedi con Google
           </button>
-          <p className="text-[10px] text-gray-400 text-center leading-relaxed px-1 pt-0.5">
-            Accedendo con Apple o Google confermi di accettare i{" "}
-            <button
-              type="button"
-              onClick={() => openLegalPage("/termini")}
-              className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
-            >
-              Termini
-            </button>
-            , il{" "}
-            <button
-              type="button"
-              onClick={() => openLegalPage("/dpa")}
-              className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
-            >
-              DPA
-            </button>{" "}
-            e la{" "}
-            <button
-              type="button"
-              onClick={() => openLegalPage("/privacy")}
-              className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
-            >
-              Privacy Policy
-            </button>
-            .
-          </p>
+          {!isNativeApp && isRegister && (
+            <p className="text-[10px] text-gray-400 text-center leading-relaxed px-1 pt-0.5">
+              Registrandoti con Apple o Google confermi di accettare i{" "}
+              <button
+                type="button"
+                onClick={() => openLegalPage("/termini")}
+                className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+              >
+                Termini
+              </button>
+              , il{" "}
+              <button
+                type="button"
+                onClick={() => openLegalPage("/dpa")}
+                className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+              >
+                DPA
+              </button>{" "}
+              e la{" "}
+              <button
+                type="button"
+                onClick={() => openLegalPage("/privacy")}
+                className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+              >
+                Privacy Policy
+              </button>
+              .
+            </p>
+          )}
         </div>
 
         {/* Divider */}

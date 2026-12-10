@@ -9,10 +9,41 @@ import {
   reauthenticateWithPopup,
   signInWithCredential,
   signInWithPopup,
+  signOut,
 } from "firebase/auth";
 import { auth } from "./firebase";
-import { resolveApiUrl } from "./api";
+import { authFetch, resolveApiUrl } from "./api";
 import { detectIsMobileApp } from "./platform";
+
+// Reactive gate preventing BusinessContext/AuthenticatedApp from mounting the Dashboard
+// during the milliseconds while Web social login is verified against the backend.
+let socialLoginVerificationPending = false;
+const socialGateListeners = new Set<(pending: boolean) => void>();
+
+export function isSocialLoginVerificationPending(): boolean {
+  return socialLoginVerificationPending;
+}
+
+export function subscribeSocialLoginVerification(
+  listener: (pending: boolean) => void
+): () => void {
+  socialGateListeners.add(listener);
+  return () => {
+    socialGateListeners.delete(listener);
+  };
+}
+
+export function setSocialLoginVerificationPending(pending: boolean): void {
+  if (socialLoginVerificationPending === pending) return;
+  socialLoginVerificationPending = pending;
+  socialGateListeners.forEach((fn) => {
+    try {
+      fn(pending);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
 
 export interface SocialSignInResult {
   credential: UserCredential;
@@ -449,6 +480,19 @@ async function signInViaNativeOAuthBridge(
       reject(cancelErr);
     };
 
+    const failUnregistered = (message?: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      closeNativeOAuthSheet();
+      const blockedErr: any = new Error(
+        message ||
+          "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
+      );
+      blockedErr.code = "auth/native-registration-disabled";
+      reject(blockedErr);
+    };
+
     const completeWithPayload = (data: NativeOAuthBridgePayload) => {
       if (settled) return;
       settled = true;
@@ -480,6 +524,10 @@ async function signInViaNativeOAuthBridge(
         const statusMatch = /[?#&]status=([^&#]+)/.exec(rawUrl);
         if (statusMatch?.[1] === "cancelled") {
           failCancelled();
+          return;
+        }
+        if (statusMatch?.[1] === "unregistered") {
+          failUnregistered();
           return;
         }
         const payloadMatch = /[?#&]payload=([^&#]+)/.exec(rawUrl);
@@ -531,6 +579,10 @@ async function signInViaNativeOAuthBridge(
           failCancelled();
           return;
         }
+        if (data?.status === "unregistered") {
+          failUnregistered(typeof data?.error === "string" ? data.error : undefined);
+          return;
+        }
         if (data?.status === "completed" && data?.userJson) {
           completeWithPayload({
             provider,
@@ -580,45 +632,212 @@ async function signInViaNativeOAuthBridge(
   return hydrateFirebaseAuthFromBridgePayload(rawPayload, provider);
 }
 
+async function verifyRegisteredSocialLoginOrReject(isNative: boolean): Promise<void> {
+  const res = await authFetch("/api/auth/verify-social-login", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.allowed) {
+    await signOut(auth).catch(() => {});
+    const err: any = new Error(
+      data?.error ||
+        (isNative
+          ? "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
+          : 'Nessun account registrato trovato per questo indirizzo email. Per creare un nuovo account usa la sezione "Crea un account gestore".')
+    );
+    err.code = isNative ? "auth/native-registration-disabled" : data?.code || "auth/account-not-registered";
+    throw err;
+  }
+}
+
 /**
  * Signs in with Apple using the native Capacitor FirebaseAuthentication plugin when installed,
  * the in-app OAuth sheet bridge inside Capacitor iOS/Android (`capacitor://localhost`),
- * or Firebase Web OAuthProvider('apple.com') on standard web browsers.
+ * or Apple JS SDK / Firebase Web OAuthProvider('apple.com') on standard web browsers.
+ * When `allowRegistration` is false (default, and always enforced on native apps),
+ * unregistered accounts are rejected on the server before any session is activated.
  */
-export async function signInWithAppleAccount(): Promise<SocialSignInResult> {
+export async function signInWithAppleAccount(
+  options?: { allowRegistration?: boolean }
+): Promise<SocialSignInResult> {
+  const isNative = detectIsMobileApp();
+  const allowRegistration = Boolean(options?.allowRegistration) && !isNative;
+
   const nativePlugin = getNativeFirebaseAuthPlugin();
   if (nativePlugin?.signInWithApple) {
-    const nativeRes = await nativePlugin.signInWithApple({ scopes: ["email", "name"] });
-    const idToken = nativeRes?.credential?.idToken;
-    const rawNonce = nativeRes?.credential?.rawNonce || nativeRes?.credential?.nonce;
-    if (!idToken) {
-      throw new Error("Token Apple non ricevuto dal dispositivo. Riprova.");
+    setSocialLoginVerificationPending(true);
+    try {
+      const nativeRes = await nativePlugin.signInWithApple({ scopes: ["email", "name"] });
+      const idToken = nativeRes?.credential?.idToken;
+      const rawNonce = nativeRes?.credential?.rawNonce || nativeRes?.credential?.nonce;
+      if (!idToken) {
+        throw new Error("Token Apple non ricevuto dal dispositivo. Riprova.");
+      }
+
+      // Zero-UID-creation server pre-check before touching Firebase Auth
+      const preRes = await fetch(resolveApiUrl("/api/auth/apple-precheck"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken, rawNonce }),
+      });
+      const preData = await preRes.json().catch(() => ({}));
+      if (preRes.ok && preData?.allowed === false) {
+        const err: any = new Error(
+          preData?.error ||
+            "Nessun account registrato trovato per questo indirizzo email. L'app mobile è riservata agli account già registrati."
+        );
+        err.code = "auth/native-registration-disabled";
+        throw err;
+      }
+
+      const provider = new OAuthProvider("apple.com");
+      const oauthCred = provider.credential({
+        idToken,
+        ...(rawNonce ? { rawNonce } : {}),
+      });
+      const cred = await signInWithCredential(auth, oauthCred);
+      await verifyRegisteredSocialLoginOrReject(true);
+      const addInfo = getAdditionalUserInfo(cred);
+      const displayNameHint = deriveFriendlyName(
+        nativeRes?.user?.displayName || cred.user.displayName,
+        nativeRes?.additionalUserInfo?.profile || (addInfo?.profile as Record<string, any> | undefined),
+        nativeRes?.user?.email || cred.user.email
+      );
+      return {
+        credential: cred,
+        provider: "apple",
+        displayNameHint,
+        emailHint: (nativeRes?.user?.email || cred.user.email || "").toLowerCase(),
+        isNewUser: Boolean(nativeRes?.additionalUserInfo?.isNewUser ?? addInfo?.isNewUser),
+      };
+    } finally {
+      setSocialLoginVerificationPending(false);
     }
-    const provider = new OAuthProvider("apple.com");
-    const oauthCred = provider.credential({
-      idToken,
-      ...(rawNonce ? { rawNonce } : {}),
-    });
-    const cred = await signInWithCredential(auth, oauthCred);
-    const addInfo = getAdditionalUserInfo(cred);
-    const displayNameHint = deriveFriendlyName(
-      nativeRes?.user?.displayName || cred.user.displayName,
-      nativeRes?.additionalUserInfo?.profile || (addInfo?.profile as Record<string, any> | undefined),
-      nativeRes?.user?.email || cred.user.email
-    );
-    return {
-      credential: cred,
-      provider: "apple",
-      displayNameHint,
-      emailHint: (nativeRes?.user?.email || cred.user.email || "").toLowerCase(),
-      isNewUser: Boolean(nativeRes?.additionalUserInfo?.isNewUser ?? addInfo?.isNewUser),
-    };
   }
 
   if (isCapacitorLocalOrigin()) {
     return signInViaNativeOAuthBridge("apple");
   }
 
+  // Web Login mode (allowRegistration === false): use zero-UID Apple JS SDK pre-check on production host
+  if (!allowRegistration) {
+    setSocialLoginVerificationPending(true);
+    try {
+      const currentHost = typeof window !== "undefined" ? window.location.hostname.toLowerCase() : "";
+      if (
+        typeof window !== "undefined" &&
+        typeof crypto !== "undefined" &&
+        Boolean(crypto.subtle) &&
+        APPLE_WEB_ALLOWED_HOSTS.has(currentHost)
+      ) {
+        let appleSdkHandled = false;
+        let appleCredResult: SocialSignInResult | null = null;
+        try {
+          const AppleID = await loadAppleJsSdk();
+          const clientId = (
+            (import.meta as any).env?.VITE_APPLE_SERVICES_ID || "app.sforbiciasmart.web"
+          ).trim();
+          const redirectUri = `${window.location.origin}/auth/apple/callback`;
+          const rawNonce = generateCryptoRandomString(32);
+          const hashedNonce = await sha256Hex(rawNonce);
+          const state = generateCryptoRandomString(24);
+
+          AppleID.auth.init({
+            clientId,
+            scope: "name email",
+            redirectURI: redirectUri,
+            state,
+            nonce: hashedNonce,
+            usePopup: true,
+          });
+
+          const appleResponse = await AppleID.auth.signIn();
+          const idToken = appleResponse?.authorization?.id_token;
+          const authorizationCode = appleResponse?.authorization?.code;
+          if (idToken) {
+            const preRes = await fetch(resolveApiUrl("/api/auth/apple-precheck"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                idToken,
+                rawNonce,
+                authorizationCode: typeof authorizationCode === "string" ? authorizationCode : undefined,
+                redirectUri,
+              }),
+            });
+            const preData = await preRes.json().catch(() => ({}));
+            if (preRes.ok && preData?.allowed === false) {
+              const err: any = new Error(
+                'Nessun account registrato trovato per questo indirizzo email. Per creare un nuovo account usa la sezione "Crea un account gestore".'
+              );
+              err.code = "auth/account-not-registered";
+              throw err;
+            }
+            if (!preRes.ok || !preData?.allowed) {
+              throw new Error(preData?.error || "Impossibile verificare l'identità Apple.");
+            }
+
+            const provider = new OAuthProvider("apple.com");
+            const oauthCred = provider.credential({ idToken, rawNonce });
+            const cred = await signInWithCredential(auth, oauthCred);
+            const addInfo = getAdditionalUserInfo(cred);
+            appleCredResult = {
+              credential: cred,
+              provider: "apple",
+              displayNameHint: deriveFriendlyName(
+                cred.user.displayName,
+                addInfo?.profile as Record<string, any> | undefined,
+                cred.user.email
+              ),
+              emailHint: (cred.user.email || "").toLowerCase(),
+              isNewUser: Boolean(addInfo?.isNewUser),
+            };
+            appleSdkHandled = true;
+          }
+        } catch (sdkErr: any) {
+          const code = String(sdkErr?.code || sdkErr?.error || "").toLowerCase();
+          if (
+            code === "auth/account-not-registered" ||
+            code.includes("popup_closed_by_user") ||
+            code.includes("user_cancelled") ||
+            isUserCancelledAuthError(sdkErr)
+          ) {
+            throw sdkErr;
+          }
+        }
+
+        if (appleSdkHandled && appleCredResult) {
+          return appleCredResult;
+        }
+      }
+
+      // Fallback Web Login mode (e.g. non-production preview domains): popup + immediate server check
+      const provider = new OAuthProvider("apple.com");
+      provider.addScope("email");
+      provider.addScope("name");
+      provider.setCustomParameters({ locale: "it" });
+
+      const cred = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
+      await verifyRegisteredSocialLoginOrReject(false);
+      const addInfo = getAdditionalUserInfo(cred);
+      return {
+        credential: cred,
+        provider: "apple",
+        displayNameHint: deriveFriendlyName(
+          cred.user.displayName,
+          addInfo?.profile as Record<string, any> | undefined,
+          cred.user.email
+        ),
+        emailHint: (cred.user.email || "").toLowerCase(),
+        isNewUser: Boolean(addInfo?.isNewUser),
+      };
+    } finally {
+      setSocialLoginVerificationPending(false);
+    }
+  }
+
+  // Web Registration mode (allowRegistration === true, only on web Register tab)
   const provider = new OAuthProvider("apple.com");
   provider.addScope("email");
   provider.addScope("name");
@@ -644,35 +863,72 @@ export async function signInWithAppleAccount(): Promise<SocialSignInResult> {
  * Signs in with Google using the native Capacitor FirebaseAuthentication plugin when installed,
  * the in-app OAuth sheet bridge inside Capacitor iOS/Android (`capacitor://localhost`),
  * or Firebase Web GoogleAuthProvider on standard web browsers.
+ * When `allowRegistration` is false (default, and always enforced on native apps),
+ * unregistered accounts are rejected on the server before any session is activated.
  */
-export async function signInWithGoogleAccount(): Promise<SocialSignInResult> {
+export async function signInWithGoogleAccount(
+  options?: { allowRegistration?: boolean }
+): Promise<SocialSignInResult> {
+  const isNative = detectIsMobileApp();
+  const allowRegistration = Boolean(options?.allowRegistration) && !isNative;
+
   const nativePlugin = getNativeFirebaseAuthPlugin();
   if (nativePlugin?.signInWithGoogle) {
-    const nativeRes = await nativePlugin.signInWithGoogle();
-    const idToken = nativeRes?.credential?.idToken;
-    const accessToken = nativeRes?.credential?.accessToken;
-    if (!idToken && !accessToken) {
-      throw new Error("Token Google non ricevuto dal dispositivo. Riprova.");
+    setSocialLoginVerificationPending(true);
+    try {
+      const nativeRes = await nativePlugin.signInWithGoogle();
+      const idToken = nativeRes?.credential?.idToken;
+      const accessToken = nativeRes?.credential?.accessToken;
+      if (!idToken && !accessToken) {
+        throw new Error("Token Google non ricevuto dal dispositivo. Riprova.");
+      }
+      const googleCred = GoogleAuthProvider.credential(idToken || null, accessToken || null);
+      const cred = await signInWithCredential(auth, googleCred);
+      await verifyRegisteredSocialLoginOrReject(true);
+      const addInfo = getAdditionalUserInfo(cred);
+      const displayNameHint = deriveFriendlyName(
+        nativeRes?.user?.displayName || cred.user.displayName,
+        nativeRes?.additionalUserInfo?.profile || (addInfo?.profile as Record<string, any> | undefined),
+        nativeRes?.user?.email || cred.user.email
+      );
+      return {
+        credential: cred,
+        provider: "google",
+        displayNameHint,
+        emailHint: (nativeRes?.user?.email || cred.user.email || "").toLowerCase(),
+        isNewUser: Boolean(nativeRes?.additionalUserInfo?.isNewUser ?? addInfo?.isNewUser),
+      };
+    } finally {
+      setSocialLoginVerificationPending(false);
     }
-    const googleCred = GoogleAuthProvider.credential(idToken || null, accessToken || null);
-    const cred = await signInWithCredential(auth, googleCred);
-    const addInfo = getAdditionalUserInfo(cred);
-    const displayNameHint = deriveFriendlyName(
-      nativeRes?.user?.displayName || cred.user.displayName,
-      nativeRes?.additionalUserInfo?.profile || (addInfo?.profile as Record<string, any> | undefined),
-      nativeRes?.user?.email || cred.user.email
-    );
-    return {
-      credential: cred,
-      provider: "google",
-      displayNameHint,
-      emailHint: (nativeRes?.user?.email || cred.user.email || "").toLowerCase(),
-      isNewUser: Boolean(nativeRes?.additionalUserInfo?.isNewUser ?? addInfo?.isNewUser),
-    };
   }
 
   if (isCapacitorLocalOrigin()) {
     return signInViaNativeOAuthBridge("google");
+  }
+
+  if (!allowRegistration) {
+    setSocialLoginVerificationPending(true);
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: "select_account" });
+      const cred = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
+      await verifyRegisteredSocialLoginOrReject(false);
+      const addInfo = getAdditionalUserInfo(cred);
+      return {
+        credential: cred,
+        provider: "google",
+        displayNameHint: deriveFriendlyName(
+          cred.user.displayName,
+          addInfo?.profile as Record<string, any> | undefined,
+          cred.user.email
+        ),
+        emailHint: (cred.user.email || "").toLowerCase(),
+        isNewUser: Boolean(addInfo?.isNewUser),
+      };
+    } finally {
+      setSocialLoginVerificationPending(false);
+    }
   }
 
   const provider = new GoogleAuthProvider();
