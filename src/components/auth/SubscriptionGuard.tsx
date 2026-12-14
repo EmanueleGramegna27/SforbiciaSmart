@@ -944,7 +944,11 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
           {/* Secure checkout notice */}
           <div className="flex flex-col sm:flex-row items-center justify-center gap-2 text-[10px] text-slate-400 font-medium">
             <ShieldCheck className="w-4 h-4 text-emerald-500" />
-            <span>SforbiciaSmart Cloud — Pagamenti sicuri certificati Stripe.</span>
+            <span>
+              {detectIsMobileApp()
+                ? "SforbiciaSmart Cloud — Infrastruttura cloud sicura e cifrata."
+                : "SforbiciaSmart Cloud — Pagamenti sicuri certificati Stripe."}
+            </span>
           </div>
         </main>
       </div>

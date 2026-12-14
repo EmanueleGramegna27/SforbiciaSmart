@@ -1200,7 +1200,142 @@ app.get("/api/health", async (_req, res) => {
 });
 
 // Stripe integrations and webhook services are fully integrated and configured.
-// Helper to send email via Zoho SMTP with self-healing ports, custom settings from Firestore, and authenticated envelope sender normalization to prevent 553 Relaying Disallowed
+// Persistent pooled SMTP transporters keyed by host:port:user for sub-second warm dispatch
+const pooledSmtpTransporters = new Map<string, nodemailer.Transporter>();
+
+function stripHeaderBreaks(val: string): string {
+  return String(val || "").replace(/[\r\n]+/g, " ").trim();
+}
+
+function getPooledSmtpTransporter(
+  smtpHost: string,
+  port: number,
+  secure: boolean,
+  mailUser: string,
+  mailPass: string
+): nodemailer.Transporter {
+  const key = `${smtpHost}:${port}:${secure ? "1" : "0"}:${mailUser}`;
+  const existing = pooledSmtpTransporters.get(key);
+  if (existing) return existing;
+
+  const transporter = nodemailer.createTransport({
+    host: smtpHost,
+    port,
+    secure,
+    pool: true,
+    maxConnections: 3,
+    maxMessages: 100,
+    auth: {
+      user: mailUser,
+      pass: mailPass,
+    },
+    tls: {
+      minVersion: "TLSv1.2",
+      rejectUnauthorized: true,
+    },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 12000,
+  });
+  pooledSmtpTransporters.set(key, transporter);
+  return transporter;
+}
+
+function dropPooledSmtpTransporter(smtpHost: string, port: number, secure: boolean, mailUser: string) {
+  const key = `${smtpHost}:${port}:${secure ? "1" : "0"}:${mailUser}`;
+  const existing = pooledSmtpTransporters.get(key);
+  if (existing) {
+    try {
+      existing.close();
+    } catch {
+      // Ignore close error
+    }
+    pooledSmtpTransporters.delete(key);
+  }
+}
+
+async function trySendViaFastTransactionalHttpApi(options: {
+  to: string;
+  subject: string;
+  html: string;
+  text: string;
+  fromName: string;
+  replyTo: string;
+}): Promise<{ sent: boolean; provider?: string }> {
+  const zeptoKey = sanitizeEnv(process.env.ZEPTOMAIL_API_KEY);
+  const zeptoFrom = sanitizeEnv(process.env.ZEPTOMAIL_FROM_ADDRESS) || sanitizeEnv(process.env.MAIL_FROM_ADDRESS) || "info@sforbiciasmart.app";
+  if (zeptoKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const authHeader = zeptoKey.toLowerCase().startsWith("zoho-enczapikey ")
+        ? zeptoKey
+        : `Zoho-enczapikey ${zeptoKey}`;
+      const resp = await fetch("https://api.zeptomail.eu/v1.1/email", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authHeader,
+        },
+        body: JSON.stringify({
+          from: { address: zeptoFrom, name: options.fromName },
+          to: [{ email_address: { address: options.to } }],
+          reply_to: [{ address: options.replyTo }],
+          subject: options.subject,
+          htmlbody: options.html,
+          textbody: options.text,
+        }),
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        return { sent: true, provider: "zeptomail-eu-http" };
+      }
+      console.warn(`[Transactional HTTP] ZeptoMail HTTP ${resp.status}, falling back to Zoho SMTP pool`);
+    } catch (err: any) {
+      console.warn("[Transactional HTTP] ZeptoMail unreachable, falling back to Zoho SMTP pool:", err?.message || err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const resendKey = sanitizeEnv(process.env.RESEND_API_KEY);
+  const resendFrom = sanitizeEnv(process.env.RESEND_FROM_ADDRESS) || sanitizeEnv(process.env.MAIL_FROM_ADDRESS) || "info@sforbiciasmart.app";
+  if (resendKey) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${resendKey}`,
+        },
+        body: JSON.stringify({
+          from: `${options.fromName} <${resendFrom}>`,
+          to: [options.to],
+          reply_to: options.replyTo,
+          subject: options.subject,
+          html: options.html,
+          text: options.text,
+        }),
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        return { sent: true, provider: "resend-http" };
+      }
+      console.warn(`[Transactional HTTP] Resend HTTP ${resp.status}, falling back to Zoho SMTP pool`);
+    } catch (err: any) {
+      console.warn("[Transactional HTTP] Resend unreachable, falling back to Zoho SMTP pool:", err?.message || err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { sent: false };
+}
+
+// Helper to send email via optional fast transactional HTTP API (ZeptoMail EU / Resend) with automatic
+// pooled Zoho SMTP fallback, self-healing port rotation, and authenticated envelope sender normalization
 async function sendEmailViaZoho(options: {
   to: string;
   subject: string;
@@ -1209,14 +1344,34 @@ async function sendEmailViaZoho(options: {
   fromName?: string;
   fromAddress?: string;
   ownerId?: string;
+  priority?: "otp" | "normal";
 }) {
-  // Load strictly from .env / Secrets (no Firestore lookup or hardcoded passwords)
   const smtpHost = sanitizeEnv(process.env.MAIL_HOST) || "smtppro.zoho.eu";
   const smtpPort = process.env.MAIL_PORT ? parseInt(sanitizeEnv(process.env.MAIL_PORT), 10) : 465;
   const mailUser = sanitizeEnv(process.env.MAIL_USERNAME) || "info@sforbiciasmart.app";
   const mailPass = sanitizeEnv(process.env.MAIL_PASSWORD) || null;
-  const mailFromName = options.fromName || sanitizeEnv(process.env.MAIL_FROM_NAME) || "SforbiciaSmart";
-  const mailFromAddr = options.fromAddress || sanitizeEnv(process.env.MAIL_FROM_ADDRESS) || sanitizeEnv(process.env.MAIL_FROM_ADDR) || mailUser;
+  const mailFromName = stripHeaderBreaks(options.fromName || sanitizeEnv(process.env.MAIL_FROM_NAME) || "SforbiciaSmart");
+  const mailFromAddr = stripHeaderBreaks(
+    options.fromAddress || sanitizeEnv(process.env.MAIL_FROM_ADDRESS) || sanitizeEnv(process.env.MAIL_FROM_ADDR) || mailUser
+  );
+  const safeTo = stripHeaderBreaks(options.to);
+  const safeSubject = stripHeaderBreaks(options.subject);
+  const safeText = options.text || safeSubject;
+
+  // 1. Optional fast HTTP transactional channel (ZeptoMail EU / Resend) — ideal for sub-2s OTP delivery
+  if (options.priority === "otp") {
+    const httpRes = await trySendViaFastTransactionalHttpApi({
+      to: safeTo,
+      subject: safeSubject,
+      html: options.html,
+      text: safeText,
+      fromName: mailFromName,
+      replyTo: mailFromAddr,
+    });
+    if (httpRes.sent) {
+      return { success: true, host: httpRes.provider || "transactional-http", port: 443, simulated: false };
+    }
+  }
 
   if (!mailPass) {
     console.warn("[SMTP Security] Attenzione: MAIL_PASSWORD non è configurata in .env!");
@@ -1224,75 +1379,65 @@ async function sendEmailViaZoho(options: {
 
   const fromName = mailFromName;
   const replyToAddr = mailFromAddr;
-  
-  // CRITICAL GDPR/SMTP COMPLIANCE RULE:
-  // To prevent "553 Relaying disallowed" or "Sender address rejected" errors from Zoho SMTP,
-  // the 'from' address in the SMTP envelope MUST be exactly the authenticated username (mailUser).
-  // We put the customized sender name in the display name and set the 'replyTo' header to the actual reply-to address.
   const fromHeader = `"${fromName}" <${mailUser}>`;
 
-  console.log(`[SMTP Dispatch] Starting email dispatch to ${options.to}...`);
-  console.log(`[SMTP Debug] Configured Mailbox: ${mailUser} | Authorized Envelope From: ${fromHeader} | Reply-To: ${replyToAddr}`);
-
-  // Define ports to attempt sequentially (Self-healing port rotation)
   const portAttempts = [
     { port: smtpPort, secure: smtpPort === 465 },
-    { port: 587, secure: false }, // Fallback to STARTTLS
-    { port: 465, secure: true }   // Fallback to SMTPS
+    { port: 587, secure: false },
+    { port: 465, secure: true },
   ];
 
-  // De-duplicate attempts (keep only unique ports/secure combinations)
   const uniqueAttempts = portAttempts.filter((attempt, index, self) =>
     index === self.findIndex((t) => t.port === attempt.port && t.secure === attempt.secure)
   );
 
   let lastError: any = null;
   const isProdRealSmtp = process.env.NODE_ENV === "production" && Boolean(mailPass);
+  const extraHeaders: Record<string, string> =
+    options.priority === "otp"
+      ? {
+          "X-Priority": "1",
+          "Auto-Submitted": "auto-generated",
+          "X-Auto-Response-Suppress": "All",
+        }
+      : {};
 
   for (let i = 0; i < uniqueAttempts.length; i++) {
     const attempt = uniqueAttempts[i];
     if (i > 0) {
-      // Short backoff before trying the next port to absorb transient SMTP/network blips automatically
-      await new Promise((resolve) => setTimeout(resolve, i === 1 ? 1000 : 2500));
+      await new Promise((resolve) => setTimeout(resolve, i === 1 ? 600 : 1500));
     }
     try {
-      console.log(`[SMTP Attempt] Trying connection via ${smtpHost}:${attempt.port} (SSL/TLS Secure: ${attempt.secure})...`);
-      
-      const transporter = nodemailer.createTransport({
-        host: smtpHost,
-        port: attempt.port,
-        secure: attempt.secure,
-        auth: {
-          user: mailUser,
-          pass: mailPass
-        },
-        tls: {
-          minVersion: "TLSv1.2",
-          rejectUnauthorized: true
-        },
-        connectionTimeout: 10000, // 10 seconds connection timeout
-        greetingTimeout: 10000,   // 10 seconds greeting timeout
-        socketTimeout: 15000      // 15 seconds socket timeout
-      });
+      const transporter = mailPass
+        ? getPooledSmtpTransporter(smtpHost, attempt.port, attempt.secure, mailUser, mailPass)
+        : nodemailer.createTransport({
+            host: smtpHost,
+            port: attempt.port,
+            secure: attempt.secure,
+            connectionTimeout: 8000,
+            greetingTimeout: 8000,
+            socketTimeout: 12000,
+          });
 
       await transporter.sendMail({
         from: fromHeader,
-        replyTo: replyToAddr.trim(),
-        to: options.to.trim(),
-        subject: options.subject,
+        replyTo: replyToAddr,
+        to: safeTo,
+        subject: safeSubject,
         html: options.html,
-        text: options.text || options.subject
+        text: safeText,
+        headers: extraHeaders,
       });
 
-      console.log(`[SMTP SUCCESS] Email successfully sent to ${options.to} via ${smtpHost}:${attempt.port}`);
       return { success: true, host: smtpHost, port: attempt.port, simulated: false };
     } catch (err: any) {
       lastError = err;
+      dropPooledSmtpTransporter(smtpHost, attempt.port, attempt.secure, mailUser);
       console.warn(`[SMTP Warning] Attempt failed on ${smtpHost}:${attempt.port} - Error: ${err.message || err}`);
     }
   }
 
-  console.error(`[SMTP FATAL] All SMTP delivery routes exhausted for ${options.to}. Error of last attempt:`, lastError?.message || lastError);
+  console.error(`[SMTP FATAL] All SMTP delivery routes exhausted. Error of last attempt:`, lastError?.message || lastError);
 
   if (isProdRealSmtp) {
     return {
@@ -1300,25 +1445,626 @@ async function sendEmailViaZoho(options: {
       host: smtpHost,
       port: 0,
       simulated: false,
-      warning: lastError?.message || "Consegna SMTP temporaneamente non disponibile."
+      warning: lastError?.message || "Consegna SMTP temporaneamente non disponibile.",
     };
   }
 
-  // Dev / unconfigured fallback simulation
-  console.log("------------------- SIMULATED EMAIL CONTENT START -------------------");
-  console.log(`To: ${options.to}`);
-  console.log(`Subject: ${options.subject}`);
-  console.log(`Headers: From: ${fromHeader}, Reply-To: ${replyToAddr}`);
-  console.log("-------------------- SIMULATED EMAIL CONTENT END --------------------");
-  
-  return { 
-    success: true, 
-    host: "simulated-failsafe", 
-    port: 0, 
+  if (options.priority !== "otp") {
+    console.log(`[SMTP Dev Simulator] To: ${safeTo} | Subject: ${safeSubject}`);
+  }
+
+  return {
+    success: true,
+    host: "simulated-failsafe",
+    port: 0,
     simulated: true,
-    warning: "Email sent via local simulator fallback due to transient SMTP network issue." 
+    warning: "Email sent via local simulator fallback due to transient SMTP network issue.",
   };
 }
+
+// ==========================================
+// HARDENED 6-LAYER EMAIL OTP ENGINE (LOGIN & MOBILE ACCOUNT DELETION)
+// ==========================================
+type EmailOtpPurpose = "login" | "account_delete";
+
+interface StoredOtpCodeEntry {
+  salt: string;
+  hash: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface StoredOtpRecord {
+  purpose: EmailOtpPurpose;
+  uid: string;
+  codes: StoredOtpCodeEntry[];
+  attempts: number;
+  lockedUntil: number;
+  lastSentAt: number;
+  sendTimestamps15m: number[];
+  sendTimestamps24h: number[];
+  updatedAt: number;
+}
+
+const EMAIL_OTP_COLLECTION = "email_otp_codes";
+const EMAIL_OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const EMAIL_OTP_COOLDOWN_MS = 60 * 1000; // 60 seconds between resends
+const EMAIL_OTP_MAX_ATTEMPTS = 5;
+const EMAIL_OTP_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes lockout after 5 failures
+const EMAIL_OTP_MAX_SENDS_15M = 5;
+const EMAIL_OTP_MAX_SENDS_24H = 12;
+const EMAIL_OTP_MAX_ACTIVE_CODES = 2; // Keep last 2 recent codes valid so delayed first email still works
+const STRICT_EMAIL_REGEX = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+// In-memory fallback only if Firestore Admin is unavailable in a non-IAM dev sandbox
+const fallbackOtpStore = new Map<string, StoredOtpRecord>();
+
+function getOtpHmacSecret(): string {
+  const dedicated = sanitizeEnv(process.env.OTP_HMAC_SECRET);
+  if (dedicated && dedicated.length >= 16) return dedicated;
+  return getVerificationSecret();
+}
+
+function getEmailOtpDocId(purpose: EmailOtpPurpose, cleanEmail: string): string {
+  return crypto.createHash("sha256").update(`${purpose}:${cleanEmail}`).digest("hex");
+}
+
+function computeOtpHash(purpose: EmailOtpPurpose, cleanEmail: string, code: string, salt: string): string {
+  return crypto
+    .createHmac("sha256", getOtpHmacSecret())
+    .update(`${purpose}:${cleanEmail}:${salt}:${code}`)
+    .digest("hex");
+}
+
+function timingSafeHexEqual(aHex: string, bHex: string): boolean {
+  try {
+    const a = Buffer.from(aHex, "hex");
+    const b = Buffer.from(bHex, "hex");
+    if (a.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+function buildOtpEmailHtml(code: string, purpose: EmailOtpPurpose): { subject: string; html: string; text: string } {
+  const isDelete = purpose === "account_delete";
+  const subject = isDelete
+    ? `${code} è il tuo codice di conferma eliminazione SforbiciaSmart`
+    : `${code} è il tuo codice di accesso SforbiciaSmart`;
+  const title = isDelete
+    ? "Conferma eliminazione definitiva account"
+    : "Il tuo codice di accesso rapido";
+  const bodyLine = isDelete
+    ? "Inserisci questo codice monouso a 6 cifre nell'app SforbiciaSmart per confermare l'eliminazione definitiva del tuo account:"
+    : "Inserisci questo codice monouso a 6 cifre nell'app SforbiciaSmart per accedere subito al tuo account:";
+  const ignoreLine = isDelete
+    ? "Se non hai richiesto l'eliminazione del tuo account, ignora questa email: nessun dato verrà toccato."
+    : "Se non hai richiesto questo accesso, puoi ignorare questa email in tutta sicurezza.";
+
+  // Ultra-lightweight (<2.5 KB), zero external images, zero marketing links -> instant Inbox delivery (never Spam)
+  const html = `<!doctype html><html lang="it"><body style="margin:0;padding:24px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0f172a;"><div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;"><p style="margin:0 0 8px;font-size:18px;font-weight:800;color:#1a3a8f;">SforbiciaSmart</p><p style="margin:0 0 14px;font-size:15px;font-weight:700;color:#0f172a;">${title}</p><p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#334155;">${bodyLine}</p><div style="background:#f1f5f9;border:1px solid #cbd5e1;border-radius:12px;padding:18px;text-align:center;margin:0 0 20px;"><span style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:32px;font-weight:800;letter-spacing:8px;color:#0f172a;">${code}</span></div><p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:#64748b;">Il codice è personale, valido per <strong>10 minuti</strong> e utilizzabile una sola volta.</p><p style="margin:0;font-size:12px;line-height:1.5;color:#64748b;">${ignoreLine}</p></div></body></html>`;
+  const text = `SforbiciaSmart - ${title}\n\nCodice: ${code}\n\nValido per 10 minuti, monouso e personale.\n${ignoreLine}`;
+
+  return { subject, html, text };
+}
+
+async function issueEmailOtp(
+  purpose: EmailOtpPurpose,
+  cleanEmail: string,
+  uid: string
+): Promise<
+  | { ok: true; code: string; expiresInSec: number; retryAfterSec: number }
+  | { ok: false; status: number; error: string; retryAfterSec?: number }
+> {
+  const now = Date.now();
+  const docId = getEmailOtpDocId(purpose, cleanEmail);
+  const code = String(crypto.randomInt(100000, 1000000));
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = computeOtpHash(purpose, cleanEmail, code, salt);
+
+  const applyRecordTransition = (existing: StoredOtpRecord | null) => {
+    if (existing && existing.lockedUntil > now) {
+      const waitMin = Math.max(1, Math.ceil((existing.lockedUntil - now) / 60000));
+      return {
+        blocked: true as const,
+        status: 429,
+        retryAfterSec: Math.ceil((existing.lockedUntil - now) / 1000),
+        error: `Troppi tentativi errati su questa email. Riprova tra ${waitMin} minut${waitMin === 1 ? "o" : "i"}.`,
+      };
+    }
+
+    if (existing && existing.lastSentAt > 0 && now - existing.lastSentAt < EMAIL_OTP_COOLDOWN_MS) {
+      const retryAfterSec = Math.max(1, Math.ceil((EMAIL_OTP_COOLDOWN_MS - (now - existing.lastSentAt)) / 1000));
+      return {
+        blocked: true as const,
+        status: 429,
+        retryAfterSec,
+        error: `Codice già inviato. Attendi ${retryAfterSec} secondi prima di richiederne un altro.`,
+      };
+    }
+
+    const sends15m = (existing?.sendTimestamps15m || []).filter((ts) => now - ts < 15 * 60 * 1000);
+    const sends24h = (existing?.sendTimestamps24h || []).filter((ts) => now - ts < 24 * 60 * 60 * 1000);
+
+    if (sends15m.length >= EMAIL_OTP_MAX_SENDS_15M) {
+      return {
+        blocked: true as const,
+        status: 429,
+        retryAfterSec: 120,
+        error: "Hai richiesto troppi codici negli ultimi 15 minuti. Attendi qualche minuto prima di riprovare.",
+      };
+    }
+    if (sends24h.length >= EMAIL_OTP_MAX_SENDS_24H) {
+      return {
+        blocked: true as const,
+        status: 429,
+        retryAfterSec: 900,
+        error: "Limite giornaliero di codici email raggiunto per sicurezza. Usa Email e Password o riprova più tardi.",
+      };
+    }
+
+    const activeExistingCodes = (existing?.codes || []).filter((c) => c.expiresAt > now);
+    const nextCodes = [
+      ...activeExistingCodes,
+      { salt, hash, createdAt: now, expiresAt: now + EMAIL_OTP_TTL_MS },
+    ].slice(-EMAIL_OTP_MAX_ACTIVE_CODES);
+
+    // Keep existing failed attempt count if previous codes were still active so resending cannot bypass brute-force protection
+    const nextAttempts = activeExistingCodes.length > 0 ? existing?.attempts || 0 : 0;
+
+    const nextRecord: StoredOtpRecord = {
+      purpose,
+      uid,
+      codes: nextCodes,
+      attempts: nextAttempts,
+      lockedUntil: 0,
+      lastSentAt: now,
+      sendTimestamps15m: [...sends15m, now],
+      sendTimestamps24h: [...sends24h, now],
+      updatedAt: now,
+    };
+
+    return { blocked: false as const, nextRecord };
+  };
+
+  try {
+    const db = getAdminDb();
+    const docRef = db.collection(EMAIL_OTP_COLLECTION).doc(docId);
+    const txResult = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(docRef);
+      const existing = snap.exists ? (snap.data() as StoredOtpRecord) : null;
+      const transition = applyRecordTransition(existing);
+      if (transition.blocked) {
+        return transition;
+      }
+      tx.set(docRef, transition.nextRecord);
+      return transition;
+    });
+
+    if (txResult.blocked) {
+      return {
+        ok: false,
+        status: txResult.status,
+        error: txResult.error,
+        retryAfterSec: txResult.retryAfterSec,
+      };
+    }
+  } catch (dbErr: any) {
+    console.warn("[EmailOTP] Firestore transaction fallback to RAM:", dbErr?.message || dbErr);
+    const existing = fallbackOtpStore.get(docId) || null;
+    const transition = applyRecordTransition(existing);
+    if (transition.blocked) {
+      return {
+        ok: false,
+        status: transition.status,
+        error: transition.error,
+        retryAfterSec: transition.retryAfterSec,
+      };
+    }
+    fallbackOtpStore.set(docId, transition.nextRecord);
+  }
+
+  return { ok: true, code, expiresInSec: Math.floor(EMAIL_OTP_TTL_MS / 1000), retryAfterSec: Math.floor(EMAIL_OTP_COOLDOWN_MS / 1000) };
+}
+
+async function clearOtpCooldownAfterMailError(purpose: EmailOtpPurpose, cleanEmail: string): Promise<void> {
+  const docId = getEmailOtpDocId(purpose, cleanEmail);
+  try {
+    const db = getAdminDb();
+    await db.collection(EMAIL_OTP_COLLECTION).doc(docId).update({ lastSentAt: 0 });
+  } catch {
+    const rec = fallbackOtpStore.get(docId);
+    if (rec) rec.lastSentAt = 0;
+  }
+}
+
+async function verifyAndConsumeEmailOtp(
+  purpose: EmailOtpPurpose,
+  cleanEmail: string,
+  rawCode: string,
+  expectedUid?: string
+): Promise<
+  | { ok: true; uid: string }
+  | { ok: false; status: number; error: string; locked?: boolean; remainingAttempts?: number }
+> {
+  const cleanCode = String(rawCode || "").replace(/\s+/g, "");
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return { ok: false, status: 400, error: "Inserisci un codice valido composto da 6 cifre." };
+  }
+
+  const now = Date.now();
+  const docId = getEmailOtpDocId(purpose, cleanEmail);
+
+  const evaluateVerification = (existing: StoredOtpRecord | null) => {
+    if (!existing) {
+      return {
+        action: "reject" as const,
+        status: 400,
+        error: "Nessun codice attivo trovato o codice già utilizzato. Richiedi un nuovo codice.",
+      };
+    }
+    if (existing.lockedUntil > now) {
+      const waitMin = Math.max(1, Math.ceil((existing.lockedUntil - now) / 60000));
+      return {
+        action: "reject" as const,
+        status: 429,
+        locked: true,
+        error: `Troppi tentativi errati. Per sicurezza riprova tra ${waitMin} minut${waitMin === 1 ? "o" : "i"}.`,
+      };
+    }
+    if (expectedUid && existing.uid !== expectedUid) {
+      return {
+        action: "reject" as const,
+        status: 403,
+        error: "Codice non associato a questo account.",
+      };
+    }
+
+    const activeCodes = (existing.codes || []).filter((c) => c.expiresAt > now);
+    if (activeCodes.length === 0) {
+      return {
+        action: "delete_expired" as const,
+        status: 400,
+        error: "Il codice è scaduto (validità 10 minuti). Richiedi un nuovo codice.",
+      };
+    }
+
+    let matched = false;
+    for (const entry of activeCodes) {
+      const expectedHash = computeOtpHash(purpose, cleanEmail, cleanCode, entry.salt);
+      if (timingSafeHexEqual(expectedHash, entry.hash)) {
+        matched = true;
+      }
+    }
+
+    if (matched) {
+      return {
+        action: "consume" as const,
+        uid: existing.uid,
+      };
+    }
+
+    const nextAttempts = (existing.attempts || 0) + 1;
+    if (nextAttempts >= EMAIL_OTP_MAX_ATTEMPTS) {
+      return {
+        action: "lockout" as const,
+        nextRecord: {
+          ...existing,
+          codes: [],
+          attempts: 0,
+          lockedUntil: now + EMAIL_OTP_LOCKOUT_MS,
+          updatedAt: now,
+        },
+        status: 429,
+        locked: true,
+        error: "Troppi tentativi errati. Per sicurezza il codice è stato annullato e l'invio è bloccato per 15 minuti.",
+      };
+    }
+
+    const remainingAttempts = EMAIL_OTP_MAX_ATTEMPTS - nextAttempts;
+    return {
+      action: "increment" as const,
+      nextRecord: {
+        ...existing,
+        codes: activeCodes,
+        attempts: nextAttempts,
+        updatedAt: now,
+      },
+      status: 400,
+      remainingAttempts,
+      error: `Codice non corretto. Ti restano ${remainingAttempts} tentativ${remainingAttempts === 1 ? "o" : "i"}.`,
+    };
+  };
+
+  try {
+    const db = getAdminDb();
+    const docRef = db.collection(EMAIL_OTP_COLLECTION).doc(docId);
+    const txOut = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(docRef);
+      const existing = snap.exists ? (snap.data() as StoredOtpRecord) : null;
+      const decision = evaluateVerification(existing);
+
+      if (decision.action === "consume") {
+        tx.delete(docRef);
+        return { ok: true as const, uid: decision.uid };
+      }
+      if (decision.action === "delete_expired") {
+        tx.delete(docRef);
+        return { ok: false as const, status: decision.status, error: decision.error };
+      }
+      if (decision.action === "lockout" || decision.action === "increment") {
+        tx.set(docRef, decision.nextRecord);
+        return {
+          ok: false as const,
+          status: decision.status,
+          error: decision.error,
+          locked: "locked" in decision ? decision.locked : undefined,
+          remainingAttempts: "remainingAttempts" in decision ? decision.remainingAttempts : undefined,
+        };
+      }
+      return {
+        ok: false as const,
+        status: decision.status,
+        error: decision.error,
+        locked: "locked" in decision ? decision.locked : undefined,
+      };
+    });
+    return txOut;
+  } catch (dbErr: any) {
+    console.warn("[EmailOTP] Verify Firestore fallback to RAM:", dbErr?.message || dbErr);
+    const existing = fallbackOtpStore.get(docId) || null;
+    const decision = evaluateVerification(existing);
+    if (decision.action === "consume") {
+      fallbackOtpStore.delete(docId);
+      return { ok: true, uid: decision.uid };
+    }
+    if (decision.action === "delete_expired") {
+      fallbackOtpStore.delete(docId);
+      return { ok: false, status: decision.status, error: decision.error };
+    }
+    if (decision.action === "lockout" || decision.action === "increment") {
+      fallbackOtpStore.set(docId, decision.nextRecord);
+    }
+    return {
+      ok: false,
+      status: decision.status,
+      error: decision.error,
+      locked: "locked" in decision ? decision.locked : undefined,
+      remainingAttempts: "remainingAttempts" in decision ? decision.remainingAttempts : undefined,
+    };
+  }
+}
+
+// Public Auth Endpoint: Request 6-digit login OTP for PRE-EXISTING registered accounts ONLY (zero registration)
+app.post("/api/auth/email-otp/request", async (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`email_otp_req_ip:${clientIp}`, 10, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `Troppe richieste ravvicinate. Riprova tra ${rl.retryAfterSec} secondi.`,
+      retryAfterSec: rl.retryAfterSec,
+    });
+  }
+
+  try {
+    const { email, website } = req.body || {};
+    // Silent anti-bot honeypot
+    if (typeof website === "string" && website.trim().length > 0) {
+      return res.json({ success: true, expiresInSec: 600, retryAfterSec: 60 });
+    }
+
+    const cleanEmail = stripHeaderBreaks(String(email || "")).toLowerCase();
+    if (!cleanEmail || cleanEmail.length > 180 || !STRICT_EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({ success: false, error: "Inserisci un indirizzo email valido." });
+    }
+
+    // Strict check: user MUST already exist in Firebase Auth AND have an active workspace/team record in Firestore
+    let userRecord: any = null;
+    try {
+      userRecord = await getAuth().getUserByEmail(cleanEmail);
+    } catch {
+      userRecord = null;
+    }
+
+    if (!userRecord || userRecord.disabled) {
+      return res.status(404).json({
+        success: false,
+        code: "auth/account-not-registered",
+        error: "Nessun account registrato trovato con questa email. Controlla di aver scritto l'indirizzo esatto del tuo account.",
+      });
+    }
+
+    const isRegistered = await hasRegisteredAccountInFirestore(userRecord.uid, cleanEmail);
+    if (!isRegistered) {
+      return res.status(404).json({
+        success: false,
+        code: "auth/account-not-registered",
+        error: "Nessun account registrato trovato con questa email. Controlla di aver scritto l'indirizzo esatto del tuo account.",
+      });
+    }
+
+    const issued = await issueEmailOtp("login", cleanEmail, userRecord.uid);
+    if ("error" in issued) {
+      return res.status(issued.status).json({
+        success: false,
+        error: issued.error,
+        retryAfterSec: issued.retryAfterSec,
+      });
+    }
+
+    const mailContent = buildOtpEmailHtml(issued.code, "login");
+    const mailRes = await sendEmailViaZoho({
+      to: cleanEmail,
+      subject: mailContent.subject,
+      html: mailContent.html,
+      text: mailContent.text,
+      priority: "otp",
+    });
+
+    if (!mailRes.success) {
+      await clearOtpCooldownAfterMailError("login", cleanEmail);
+      return res.status(503).json({
+        success: false,
+        error: "Servizio email momentaneamente occupato. Riprova tra qualche secondo oppure accedi con la password.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      expiresInSec: issued.expiresInSec,
+      retryAfterSec: issued.retryAfterSec,
+      cooldownSec: issued.retryAfterSec,
+    });
+  } catch (err: any) {
+    console.error("[EmailOTP Request] Error:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: "Impossibile inviare il codice al momento. Riprova tra qualche istante.",
+    });
+  }
+});
+
+// Public Auth Endpoint: Verify 6-digit login OTP atomically and issue Firebase Custom Token for existing account
+app.post("/api/auth/email-otp/verify", async (req, res) => {
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`email_otp_ver_ip:${clientIp}`, 15, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `Troppi tentativi ravvicinati. Riprova tra ${rl.retryAfterSec} secondi.`,
+    });
+  }
+
+  try {
+    const { email, code } = req.body || {};
+    const cleanEmail = stripHeaderBreaks(String(email || "")).toLowerCase();
+    if (!cleanEmail || cleanEmail.length > 180 || !STRICT_EMAIL_REGEX.test(cleanEmail)) {
+      return res.status(400).json({ success: false, error: "Indirizzo email non valido." });
+    }
+
+    const verified = await verifyAndConsumeEmailOtp("login", cleanEmail, String(code || ""));
+    if ("error" in verified) {
+      return res.status(verified.status).json({
+        success: false,
+        code: verified.locked ? "OTP_LOCKED" : "OTP_INVALID",
+        error: verified.error,
+        locked: verified.locked,
+        remainingAttempts: verified.remainingAttempts,
+      });
+    }
+
+    // Double-check account still exists, is active, and belongs to a registered workspace
+    let userRecord: any = null;
+    try {
+      userRecord = await getAuth().getUser(verified.uid);
+    } catch {
+      userRecord = null;
+    }
+    if (!userRecord || userRecord.disabled) {
+      return res.status(403).json({
+        success: false,
+        error: "Account non attivo o non trovato.",
+      });
+    }
+    const isRegistered = await hasRegisteredAccountInFirestore(userRecord.uid, cleanEmail);
+    if (!isRegistered) {
+      return res.status(403).json({
+        success: false,
+        code: "auth/account-not-registered",
+        error: "Nessun account registrato trovato per questo indirizzo email.",
+      });
+    }
+
+    // Email ownership was just proved cryptographically: mark emailVerified if not already set
+    if (!userRecord.emailVerified) {
+      getAuth().updateUser(userRecord.uid, { emailVerified: true }).catch(() => {});
+    }
+
+    const customToken = await getAuth().createCustomToken(userRecord.uid);
+    return res.json({
+      success: true,
+      customToken,
+    });
+  } catch (err: any) {
+    console.error("[EmailOTP Verify] Error:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: "Impossibile completare l'accesso con codice al momento. Riprova.",
+    });
+  }
+});
+
+// Authenticated Endpoint: Request 6-digit confirmation OTP strictly for GDPR Account Deletion (purpose-isolated)
+app.post("/api/account/delete-otp/request", requireAuth, async (req: AuthenticatedRequest, res) => {
+  const authUid = req.authUser?.uid || "";
+  const authEmail = stripHeaderBreaks(String(req.authUser?.email || "")).toLowerCase();
+  if (!authUid || !authEmail || !STRICT_EMAIL_REGEX.test(authEmail)) {
+    return res.status(400).json({ success: false, error: "Email dell'account autenticato non disponibile." });
+  }
+
+  const clientIp = getClientIp(req);
+  const rl = checkRateLimit(`acct_del_otp_ip:${clientIp}`, 8, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return res.status(429).json({
+      success: false,
+      error: `Troppe richieste ravvicinate. Riprova tra ${rl.retryAfterSec} secondi.`,
+      retryAfterSec: rl.retryAfterSec,
+    });
+  }
+
+  try {
+    if (adminCredentialsConfigured) {
+      const isStrictOwner = await verifyStrictOwnerCaller(authUid, authEmail);
+      if (!isStrictOwner) {
+        return res.status(403).json({
+          success: false,
+          error: "Solo il Titolare del salone può richiedere il codice di eliminazione account.",
+        });
+      }
+    }
+
+    const issued = await issueEmailOtp("account_delete", authEmail, authUid);
+    if ("error" in issued) {
+      return res.status(issued.status).json({
+        success: false,
+        error: issued.error,
+        retryAfterSec: issued.retryAfterSec,
+      });
+    }
+
+    const mailContent = buildOtpEmailHtml(issued.code, "account_delete");
+    const mailRes = await sendEmailViaZoho({
+      to: authEmail,
+      subject: mailContent.subject,
+      html: mailContent.html,
+      text: mailContent.text,
+      priority: "otp",
+    });
+
+    if (!mailRes.success) {
+      await clearOtpCooldownAfterMailError("account_delete", authEmail);
+      return res.status(503).json({
+        success: false,
+        error: "Impossibile inviare il codice di conferma al momento. Riprova tra qualche secondo.",
+      });
+    }
+
+    return res.json({
+      success: true,
+      expiresInSec: issued.expiresInSec,
+      retryAfterSec: issued.retryAfterSec,
+      cooldownSec: issued.retryAfterSec,
+    });
+  } catch (err: any) {
+    console.error("[Account Delete OTP] Error:", err?.message || err);
+    return res.status(500).json({
+      success: false,
+      error: "Errore interno durante l'invio del codice di conferma.",
+    });
+  }
+});
 
 // Endpoint to test SMTP configuration in real-time (platform admin only via env var)
 app.post("/api/smtp/test", requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -1521,6 +2267,12 @@ app.post("/api/auth/send-welcome-email", requireAuth, async (req: AuthenticatedR
             </ul>
           </div>
           
+          <div style="background-color: #eef2ff; border: 1px solid #c7d2fe; padding: 16px 20px; border-radius: 12px; margin: 20px 0;">
+            <p style="margin: 0 0 6px 0; font-weight: 700; color: #1a3a8f; font-size: 13.5px;">📱 Il tuo indirizzo email di accesso (anche su App Mobile)</p>
+            <p style="margin: 0 0 8px 0; font-size: 14px; font-weight: 700; color: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;">${escapeHtmlStr(authEmail)}</p>
+            <p style="margin: 0; font-size: 12.5px; color: #334155; line-height: 1.5;">Sull'app mobile puoi accedere in un attimo con questa email scegliendo <strong>Codice via Email (6 cifre, senza password)</strong> oppure impostando una password dalle <strong>Impostazioni Account</strong> sul web.</p>
+          </div>
+
           <p>Il tuo account cloud si sincronizza automaticamente tra web e smartphone. Se hai domande, <strong>SforbiciaSmart AI Coach</strong> è sempre pronto a guidarti in chat gratuitamente.</p>
           
           <div style="text-align: center; margin: 32px 0;">
@@ -1539,7 +2291,7 @@ app.post("/api/auth/send-welcome-email", requireAuth, async (req: AuthenticatedR
         to: authEmail,
         subject: "Benvenuto su SforbiciaSmart! Completamento Registrazione 🎉",
         html: emailHtml,
-        text: "Benvenuto su SforbiciaSmart! La tua registrazione è completata con successo."
+        text: `Benvenuto su SforbiciaSmart! La tua email di accesso è ${authEmail}. Sull'app mobile puoi accedere subito con questa email tramite Codice via Email (6 cifre) o password.`
       });
       return res.json({ success: true, message: "Email di benvenuto inviata con successo!" });
     } catch (emailErr: any) {
@@ -2741,6 +3493,8 @@ app.post("/api/account/delete", requireAuth, async (req: AuthenticatedRequest, r
     appleAuthorizationCode,
     appleRedirectUri,
     appleClientType,
+    deleteOtpCode,
+    requireOtpVerification,
   } = req.body || {};
 
   if (!userId) {
@@ -2765,6 +3519,22 @@ app.post("/api/account/delete", requireAuth, async (req: AuthenticatedRequest, r
       return res.status(403).json({
         success: false,
         error: "Solo il Titolare del salone può eseguire la cancellazione definitiva dell'account aziendale.",
+      });
+    }
+  }
+
+  if (requireOtpVerification || (typeof deleteOtpCode === "string" && deleteOtpCode.trim().length > 0)) {
+    const callerEmail = stripHeaderBreaks(String(req.authUser.email || "")).toLowerCase();
+    const otpCheck = await verifyAndConsumeEmailOtp(
+      "account_delete",
+      callerEmail,
+      String(deleteOtpCode || ""),
+      req.authUser.uid
+    );
+    if ("error" in otpCheck) {
+      return res.status(otpCheck.status).json({
+        success: false,
+        error: otpCheck.error,
       });
     }
   }
@@ -4699,7 +5469,8 @@ app.post("/api/chat", requireAuth, async (req: AuthenticatedRequest, res) => {
 
   const plansSection = hideBillingDetails
     ? `LIVELLI DI SERVIZIO CLOUD (MODALITÀ APP MOBILE NATIVA — REGOLA TASSATIVA):
-- NON menzionare MAI importi in euro (€20, €40, €18, €35), link esterni, Stripe, istruzioni per andare su Safari/sito web a pagare, né "App Store" o "Google Play".
+- NON menzionare MAI importi in euro (€20, €40, €18, €35), link esterni, Stripe, "Accedi con Apple", "Accedi con Google", istruzioni per andare su Safari/sito web a pagare o registrarsi, né "App Store" o "Google Play".
+- Per l'accesso nell'app mobile, ricorda che si accede con Email e Password oppure con il Codice via Email (6 cifre) riservato agli account già registrati.
 - Puoi descrivere in modo neutro le funzionalità incluse nei piani Gratis, Pro ed Elite AI (es. Agenda, Prenotazioni Online 24/7, Cronologia Schede Tecniche, Account Receptionist e Operatore, Prenotazione Vocale AI, Lista d'Attesa WhatsApp, Automazioni Email, Analista del Salone, AI Consulenza Look).
 - Se l'utente chiede come attivare o cambiare piano, rispondi in modo neutro: "Il piano del tuo account è sincronizzato automaticamente in cloud dal tuo account aziendale SforbiciaSmart."`
     : `PIANI E PREZZI UFFICIALI (gestiti via Stripe sul sito Web in Profilo → Abbonamento & Piani; sincronizzati automaticamente nell'app mobile):

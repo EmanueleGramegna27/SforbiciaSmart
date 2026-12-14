@@ -2597,9 +2597,11 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                         <li>
                           <strong>Log tecnici di sicurezza e prevenzione abusi</strong> (rate-limiting, verifica token, tracciamento errori): trattati per <strong>legittimo interesse</strong> alla sicurezza della piattaforma (Art. 6, par. 1, lett. f GDPR).
                         </li>
-                        <li>
-                          <strong>Cookie pubblicitari sul solo Piano Gratis Web</strong>: attivati esclusivamente previo <strong>consenso esplicito dell&apos;utente</strong> (Art. 6, par. 1, lett. a GDPR), sempre revocabile dal pannello preferenze cookie.
-                        </li>
+                        {!isNativeApp && (
+                          <li>
+                            <strong>Cookie pubblicitari sul solo Piano Gratis Web</strong>: attivati esclusivamente previo <strong>consenso esplicito dell&apos;utente</strong> (Art. 6, par. 1, lett. a GDPR), sempre revocabile dal pannello preferenze cookie.
+                          </li>
+                        )}
                       </ul>
                     </div>
 
@@ -2624,7 +2626,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                         {!isNativeApp && (
                           <li><strong>Stripe</strong> (gestione sicura pagamenti e abbonamenti);</li>
                         )}
-                        <li><strong>Zoho Mail (EU)</strong> (invio email di servizio, verifica account, promemoria 24h, compleanni e inviti recensioni);</li>
+                        <li><strong>Zoho Mail (EU)</strong> (invio email di servizio, verifica account, codici monouso di accesso e conferma OTP a 6 cifre, promemoria 24h, compleanni e inviti recensioni);</li>
                         <li><strong>Google Gemini AI</strong> (elaborazioni AI richieste dall&apos;utente: AI Coach, Prenotazione Vocale, Up-selling e Look Studio);</li>
                         {!isNativeApp && (
                           <li><strong>Google AdSense / AdMob</strong> (esclusivamente sul Piano Gratis e previo consenso pubblicitario ove richiesto).</li>
@@ -2641,6 +2643,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                       </h2>
                       <ul className="list-disc list-inside space-y-1.5">
                         <li><strong>Dati account e archivi del salone:</strong> conservati per l&apos;intera durata del rapporto fino a richiesta di cancellazione dell&apos;account.</li>
+                        <li><strong>Codici monouso di accesso e conferma (OTP 6 cifre):</strong> validità massima di 10 minuti, conservati esclusivamente in forma di hash crittografico salato e cancellati immediatamente dopo l&apos;utilizzo o alla scadenza.</li>
                         <li><strong>Richieste di prenotazione online non confermate:</strong> blocco temporaneo di 15 minuti con scadenza automatica; i token di verifica e disdetta sono conservati esclusivamente sotto forma di hash crittografico monouso.</li>
                         <li><strong>Contenuti multimediali AI (foto Look Studio / audio prenotazione vocale):</strong> elaborazione effimera in tempo reale senza salvataggio permanente server-side.</li>
                         <li><strong>Log di sicurezza e rate-limit:</strong> conservati in memoria o per il tempo strettamente necessario alla protezione da abusi.</li>
@@ -2806,7 +2809,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                             )}
                             <tr>
                               <td className="p-3 font-semibold text-[#1a2035]">Zoho Mail (EU)</td>
-                              <td className="p-3">Invio email transazionali, promemoria 24h, compleanni e recensioni</td>
+                              <td className="p-3">Invio email transazionali, codici monouso OTP, promemoria 24h, compleanni e recensioni</td>
                               <td className="p-3">Infrastruttura UE / GDPR DPA</td>
                             </tr>
                             <tr>
@@ -2859,18 +2862,26 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                         </p>
                       </div>
                     )}
-                    <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
-                      <p className="text-xs sm:text-sm text-slate-600">
-                        Puoi rivedere o revocare in qualsiasi momento le tue preferenze sui cookie non essenziali.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={openCookiePreferences}
-                        className="px-4 py-2.5 rounded-xl bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] border border-[#1a3a8f]/20 text-xs font-bold transition-colors cursor-pointer"
-                      >
-                        Gestisci preferenze cookie
-                      </button>
-                    </div>
+                    {!isNativeApp ? (
+                      <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs sm:text-sm text-slate-600">
+                          Puoi rivedere o revocare in qualsiasi momento le tue preferenze sui cookie non essenziali.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={openCookiePreferences}
+                          className="px-4 py-2.5 rounded-xl bg-[#eef2ff] hover:bg-[#e0e7ff] text-[#1a3a8f] border border-[#1a3a8f]/20 text-xs font-bold transition-colors cursor-pointer"
+                        >
+                          Gestisci preferenze cookie
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="pt-2 border-t border-slate-100">
+                        <p className="text-xs sm:text-sm text-slate-600">
+                          L&apos;app mobile utilizza esclusivamente archiviazione tecnica essenziale per la sessione di accesso e non impiega cookie pubblicitari o di tracciamento.
+                        </p>
+                      </div>
+                    )}
                   </>
                 )}
 
@@ -2947,6 +2958,9 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                       </p>
                       <p>
                         Il supporto operativo di primo livello è fornito h24/7 dall&apos;assistente automatico integrato <strong>SforbiciaSmart AI Coach</strong> e dalle guide pubbliche. <strong>Non sono previsti assistenza telefonica, canali WhatsApp, live chat con operatore umano, servizi di reperibilità né SLA di risposta o intervento in tempo reale.</strong> Eventuali comunicazioni amministrative o tecniche inviate a <strong>{LEGAL_CONFIG.contactEmail}</strong> vengono gestite esclusivamente in modalità asincrona, con tempi indicativi di riscontro di 3–5 giorni lavorativi (esclusi festivi, periodi di sospensione o manutenzioni programmate).
+                      </p>
+                      <p>
+                        Le credenziali di accesso (password e codici monouso OTP a 6 cifre inviati via email) sono strettamente personali: l&apos;utente è tenuto a custodirle con cura e a non condividerle con soggetti non autorizzati.
                       </p>
                     </div>
                   </>
@@ -3111,15 +3125,17 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                     Cookie Policy
                   </a>
                 </li>
-                <li>
-                  <button
-                    type="button"
-                    onClick={openCookiePreferences}
-                    className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left inline-block"
-                  >
-                    Gestisci preferenze cookie
-                  </button>
-                </li>
+                {!isNativeApp && (
+                  <li>
+                    <button
+                      type="button"
+                      onClick={openCookiePreferences}
+                      className="hover:text-[#1a3a8f] hover:underline cursor-pointer text-left inline-block"
+                    >
+                      Gestisci preferenze cookie
+                    </button>
+                  </li>
+                )}
                 <li>
                   <a
                     href="/termini"

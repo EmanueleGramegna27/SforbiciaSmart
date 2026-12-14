@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { 
   auth, 
   db 
@@ -6,6 +6,7 @@ import {
 import { 
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
+  signInWithCustomToken,
   updateProfile,
   sendPasswordResetEmail,
   signOut
@@ -30,11 +31,13 @@ import {
   ArrowLeft, 
   X, 
   Printer,
-  Download
+  Download,
+  KeyRound,
+  RefreshCw
 } from "lucide-react";
 import { z } from "zod";
 import { COUNTRY_PREFIXES } from "../lib/validation";
-import { authFetch } from "../lib/api";
+import { authFetch, resolveApiUrl } from "../lib/api";
 import { exportPdfFile } from "../lib/fileExport";
 import {
   signInWithAppleAccount,
@@ -45,6 +48,46 @@ import {
 import { isValidMobilePhone } from "./auth/SubscriptionGuard";
 import { LEGAL_CONFIG } from "../lib/legalConfig";
 import { detectIsMobileApp } from "../lib/platform";
+
+const COMMON_EMAIL_TYPO_DOMAINS: Record<string, string> = {
+  "gmial.com": "gmail.com",
+  "gmal.com": "gmail.com",
+  "gamil.com": "gmail.com",
+  "gnail.com": "gmail.com",
+  "gmail.co": "gmail.com",
+  "gmail.con": "gmail.com",
+  "gmail.cm": "gmail.com",
+  "gmail.it": "gmail.com",
+  "hotmial.com": "hotmail.com",
+  "hotmail.co": "hotmail.com",
+  "hotmail.con": "hotmail.com",
+  "outlok.com": "outlook.com",
+  "outlook.co": "outlook.com",
+  "icloud.co": "icloud.com",
+  "icloud.con": "icloud.com",
+  "libero.i": "libero.it",
+  "libero.co": "libero.it",
+  "libero.com": "libero.it",
+  "yaho.com": "yahoo.com",
+  "yahoo.co": "yahoo.com",
+  "virgilo.it": "virgilio.it",
+  "virgilio.i": "virgilio.it",
+  "tiscal.it": "tiscali.it",
+  "tiscali.i": "tiscali.it",
+  "alice.i": "alice.it",
+  "tim.i": "tim.it",
+};
+
+function suggestEmailCorrection(rawEmail: string): string | null {
+  const cleaned = rawEmail.trim().toLowerCase();
+  const atIndex = cleaned.lastIndexOf("@");
+  if (atIndex <= 0 || atIndex === cleaned.length - 1) return null;
+  const localPart = cleaned.slice(0, atIndex);
+  const domainPart = cleaned.slice(atIndex + 1);
+  const correctedDomain = COMMON_EMAIL_TYPO_DOMAINS[domainPart];
+  if (!correctedDomain) return null;
+  return `${localPart}@${correctedDomain}`;
+}
 
 // Zod validation schemas
 const loginSchema = z.object({
@@ -90,6 +133,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
   });
 
   const [isRegister, setIsRegister] = useState(!isNativeApp && initialMode === "register");
+  const [authMethod, setAuthMethod] = useState<"password" | "otp">("password");
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
   const [phonePrefix, setPhonePrefix] = useState("+39");
@@ -97,6 +141,17 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [acceptedLegal, setAcceptedLegal] = useState(false);
+
+  // Email OTP (6-digit passwordless login for pre-existing accounts)
+  const [otpStep, setOtpStep] = useState<"email" | "code">("email");
+  const [otpCode, setOtpCode] = useState("");
+  const [otpHoneypot, setOtpHoneypot] = useState("");
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpInfoMessage, setOtpInfoMessage] = useState("");
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpVerifying, setOtpVerifying] = useState(false);
+  const otpVerifyingRef = useRef(false);
+  const otpInputRef = useRef<HTMLInputElement | null>(null);
   
   const [loading, setLoading] = useState(false);
   const [errorCode, setErrorCode] = useState("");
@@ -109,6 +164,178 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
   const [forgotLoading, setForgotLoading] = useState(false);
   const [forgotSuccess, setForgotSuccess] = useState("");
   const [forgotError, setForgotError] = useState("");
+
+  const emailSuggestion = suggestEmailCorrection(email);
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setOtpCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpCooldown]);
+
+  useEffect(() => {
+    if (authMethod === "otp" && otpStep === "code") {
+      window.setTimeout(() => {
+        otpInputRef.current?.focus();
+      }, 120);
+    }
+  }, [authMethod, otpStep]);
+
+  const switchToOtpMode = (prefillEmail?: string) => {
+    setIsRegister(false);
+    setAuthMethod("otp");
+    setOtpStep("email");
+    setOtpCode("");
+    setOtpInfoMessage("");
+    setErrorCode("");
+    setErrorMessage("");
+    setValidationErrors({});
+    if (typeof prefillEmail === "string") {
+      setEmail(prefillEmail.trim().toLowerCase());
+    }
+  };
+
+  const requestEmailOtp = async (emailOverride?: string) => {
+    const cleanEmail = (emailOverride ?? email).trim().toLowerCase();
+    setErrorCode("");
+    setErrorMessage("");
+    setValidationErrors({});
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setValidationErrors({ email: "Inserisci un indirizzo email valido." });
+      setErrorMessage("Inserisci l'indirizzo email del tuo account per ricevere il codice.");
+      return;
+    }
+
+    setEmail(cleanEmail);
+    setOtpSending(true);
+    try {
+      const response = await fetch(resolveApiUrl("/api/auth/email-otp/request"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: cleanEmail,
+          website: otpHoneypot,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        if (typeof data?.retryAfterSec === "number" && data.retryAfterSec > 0) {
+          setOtpCooldown(data.retryAfterSec);
+        }
+        if (data?.code === "auth/account-not-registered" || data?.code === "ACCOUNT_NOT_FOUND") {
+          setErrorCode("auth/account-not-registered");
+          setErrorMessage(
+            isNativeApp
+              ? "Nessun account registrato trovato per questa email. Verifica di aver scritto l'indirizzo esatto del tuo account."
+              : 'Nessun account registrato trovato per questa email. Verifica l\'indirizzo oppure clicca su "Crea un account gestore" qui sotto.'
+          );
+          return;
+        }
+        setErrorCode(data?.code || `otp/http-${response.status}`);
+        setErrorMessage(
+          data?.error || "Impossibile inviare il codice in questo momento. Riprova tra qualche secondo."
+        );
+        return;
+      }
+
+      setAuthMethod("otp");
+      setOtpStep("code");
+      setOtpCode("");
+      const nextCooldown =
+        typeof data?.cooldownSec === "number"
+          ? data.cooldownSec
+          : typeof data?.retryAfterSec === "number"
+          ? data.retryAfterSec
+          : 60;
+      setOtpCooldown(nextCooldown);
+      setOtpInfoMessage(
+        `Abbiamo inviato un codice a 6 cifre a ${cleanEmail}. È valido per 10 minuti (controlla anche Spam o Promozioni).`
+      );
+    } catch (err: any) {
+      console.error("Email OTP request error:", err);
+      setErrorCode("auth/network-request-failed");
+      setErrorMessage("Connessione internet assente o instabile. Controlla la rete e riprova.");
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const verifyEmailOtp = async (codeOverride?: string) => {
+    if (otpVerifyingRef.current) return;
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanCode = (codeOverride ?? otpCode).replace(/\D/g, "").slice(0, 6);
+
+    if (!cleanEmail) {
+      setOtpStep("email");
+      setErrorMessage("Inserisci nuovamente il tuo indirizzo email.");
+      return;
+    }
+    if (cleanCode.length !== 6) {
+      setErrorCode("otp/invalid-length");
+      setErrorMessage("Inserisci tutte le 6 cifre del codice ricevuto via email.");
+      return;
+    }
+
+    otpVerifyingRef.current = true;
+    setOtpVerifying(true);
+    setErrorCode("");
+    setErrorMessage("");
+
+    try {
+      const response = await fetch(resolveApiUrl("/api/auth/email-otp/verify"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: cleanEmail,
+          code: cleanCode,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok || !data?.customToken) {
+        setErrorCode(data?.code || `otp/http-${response.status}`);
+        setErrorMessage(data?.error || "Codice non valido o scaduto. Riprova o richiedi un nuovo codice.");
+        if (data?.code === "OTP_LOCKED" || data?.code === "OTP_EXPIRED") {
+          setOtpCode("");
+        }
+        return;
+      }
+
+      try {
+        localStorage.setItem("sm_has_session", "1");
+      } catch {
+        // Ignore storage errors
+      }
+      await signInWithCustomToken(auth, data.customToken);
+    } catch (err: any) {
+      console.error("Email OTP verify error:", err);
+      setErrorCode(err?.code || "otp/verify-error");
+      setErrorMessage(
+        err?.code === "auth/network-request-failed"
+          ? "Connessione internet assente o instabile. Controlla la rete e riprova."
+          : "Errore durante la verifica del codice. Riprova tra qualche istante."
+      );
+    } finally {
+      otpVerifyingRef.current = false;
+      setOtpVerifying(false);
+    }
+  };
+
+  const handleOtpCodeInputChange = (rawValue: string) => {
+    const digitsOnly = rawValue.replace(/\D/g, "").slice(0, 6);
+    setOtpCode(digitsOnly);
+    if (errorMessage) {
+      setErrorCode("");
+      setErrorMessage("");
+    }
+    if (digitsOnly.length === 6) {
+      void verifyEmailOtp(digitsOnly);
+    }
+  };
 
   const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -802,12 +1029,31 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
         {errorMessage && (
           <div className="mb-5 p-4 rounded-xl bg-red-50 border border-red-100 text-red-700 text-xs font-semibold flex items-start gap-2.5 animate-fadeIn">
             <AlertCircle className="w-4 h-4 shrink-0 text-red-500 mt-0.5" />
-            <div>
+            <div className="flex-1 min-w-0">
               <p className="font-bold">Attenzione</p>
-              <p className="font-medium mt-0.5 text-red-600/90">{errorMessage}</p>
-              <span className="text-[9px] font-mono opacity-50 block mt-1 uppercase text-gray-500">
-                CODICE: {errorCode}
-              </span>
+              <p className="font-medium mt-0.5 text-red-600/90 leading-relaxed">{errorMessage}</p>
+              {(!isRegister || isNativeApp) &&
+                authMethod === "password" &&
+                (errorCode === "auth/invalid-credential" ||
+                  errorCode === "auth/wrong-password" ||
+                  errorCode === "auth/user-not-found") && (
+                  <button
+                    type="button"
+                    disabled={otpSending}
+                    onClick={() => {
+                      const clean = email.trim().toLowerCase();
+                      if (clean && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+                        void requestEmailOtp(clean);
+                      } else {
+                        switchToOtpMode(clean);
+                      }
+                    }}
+                    className="mt-2.5 inline-flex items-center gap-1.5 bg-white hover:bg-[#eef2ff] text-[#1a3a8f] border border-[#1a3a8f]/20 px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer shadow-2xs"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                    Non hai la password? Ricevi il codice via email
+                  </button>
+                )}
             </div>
           </div>
         )}
@@ -820,7 +1066,7 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               <span>Accesso temporaneamente non disponibile</span>
             </div>
             <p className="text-gray-700 font-medium leading-relaxed">
-              Il metodo di accesso selezionato non è al momento attivo. Riprova più tardi o scrivi al supporto di SforbiciaSmart.
+              Il metodo di accesso selezionato non è al momento attivo. Riprova più tardi o usa il Codice via Email.
             </p>
           </div>
         )}
@@ -840,80 +1086,320 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
             <div className="bg-white/80 border border-amber-200/50 rounded-xl p-3 text-[11px] leading-relaxed">
               <span className="font-extrabold text-[#b45309] block mb-1">💡 Soluzione Alternativa Istantanea:</span>
               <p className="text-gray-600 font-semibold leading-normal">
-                Puoi accedere subito usando <strong className="text-black font-extrabold">"Accedi con Apple"</strong> o <strong className="text-[#1a3a8f] font-extrabold">"Accedi con Google"</strong> qui sotto, oppure reimpostando la password.
+                {isNativeApp ? (
+                  <>
+                    Puoi accedere subito usando il{" "}
+                    <button
+                      type="button"
+                      onClick={() => switchToOtpMode(email)}
+                      className="text-[#1a3a8f] font-extrabold underline cursor-pointer"
+                    >
+                      Codice via Email (6 cifre)
+                    </button>{" "}
+                    oppure reimpostando la password.
+                  </>
+                ) : (
+                  <>
+                    Puoi accedere subito usando <strong className="text-black font-extrabold">"Accedi con Apple"</strong>,{" "}
+                    <strong className="text-[#1a3a8f] font-extrabold">"Accedi con Google"</strong>, il{" "}
+                    <button
+                      type="button"
+                      onClick={() => switchToOtpMode(email)}
+                      className="text-[#1a3a8f] font-extrabold underline cursor-pointer"
+                    >
+                      Codice via Email
+                    </button>{" "}
+                    oppure reimpostando la password.
+                  </>
+                )}
               </p>
             </div>
           </div>
         )}
 
-        {/* Social Sign-In Buttons: Apple + Google with equal visual prominence (Apple HIG & Guideline 4.8 compliant) */}
-        <div className="space-y-2.5">
-          <button
-            type="button"
-            onClick={handleAppleSignIn}
-            disabled={loading}
-            className="w-full flex items-center justify-center gap-2.5 border-2 border-black bg-black hover:bg-neutral-900 active:scale-[0.98] text-white font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md transition-all cursor-pointer outline-none disabled:opacity-60"
-          >
-            <svg className="w-4 h-4 shrink-0 fill-current" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M17.05 20.28c-.98.95-2.05.8-3.08.35-1.09-.46-2.09-.48-3.24 0-1.44.62-2.2.44-3.06-.35C2.79 15.25 3.51 7.59 9.05 7.31c1.35.07 2.29.74 3.08.8 1.18-.24 2.31-.93 3.57-.84 1.51.12 2.65.72 3.4 1.8-3.12 1.87-2.38 5.98.48 7.13-.57 1.5-1.31 2.99-2.54 4.09l.01-.01zM12.03 7.25c-.15-2.23 1.66-4.07 3.74-4.25.29 2.58-2.34 4.5-3.74 4.25z" />
-            </svg>
-            Accedi con Apple
-          </button>
-
-          <button
-            type="button"
-            onClick={handleGoogleSignIn}
-            disabled={loading}
-            className="w-full flex items-center justify-center gap-2.5 border-2 border-[#1a3a8f]/10 bg-white hover:bg-[#eef2ff]/30 active:scale-[0.98] text-[#1a2035] font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md hover:border-[#1a3a8f]/30 transition-all cursor-pointer outline-none disabled:opacity-60"
-          >
-            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
-              <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
-              <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" fill="#FBBC05"/>
-              <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.53 12-4.53z" fill="#EA4335"/>
-            </svg>
-            Accedi con Google
-          </button>
-          {!isNativeApp && isRegister && (
-            <p className="text-[10px] text-gray-400 text-center leading-relaxed px-1 pt-0.5">
-              Registrandoti con Apple o Google confermi di accettare i{" "}
+        {/* Social Sign-In Buttons: Web ONLY (Apple Guideline 3.1.1 prohibits social sign-up/registration paths inside native iOS B2B app) */}
+        {!isNativeApp && (
+          <>
+            <div className="space-y-2.5">
               <button
                 type="button"
-                onClick={() => openLegalPage("/termini")}
-                className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+                onClick={handleAppleSignIn}
+                disabled={loading || otpSending || otpVerifying}
+                className="w-full flex items-center justify-center gap-2.5 border-2 border-black bg-black hover:bg-neutral-900 active:scale-[0.98] text-white font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md transition-all cursor-pointer outline-none disabled:opacity-60"
               >
-                Termini
+                <svg className="w-4 h-4 shrink-0 fill-current" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M17.05 20.28c-.98.95-2.05.8-3.08.35-1.09-.46-2.09-.48-3.24 0-1.44.62-2.2.44-3.06-.35C2.79 15.25 3.51 7.59 9.05 7.31c1.35.07 2.29.74 3.08.8 1.18-.24 2.31-.93 3.57-.84 1.51.12 2.65.72 3.4 1.8-3.12 1.87-2.38 5.98.48 7.13-.57 1.5-1.31 2.99-2.54 4.09l.01-.01zM12.03 7.25c-.15-2.23 1.66-4.07 3.74-4.25.29 2.58-2.34 4.5-3.74 4.25z" />
+                </svg>
+                Accedi con Apple
               </button>
-              , il{" "}
+
               <button
                 type="button"
-                onClick={() => openLegalPage("/dpa")}
-                className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+                onClick={handleGoogleSignIn}
+                disabled={loading || otpSending || otpVerifying}
+                className="w-full flex items-center justify-center gap-2.5 border-2 border-[#1a3a8f]/10 bg-white hover:bg-[#eef2ff]/30 active:scale-[0.98] text-[#1a2035] font-bold text-xs rounded-xl py-2.5 shadow-xs hover:shadow-md hover:border-[#1a3a8f]/30 transition-all cursor-pointer outline-none disabled:opacity-60"
               >
-                DPA
-              </button>{" "}
-              e la{" "}
-              <button
-                type="button"
-                onClick={() => openLegalPage("/privacy")}
-                className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
-              >
-                Privacy Policy
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
+                  <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
+                  <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" fill="#FBBC05"/>
+                  <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.53 12-4.53z" fill="#EA4335"/>
+                </svg>
+                Accedi con Google
               </button>
-              .
-            </p>
-          )}
-        </div>
+              {isRegister && (
+                <p className="text-[10px] text-gray-400 text-center leading-relaxed px-1 pt-0.5">
+                  Registrandoti con Apple o Google confermi di accettare i{" "}
+                  <button
+                    type="button"
+                    onClick={() => openLegalPage("/termini")}
+                    className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+                  >
+                    Termini
+                  </button>
+                  , il{" "}
+                  <button
+                    type="button"
+                    onClick={() => openLegalPage("/dpa")}
+                    className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+                  >
+                    DPA
+                  </button>{" "}
+                  e la{" "}
+                  <button
+                    type="button"
+                    onClick={() => openLegalPage("/privacy")}
+                    className="text-[#1a3a8f] font-semibold hover:underline cursor-pointer"
+                  >
+                    Privacy Policy
+                  </button>
+                  .
+                </p>
+              )}
+            </div>
 
-        {/* Divider */}
-        <div className="relative my-4 flex items-center justify-center">
-          <div className="absolute inset-x-0 h-[1px] bg-gray-100" />
-          <span className="relative bg-white px-3 text-[9px] font-bold text-gray-400 uppercase tracking-widest">
-            Oppure credenziali email
-          </span>
-        </div>
+            {/* Divider */}
+            <div className="relative my-4 flex items-center justify-center">
+              <div className="absolute inset-x-0 h-[1px] bg-gray-100" />
+              <span className="relative bg-white px-3 text-[9px] font-bold text-gray-400 uppercase tracking-widest">
+                Oppure credenziali email
+              </span>
+            </div>
+          </>
+        )}
 
-        {/* Email/Password Auth Form */}
+        {/* Login Method Switcher (Email+Password vs 6-Digit Email Code) */}
+        {(!isRegister || isNativeApp) && (
+          <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mb-4" role="tablist" aria-label="Metodo di accesso">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMethod === "password"}
+              onClick={() => {
+                setAuthMethod("password");
+                setErrorCode("");
+                setErrorMessage("");
+                setValidationErrors({});
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                authMethod === "password"
+                  ? "bg-white text-[#1a3a8f] shadow-xs"
+                  : "text-slate-500 hover:text-slate-700"
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0" />
+              Email e Password
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMethod === "otp"}
+              onClick={() => {
+                setAuthMethod("otp");
+                setErrorCode("");
+                setErrorMessage("");
+                setValidationErrors({});
+              }}
+              className={`flex items-center justify-center gap-1.5 py-2 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                authMethod === "otp"
+                  ? "bg-white text-[#1a3a8f] shadow-xs"
+                  : "text-slate-500 hover:text-slate-700"
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              Codice via Email
+            </button>
+          </div>
+        )}
+
+        {/* Passwordless 6-Digit Email OTP Login Form */}
+        {(!isRegister || isNativeApp) && authMethod === "otp" ? (
+          <div className="space-y-3.5 animate-fadeIn">
+            {otpStep === "email" ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void requestEmailOtp();
+                }}
+                className="space-y-3"
+              >
+                <p className="text-[11px] text-slate-500 leading-relaxed bg-slate-50 border border-slate-100 rounded-xl px-3.5 py-2.5">
+                  Inserisci l&apos;email del tuo account: riceverai un <strong className="text-slate-700">codice monouso a 6 cifre</strong> per accedere subito senza password.
+                </p>
+
+                {/* Anti-bot hidden honeypot */}
+                <input
+                  type="text"
+                  name="website"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  aria-hidden="true"
+                  value={otpHoneypot}
+                  onChange={(e) => setOtpHoneypot(e.target.value)}
+                  className="hidden"
+                />
+
+                <div>
+                  <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500 mb-1">
+                    Indirizzo Email
+                  </label>
+                  <div className="relative">
+                    <span className="absolute inset-y-0 left-0 pl-3.5 flex items-center text-gray-400">
+                      <Mail className="w-3.5 h-3.5" />
+                    </span>
+                    <input
+                      type="email"
+                      required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoComplete="email"
+                      placeholder={isNativeApp ? "nome@email.it" : "nome@salone.it"}
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value.replace(/\s+/g, ""))}
+                      className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
+                        validationErrors.email ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
+                      }`}
+                    />
+                  </div>
+                  {emailSuggestion && (
+                    <button
+                      type="button"
+                      onClick={() => setEmail(emailSuggestion)}
+                      className="mt-1.5 text-[11px] font-semibold text-[#1a3a8f] bg-[#eef2ff] hover:bg-blue-100 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+                    >
+                      Intendevi <span className="underline font-bold">{emailSuggestion}</span>? Tocca per correggere
+                    </button>
+                  )}
+                  {validationErrors.email && (
+                    <span className="text-[10px] text-red-500 font-bold mt-1 block">{validationErrors.email}</span>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={otpSending || otpCooldown > 0}
+                  className="w-full bg-[#1a3a8f] hover:bg-[#152f73] active:scale-[0.98] disabled:opacity-60 text-white rounded-xl py-2.5 text-xs font-semibold shadow-md shadow-blue-900/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  {otpSending ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Invio codice in corso...
+                    </>
+                  ) : otpCooldown > 0 ? (
+                    <>Attendi {otpCooldown}s per riprovare</>
+                  ) : (
+                    <>
+                      Invia codice a 6 cifre
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              </form>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void verifyEmailOtp();
+                }}
+                className="space-y-3.5"
+              >
+                {otpInfoMessage && (
+                  <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-100 text-emerald-800 text-[11px] font-medium flex items-start gap-2.5 leading-relaxed">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>{otpInfoMessage}</span>
+                  </div>
+                )}
+
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                      Codice a 6 cifre
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOtpStep("email");
+                        setOtpCode("");
+                        setOtpInfoMessage("");
+                        setErrorCode("");
+                        setErrorMessage("");
+                      }}
+                      className="text-[11px] font-semibold text-[#1a3a8f] hover:underline cursor-pointer"
+                    >
+                      Cambia email
+                    </button>
+                  </div>
+                  <input
+                    ref={otpInputRef}
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="000000"
+                    value={otpCode}
+                    onChange={(e) => handleOtpCodeInputChange(e.target.value)}
+                    disabled={otpVerifying}
+                    className="w-full bg-gray-50 border border-gray-200 focus:border-[#1a3a8f] rounded-xl px-4 py-3 text-center font-mono text-2xl font-bold tracking-[0.45em] text-[#1a2035] outline-none transition-all disabled:opacity-60"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={otpVerifying || otpCode.length !== 6}
+                  className="w-full bg-[#1a3a8f] hover:bg-[#152f73] active:scale-[0.98] disabled:opacity-60 text-white rounded-xl py-2.5 text-xs font-semibold shadow-md shadow-blue-900/20 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  {otpVerifying ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Verifica in corso...
+                    </>
+                  ) : (
+                    <>
+                      Verifica e Accedi
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+
+                <div className="flex items-center justify-between pt-1 text-[11px]">
+                  <span className="text-slate-400 font-medium">Non hai ricevuto l&apos;email?</span>
+                  <button
+                    type="button"
+                    disabled={otpSending || otpCooldown > 0}
+                    onClick={() => void requestEmailOtp()}
+                    className="inline-flex items-center gap-1 font-bold text-[#1a3a8f] hover:underline disabled:text-slate-400 disabled:no-underline cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${otpSending ? "animate-spin" : ""}`} />
+                    {otpCooldown > 0 ? `Invia nuovo codice (${otpCooldown}s)` : "Invia nuovo codice"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        ) : (
+        /* Email/Password Auth Form */
         <form onSubmit={handleSubmit} className="space-y-3">
           {!isNativeApp && isRegister && (
             <>
@@ -1019,14 +1505,27 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               <input
                 type="email"
                 required
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete="email"
                 placeholder={isNativeApp ? "nome@email.it" : "nome@salone.it"}
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => setEmail(e.target.value.replace(/\s+/g, ""))}
                 className={`w-full bg-gray-50 border rounded-xl pl-10 pr-3.5 py-2.5 text-base sm:text-xs text-[#1a2035] font-medium outline-none transition-all ${
                   validationErrors.email ? "border-red-300 focus:border-red-500" : "border-gray-200 focus:border-[#1a3a8f]"
                 }`}
               />
             </div>
+            {emailSuggestion && (
+              <button
+                type="button"
+                onClick={() => setEmail(emailSuggestion)}
+                className="mt-1.5 text-[11px] font-semibold text-[#1a3a8f] bg-[#eef2ff] hover:bg-blue-100 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+              >
+                Intendevi <span className="underline font-bold">{emailSuggestion}</span>? Tocca per correggere
+              </button>
+            )}
             {validationErrors.email && (
               <span className="text-[10px] text-red-500 font-bold mt-1 block">{validationErrors.email}</span>
             )}
@@ -1153,7 +1652,19 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               </>
             )}
           </button>
+
+          {(!isRegister || isNativeApp) && (
+            <button
+              type="button"
+              onClick={() => switchToOtpMode(email)}
+              className="w-full bg-slate-50 hover:bg-[#eef2ff] border border-slate-200 hover:border-[#1a3a8f]/30 text-[#1a2035] hover:text-[#1a3a8f] rounded-xl py-2.5 text-xs font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#1a3a8f]" />
+              Entra senza password (Codice via Email)
+            </button>
+          )}
         </form>
+        )}
 
         {/* Toggle Mode (Web Only — Apple Guideline 3.1.1 prohibits business account registration inside the native app) */}
         <div className="mt-5 pt-4 border-t border-gray-100 flex flex-col items-center gap-1">
@@ -1165,7 +1676,11 @@ export default function LoginScreen({ initialMode = "login", onBackToLanding }: 
               <button
                 type="button"
                 onClick={() => {
-                  setIsRegister(!isRegister);
+                  const nextRegister = !isRegister;
+                  setIsRegister(nextRegister);
+                  if (nextRegister) {
+                    setAuthMethod("password");
+                  }
                   setErrorCode("");
                   setErrorMessage("");
                   setValidationErrors({});

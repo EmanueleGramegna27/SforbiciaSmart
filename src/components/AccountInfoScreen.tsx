@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { useBusiness } from "../context/BusinessContext";
 import { doc, setDoc, getDoc, onSnapshot, collection, query, where, DocumentData, getDocs, writeBatch, deleteDoc } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
-import { updatePassword, reauthenticateWithCredential, EmailAuthProvider, signOut, deleteUser } from "firebase/auth";
+import { updatePassword, reauthenticateWithCredential, linkWithCredential, EmailAuthProvider, signOut, deleteUser } from "firebase/auth";
 import { 
   FileText, 
   Building, 
@@ -26,7 +26,8 @@ import {
   Trash2,
   BellRing,
   RefreshCw,
-  ShieldCheck
+  ShieldCheck,
+  KeyRound
 } from "lucide-react";
 import EmailRemindersPanel from "./EmailRemindersPanel";
 import { BusinessSettings } from "../types";
@@ -78,10 +79,64 @@ export default function AccountInfoScreen() {
     sendVerificationEmail 
   } = useBusiness();
   const { showWarning, showInfo, showSuccess, showError, confirm } = useNotification();
+  const isNativeApp = detectIsMobileApp();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [activeTab, setActiveTab] = useState<"profilo" | "fatturazione" | "automazioni" | "abbonamento">("profilo");
   const [copiedTenantId, setCopiedTenantId] = useState(false);
+  const [hasPasswordProvider, setHasPasswordProvider] = useState<boolean>(() =>
+    Boolean(auth.currentUser?.providerData.some((p) => p.providerId === "password"))
+  );
+
+  // Purpose-isolated 6-digit Email OTP state for native non-password account deletion
+  const [deleteOtpCode, setDeleteOtpCode] = useState("");
+  const [deleteOtpSent, setDeleteOtpSent] = useState(false);
+  const [deleteOtpLoading, setDeleteOtpLoading] = useState(false);
+  const [deleteOtpCooldown, setDeleteOtpCooldown] = useState(0);
+  const [deleteOtpInfo, setDeleteOtpInfo] = useState("");
+
+  useEffect(() => {
+    setHasPasswordProvider(
+      Boolean(auth.currentUser?.providerData.some((p) => p.providerId === "password"))
+    );
+  }, [user]);
+
+  useEffect(() => {
+    if (deleteOtpCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setDeleteOtpCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [deleteOtpCooldown]);
+
+  const handleRequestDeleteOtp = async () => {
+    setDeleteError("");
+    setDeleteOtpInfo("");
+    setDeleteOtpLoading(true);
+    try {
+      const resp = await authFetch("/api/account/delete-otp/request", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.success) {
+        if (typeof data?.retryAfterSec === "number" && data.retryAfterSec > 0) {
+          setDeleteOtpCooldown(data.retryAfterSec);
+        }
+        setDeleteError(data?.error || "Impossibile inviare il codice di conferma via email. Riprova tra poco.");
+        return;
+      }
+      setDeleteOtpSent(true);
+      setDeleteOtpCooldown(typeof data?.cooldownSec === "number" ? data.cooldownSec : 60);
+      setDeleteOtpInfo(
+        `Codice a 6 cifre inviato a ${auth.currentUser?.email || "la tua email"} (valido 10 minuti). Controlla anche Spam.`
+      );
+    } catch {
+      setDeleteError("Errore di connessione durante l'invio del codice di conferma. Riprova.");
+    } finally {
+      setDeleteOtpLoading(false);
+    }
+  };
   
   // Email Verification States
   const [verificationSending, setVerificationSending] = useState(false);
@@ -219,9 +274,16 @@ export default function AccountInfoScreen() {
     const isEmailUser = providers.some(p => p.providerId === "password");
     const isAppleUser = providers.some(p => p.providerId === "apple.com");
     const isGoogleUser = providers.some(p => p.providerId === "google.com");
+    const useNativeEmailOtpDelete = isNativeApp && !isEmailUser;
+    const cleanDeleteOtp = deleteOtpCode.replace(/\D/g, "").slice(0, 6);
 
     if (isEmailUser && !deletePassword) {
       setDeleteError("Inserisci la tua password attuale per autorizzare la cancellazione sicura dell'account.");
+      return;
+    }
+
+    if (useNativeEmailOtpDelete && cleanDeleteOtp.length !== 6) {
+      setDeleteError("Richiedi e inserisci il codice di conferma a 6 cifre inviato alla tua email per autorizzare l'eliminazione.");
       return;
     }
 
@@ -230,10 +292,10 @@ export default function AccountInfoScreen() {
 
     let appleAuthorizationCode: string | undefined;
     let appleRedirectUri: string | undefined;
-    let appleClientType: "ios" | "web" = detectIsMobileApp() ? "ios" : "web";
+    let appleClientType: "ios" | "web" = isNativeApp ? "ios" : "web";
 
     try {
-      // 1. Riautenticazione preventiva lato client (Email/Password, Apple o Google)
+      // 1. Riautenticazione preventiva lato client (Email/Password, oppure Email OTP su app nativa, oppure Apple/Google solo su Web)
       if (auth.currentUser && isEmailUser) {
         try {
           const credential = EmailAuthProvider.credential(auth.currentUser.email || "", deletePassword);
@@ -249,6 +311,9 @@ export default function AccountInfoScreen() {
           }
           throw new Error(userFriendlyMsg);
         }
+      } else if (useNativeEmailOtpDelete) {
+        // Su iOS/Android nativo la conferma identità avviene via OTP email purpose-isolated lato server (nessun redirect OAuth esterno)
+        console.log("[GDPR] Conferma eliminazione account nativo tramite OTP email a 6 cifre.");
       } else if (auth.currentUser && isAppleUser) {
         try {
           const appleReauth = await reauthenticateAppleForDeletion();
@@ -276,7 +341,7 @@ export default function AccountInfoScreen() {
       }
 
       // 2. Chiamata immediata al backend: registra eventuale micro-sondaggio, elimina in parallelo tutte le 16 collezioni Firestore,
-      // cancella Stripe, revoca il token Apple, rimuove Receptionist + Titolare da Auth e invia email GDPR.
+      // cancella Stripe, revoca il token Apple (su Web), rimuove Receptionist + Titolare da Auth e invia email GDPR.
       if (churnReason.trim()) {
         await authFetch("/api/feedback/churn", {
           method: "POST",
@@ -295,7 +360,13 @@ export default function AccountInfoScreen() {
           email: userEmail, 
           stripeCustomerId,
           stripeSubscriptionId,
-          ...(isAppleUser
+          ...(useNativeEmailOtpDelete
+            ? {
+                deleteOtpCode: cleanDeleteOtp,
+                requireOtpVerification: true,
+              }
+            : {}),
+          ...(!isNativeApp && isAppleUser
             ? {
                 isAppleUser: true,
                 appleAuthorizationCode,
@@ -628,7 +699,7 @@ export default function AccountInfoScreen() {
     };
   }, [user, userRole]);
 
-  // Handle password change inside the personal area
+  // Handle password creation (for social-only accounts) or password change inside the personal area
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     setPasswordChangeSuccess("");
@@ -655,6 +726,23 @@ export default function AccountInfoScreen() {
       const currentUser = auth.currentUser;
       if (!currentUser) {
         throw new Error("Nessun utente connesso.");
+      }
+
+      const currentlyHasPassword = currentUser.providerData.some((p) => p.providerId === "password");
+
+      if (!currentlyHasPassword) {
+        if (!currentUser.email) {
+          throw new Error("Indirizzo email non disponibile per collegare una password.");
+        }
+        const credential = EmailAuthProvider.credential(currentUser.email, newPassword);
+        await linkWithCredential(currentUser, credential);
+        await currentUser.reload().catch(() => {});
+        setHasPasswordProvider(true);
+        setPasswordChangeSuccess("Password impostata con successo! Ora puoi accedere anche con Email e Password.");
+        setNewPassword("");
+        setConfirmNewPassword("");
+        setCurrentPasswordForChange("");
+        return;
       }
 
       try {
@@ -695,8 +783,15 @@ export default function AccountInfoScreen() {
         case "auth/weak-password":
           setPasswordChangeError("La nuova password è troppo debole. Scegli almeno 6 caratteri.");
           break;
+        case "auth/requires-recent-login":
+          setPasswordChangeError("Per motivi di sicurezza, effettua nuovamente l'accesso prima di impostare o cambiare la password.");
+          break;
+        case "auth/provider-already-linked":
+          setHasPasswordProvider(true);
+          setPasswordChangeError("Questo account dispone già di una password. Riprova inserendo la password attuale.");
+          break;
         default:
-          setPasswordChangeError(err.message || "Si è verificato un errore durante il cambio della password.");
+          setPasswordChangeError(err.message || "Si è verificato un errore durante il salvataggio della password.");
       }
     } finally {
       setPasswordChangeLoading(false);
@@ -1596,17 +1691,23 @@ export default function AccountInfoScreen() {
 
             {/* Row 4: Security & GDPR balanced 2-column grid on PC, full-width on Smartphone & Tablet */}
             <div className={`grid grid-cols-1 gap-6 items-stretch ${userRole === "owner" ? "xl:grid-cols-2" : ""}`}>
-              {/* PASSWORD CHANGE SECTION */}
+              {/* PASSWORD CHANGE / SETUP SECTION */}
               <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs flex flex-col justify-between">
                 <div>
                   <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-6">
                     <h3 className="text-base sm:text-lg font-bold text-[#1a2035] flex items-center gap-2.5 tracking-tight">
                       <Lock className="w-5 h-5 text-[#1a3a8f] shrink-0" />
-                      <span>Sicurezza & Cambio Password</span>
+                      <span>{hasPasswordProvider ? "Sicurezza & Cambio Password" : "Imposta Password di Accesso"}</span>
                     </h3>
                   </div>
 
                   <form id="password-change-form" onSubmit={handlePasswordChange} className="space-y-4">
+                    {!hasPasswordProvider && (
+                      <div className="p-3.5 rounded-2xl bg-blue-50/70 border border-blue-100 text-[#1a3a8f] text-xs font-medium leading-relaxed">
+                        Il tuo account non ha ancora una password dedicata. Impostane una qui per accedere rapidamente anche con <strong>Email e Password</strong> (oltre al Codice via Email).
+                      </div>
+                    )}
+
                     {passwordChangeSuccess && (
                       <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-xs font-bold flex items-center gap-2 shadow-2xs animate-fadeIn">
                         <CheckCircle className="w-4 h-4 text-emerald-500 shrink-0" />
@@ -1622,29 +1723,31 @@ export default function AccountInfoScreen() {
                     )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      {/* Current Password */}
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                          Password Attuale *
-                        </label>
-                        <div className="relative">
-                          <input
-                            type="password"
-                            placeholder="Inserisci la tua password attuale"
-                            value={currentPasswordForChange}
-                            onChange={(e) => setCurrentPasswordForChange(e.target.value)}
-                            className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
-                          />
-                          <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
-                            <Lock className="w-4 h-4" />
+                      {/* Current Password (only when account already has password provider) */}
+                      {hasPasswordProvider && (
+                        <div className="sm:col-span-2">
+                          <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                            Password Attuale *
+                          </label>
+                          <div className="relative">
+                            <input
+                              type="password"
+                              placeholder="Inserisci la tua password attuale"
+                              value={currentPasswordForChange}
+                              onChange={(e) => setCurrentPasswordForChange(e.target.value)}
+                              className="w-full bg-slate-50/80 border border-slate-200/80 rounded-2xl pl-4 pr-10 py-3 text-sm outline-none focus:bg-white focus:border-[#1a3a8f] font-medium shadow-2xs transition-all"
+                            />
+                            <div className="absolute inset-y-0 right-3.5 flex items-center text-slate-400">
+                              <Lock className="w-4 h-4" />
+                            </div>
                           </div>
                         </div>
-                      </div>
+                      )}
 
                       {/* New Password */}
                       <div>
                         <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                          Nuova Password *
+                          {hasPasswordProvider ? "Nuova Password *" : "Scegli Password *"}
                         </label>
                         <div className="relative">
                           <input
@@ -1664,7 +1767,7 @@ export default function AccountInfoScreen() {
                       {/* Confirm New Password */}
                       <div>
                         <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                          Conferma Nuova Password *
+                          {hasPasswordProvider ? "Conferma Nuova Password *" : "Conferma Password *"}
                         </label>
                         <div className="relative">
                           <input
@@ -1694,12 +1797,12 @@ export default function AccountInfoScreen() {
                     {passwordChangeLoading ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        Aggiornamento in corso...
+                        Salvataggio in corso...
                       </>
                     ) : (
                       <>
                         <Lock className="w-3.5 h-3.5" />
-                        Aggiorna Password
+                        {hasPasswordProvider ? "Aggiorna Password" : "Imposta Password"}
                       </>
                     )}
                   </button>
@@ -2775,7 +2878,7 @@ export default function AccountInfoScreen() {
                 La cancellazione dell'account rimuoverà istantaneamente tutti i dati della tua sottoscrizione nel database locale/Firestore. Riceverai un'email Zoho Mail di avvenuto adempimento e diritto all'oblio.
               </p>
 
-              {auth.currentUser?.providerData.some(p => p.providerId === "password") && (
+              {hasPasswordProvider && (
                 <div className="bg-amber-50/60 border border-amber-200/80 p-4 rounded-2xl space-y-2 mt-4 text-left shadow-2xs">
                   <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-700">
                     Conferma Password per l'Eliminazione Credenziali:
@@ -2794,7 +2897,58 @@ export default function AccountInfoScreen() {
                 </div>
               )}
 
-              {!auth.currentUser?.providerData.some(p => p.providerId === "password") &&
+              {!hasPasswordProvider && isNativeApp && (
+                <div className="bg-amber-50/60 border border-amber-200/80 p-4 rounded-2xl space-y-3 mt-4 text-left shadow-2xs">
+                  <div className="flex items-center gap-2 text-slate-800">
+                    <KeyRound className="w-4 h-4 text-rose-600 shrink-0" />
+                    <p className="text-[11px] font-bold uppercase tracking-wider">
+                      Conferma Identità con Codice via Email
+                    </p>
+                  </div>
+                  <p className="text-xs text-slate-600 leading-normal">
+                    Per autorizzare in sicurezza l&apos;eliminazione definitiva, richiedi e inserisci il codice monouso a 6 cifre inviato a <strong>{auth.currentUser?.email}</strong>.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={deleteOtpLoading || deletingAccount || deleteOtpCooldown > 0}
+                    onClick={() => void handleRequestDeleteOtp()}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 bg-white hover:bg-slate-50 border border-amber-300 text-slate-800 rounded-xl px-4 py-2 text-xs font-bold transition-all cursor-pointer disabled:opacity-60"
+                  >
+                    {deleteOtpLoading ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Invio codice...
+                      </>
+                    ) : deleteOtpCooldown > 0 ? (
+                      <>Invia nuovo codice ({deleteOtpCooldown}s)</>
+                    ) : deleteOtpSent ? (
+                      <>Invia un nuovo codice via email</>
+                    ) : (
+                      <>Invia codice di conferma via email</>
+                    )}
+                  </button>
+                  {deleteOtpInfo && (
+                    <p className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/80 rounded-xl px-3 py-2">
+                      {deleteOtpInfo}
+                    </p>
+                  )}
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    placeholder="Inserisci codice a 6 cifre"
+                    value={deleteOtpCode}
+                    onChange={(e) => setDeleteOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    disabled={deletingAccount}
+                    className="w-full bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-center font-mono text-lg font-bold tracking-[0.35em] outline-none focus:border-rose-500 transition-all text-slate-900 shadow-2xs"
+                  />
+                </div>
+              )}
+
+              {!hasPasswordProvider &&
+                !isNativeApp &&
                 auth.currentUser?.providerData.some(p => p.providerId === "apple.com") && (
                 <div className="bg-slate-50 border border-slate-200/80 p-4 rounded-2xl space-y-1 mt-4 text-left shadow-2xs">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-slate-800">
@@ -2821,6 +2975,8 @@ export default function AccountInfoScreen() {
                 onClick={() => {
                   setShowDeleteConfirmModal(false);
                   setDeleteError("");
+                  setDeleteOtpCode("");
+                  setDeleteOtpInfo("");
                 }}
                 className="px-5 py-3 rounded-2xl border border-slate-200 text-slate-700 hover:bg-slate-50 active:scale-[0.98] text-xs font-bold uppercase tracking-wider transition-all cursor-pointer w-full sm:w-auto text-center disabled:opacity-50 shadow-2xs"
               >

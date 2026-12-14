@@ -599,7 +599,9 @@ export default function CustomersScreen({ setCurrentTab }: CustomersScreenProps 
           ? isNativeApp
             ? `Hai già utilizzato il report Excel mensile (${limit}/mese) per la sezione Clienti. Le esportazioni illimitate sono incluse nei profili Pro ed Elite AI.`
             : `Hai raggiunto il limite di ${limit} report Excel al mese per la sezione Clienti nel piano Gratis. Passa a Pro o Elite AI dal tuo Profilo per esportazioni illimitate!`
-          : `Il salone ha raggiunto il limite di ${limit} report Excel al mese per la sezione Clienti nel piano Gratis. Chiedi al titolare di passare al piano Pro o Elite AI.`;
+          : isNativeApp
+            ? `Il salone ha già utilizzato il report Excel mensile (${limit}/mese) per la sezione Clienti. Le esportazioni illimitate sono incluse nei profili Pro ed Elite AI.`
+            : `Il salone ha raggiunto il limite di ${limit} report Excel al mese per la sezione Clienti nel piano Gratis. Chiedi al titolare di passare al piano Pro o Elite AI.`;
         setErrorMsgCust(msg);
         showWarning(msg, "Limite mensile report Clienti");
         return;
