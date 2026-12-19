@@ -37,6 +37,7 @@ import { openExternalUrl } from "../lib/navigation";
 import { useNotification } from "../context/NotificationContext";
 import { COUNTRY_PREFIXES, splitPhoneNumber, isValidPartitaIva } from "../lib/validation";
 import { detectIsMobileApp } from "../lib/platform";
+import { usePaidPlansEnabled } from "../lib/billingStatus";
 import {
   reauthenticateAppleForDeletion,
   reauthenticateGoogleForDeletion,
@@ -80,6 +81,7 @@ export default function AccountInfoScreen() {
   } = useBusiness();
   const { showWarning, showInfo, showSuccess, showError, confirm } = useNotification();
   const isNativeApp = detectIsMobileApp();
+  const { paidPlansEnabled } = usePaidPlansEnabled();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [activeTab, setActiveTab] = useState<"profilo" | "fatturazione" | "automazioni" | "abbonamento">("profilo");
@@ -1039,18 +1041,15 @@ export default function AccountInfoScreen() {
         }
       }
 
-      let priceId = "";
-      if (planKey === "pro") {
-        priceId = isYearlyBilling
-          ? (import.meta as any).env.VITE_STRIPE_PRICE_PRO_Y
-          : (import.meta as any).env.VITE_STRIPE_PRICE_PRO_M;
-      } else if (planKey === "elite_ai") {
-        priceId = isYearlyBilling
-          ? (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_Y
-          : (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_M;
+      if (!paidPlansEnabled && (planKey === "pro" || planKey === "elite_ai")) {
+        showInfo(
+          "I piani Pro ed Elite AI sono attualmente in preparazione durante la fase di lancio gratuito. Il Piano Gratis resta completamente attivo.",
+          "Piani a pagamento in arrivo"
+        );
+        return;
       }
 
-      // Richiede la sessione di checkout Stripe (oppure cambio piano immediato in-place se già abbonato)
+      // Richiede la sessione di checkout Stripe (Price ID risolto esclusivamente lato server)
       const response = await authFetch("/api/stripe/create-checkout-session", {
         method: "POST",
         body: JSON.stringify({
@@ -1058,7 +1057,6 @@ export default function AccountInfoScreen() {
           billingCycle: isYearlyBilling ? "yearly" : "monthly",
           ownerId,
           customerEmail: auth.currentUser?.email,
-          priceId: priceId || undefined,
           stripeCustomerId: stripeCustomerId || undefined
         })
       });
@@ -2491,6 +2489,15 @@ export default function AccountInfoScreen() {
             ) : (
               /* Main Pricing Section Card (Web Only) */
               <div className="bg-white border border-slate-200/80 rounded-3xl p-5 sm:p-8 shadow-2xs space-y-7">
+                {!paidPlansEnabled && (
+                  <div className="bg-blue-50/80 border border-[#1a3a8f]/20 rounded-2xl p-4 flex items-start gap-3 text-xs sm:text-sm text-[#1a2035]">
+                    <Sparkles className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                    <p className="leading-relaxed">
+                      <strong>Fase Lancio Gratuito:</strong> il tuo <strong>Piano Gratis (€0/mese)</strong> è completamente attivo su Web e App mobile. L&apos;attivazione dei piani <strong>Pro</strong> ed <strong>Elite AI</strong> sarà disponibile a breve.
+                    </p>
+                  </div>
+                )}
+
                 {/* Responsive Billing Cycle Switcher */}
                 <div className="flex flex-col items-center text-center space-y-2.5">
                   <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
@@ -2707,6 +2714,13 @@ export default function AccountInfoScreen() {
                         if (userRole !== "owner") {
                           return <div className="text-center text-slate-400 text-[11px] font-semibold">Sola lettura</div>;
                         }
+                        if (!paidPlansEnabled) {
+                          return (
+                            <div className="w-full text-center bg-slate-100 border border-slate-200 text-slate-500 font-bold py-3.5 px-4 rounded-2xl text-xs uppercase tracking-wider">
+                              In arrivo a breve
+                            </div>
+                          );
+                        }
                         return (
                           <button
                             type="button"
@@ -2819,6 +2833,13 @@ export default function AccountInfoScreen() {
                         }
                         if (userRole !== "owner") {
                           return <div className="text-center text-slate-400 text-[11px] font-semibold">Sola lettura</div>;
+                        }
+                        if (!paidPlansEnabled) {
+                          return (
+                            <div className="w-full text-center bg-amber-50 border border-amber-200/80 text-amber-800 font-bold py-3.5 px-4 rounded-2xl text-xs uppercase tracking-wider">
+                              In arrivo a breve
+                            </div>
+                          );
                         }
                         return (
                           <button

@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { PLAN_LIMITS, hasReceptionistAccess, hasOperatorAccountAccess } from "../../lib/plans";
 import { detectIsMobileApp } from "../../lib/platform";
+import { usePaidPlansEnabled } from "../../lib/billingStatus";
 import { authFetch } from "../../lib/api";
 import { openExternalUrl } from "../../lib/navigation";
 import { useNotification } from "../../context/NotificationContext";
@@ -76,6 +77,7 @@ interface SubscriptionGuardProps {
 export default function SubscriptionGuard({ children }: SubscriptionGuardProps) {
   const { user, ownerId, userRole, businessSettings, loading } = useBusiness();
   const { showError, showInfo } = useNotification();
+  const { paidPlansEnabled } = usePaidPlansEnabled();
   const [isYearlyBilling, setIsYearlyBilling] = useState(false);
   const [purchasingPlan, setPurchasingPlan] = useState<string | null>(null);
   const [hasProcessedSuccessUrl, setHasProcessedSuccessUrl] = useState(false);
@@ -420,23 +422,19 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
     }
 
     if (userRole !== "owner" || !ownerId) return;
+    if (planKey !== "free" && !paidPlansEnabled) {
+      showInfo(
+        "I piani Pro ed Elite AI sono attualmente in preparazione durante la fase di lancio gratuito. Il Piano Gratis resta completamente attivo.",
+        "Piani a pagamento in arrivo"
+      );
+      return;
+    }
 
     setPurchasingPlan(planKey);
     try {
       const isYearly = isYearlyBilling;
-      
-      let priceId = "";
-      if (planKey === "pro") {
-        priceId = isYearly
-          ? (import.meta as any).env.VITE_STRIPE_PRICE_PRO_Y
-          : (import.meta as any).env.VITE_STRIPE_PRICE_PRO_M;
-      } else if (planKey === "elite_ai") {
-        priceId = isYearly
-          ? (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_Y
-          : (import.meta as any).env.VITE_STRIPE_PRICE_ELITE_M;
-      }
 
-      // Richiede la sessione di checkout Stripe al backend
+      // Richiede la sessione di checkout Stripe al backend (Price ID risolto lato server)
       const response = await authFetch("/api/stripe/create-checkout-session", {
         method: "POST",
         body: JSON.stringify({
@@ -444,7 +442,6 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
           billingCycle: isYearly ? "yearly" : "monthly",
           ownerId,
           customerEmail: user?.email,
-          priceId: priceId || undefined,
           stripeCustomerId: businessSettings?.stripeCustomerId || undefined
         })
       });
@@ -910,29 +907,35 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
                       </div>
 
                       <div className="pt-8">
-                        <button
-                          onClick={(e) => handleSelectPlan(key, e)}
-                          disabled={purchasingPlan !== null}
-                          className={`w-full py-3.5 px-4 rounded-2xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-all ${
-                            isElite
-                              ? "bg-amber-600 hover:bg-amber-700 text-white shadow-2xs"
-                              : isPro
-                              ? "bg-[#1a3a8f] hover:bg-[#132c6e] text-white shadow-2xs"
-                              : "bg-slate-800 hover:bg-slate-700 text-white"
-                          } disabled:opacity-50`}
-                        >
-                          {purchasingPlan === key ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin text-white" />
-                              <span>Attivazione...</span>
-                            </>
-                          ) : (
-                            <>
-                              <span>Attiva {limit.name}</span>
-                              <ArrowRight className="w-4 h-4" />
-                            </>
-                          )}
-                        </button>
+                        {key !== "free" && !paidPlansEnabled ? (
+                          <div className="w-full py-3.5 px-4 rounded-2xl text-xs font-bold uppercase tracking-wider text-center bg-slate-100 border border-slate-200 text-slate-500">
+                            In arrivo a breve
+                          </div>
+                        ) : (
+                          <button
+                            onClick={(e) => handleSelectPlan(key, e)}
+                            disabled={purchasingPlan !== null}
+                            className={`w-full py-3.5 px-4 rounded-2xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-all ${
+                              isElite
+                                ? "bg-amber-600 hover:bg-amber-700 text-white shadow-2xs"
+                                : isPro
+                                ? "bg-[#1a3a8f] hover:bg-[#132c6e] text-white shadow-2xs"
+                                : "bg-slate-800 hover:bg-slate-700 text-white"
+                            } disabled:opacity-50`}
+                          >
+                            {purchasingPlan === key ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin text-white" />
+                                <span>Attivazione...</span>
+                              </>
+                            ) : (
+                              <>
+                                <span>Attiva {limit.name}</span>
+                                <ArrowRight className="w-4 h-4" />
+                              </>
+                            )}
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -945,7 +948,7 @@ export default function SubscriptionGuard({ children }: SubscriptionGuardProps) 
           <div className="flex flex-col sm:flex-row items-center justify-center gap-2 text-[10px] text-slate-400 font-medium">
             <ShieldCheck className="w-4 h-4 text-emerald-500" />
             <span>
-              {detectIsMobileApp()
+              {detectIsMobileApp() || !paidPlansEnabled
                 ? "SforbiciaSmart Cloud — Infrastruttura cloud sicura e cifrata."
                 : "SforbiciaSmart Cloud — Pagamenti sicuri certificati Stripe."}
             </span>

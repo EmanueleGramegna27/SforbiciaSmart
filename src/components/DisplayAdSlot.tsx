@@ -3,6 +3,7 @@ import { Sparkles, ArrowRight, Megaphone } from "lucide-react";
 import { useBusiness } from "../context/BusinessContext";
 import { shouldShowDisplayAds } from "../lib/plans";
 import { detectIsMobileApp } from "../lib/platform";
+import { usePaidPlansEnabled } from "../lib/billingStatus";
 import {
   COOKIE_CONSENT_CHANGED_EVENT,
   hasAdvertisingConsent,
@@ -21,6 +22,7 @@ declare global {
 
 export default function DisplayAdSlot({ onUpgradeClick }: DisplayAdSlotProps) {
   const { businessSettings, userRole } = useBusiness();
+  const paidPlansEnabled = usePaidPlansEnabled();
   const adPushedRef = useRef(false);
   const [adConsentGranted, setAdConsentGranted] = useState<boolean>(
     () => hasAdvertisingConsent() || isExternalGoogleCmpActive()
@@ -77,31 +79,15 @@ export default function DisplayAdSlot({ onUpgradeClick }: DisplayAdSlotProps) {
     return null;
   }
 
-  // Native Mobile App (iOS / Android): AdMob-ready discrete banner slot (zero AdSense scripts, zero prices/external checkout links)
+  // Native Mobile App (iOS / Android): completely hidden until AdMob SDK is intentionally integrated
+  // (keeps App Store & Google Play "No ads" declaration 100% truthful with zero empty ad placeholders)
   if (isNativeApp) {
-    return (
-      <aside
-        aria-label="Spazio Sponsorizzato Piano Gratis"
-        data-ad-provider="admob-ready"
-        className="bg-white border border-slate-200/80 rounded-3xl p-4 shadow-2xs"
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-2xl bg-slate-100 border border-slate-200/80 flex items-center justify-center text-slate-500 shrink-0">
-            <Megaphone className="w-4 h-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              <span>Spazio Sponsorizzato</span>
-              <span aria-hidden="true">·</span>
-              <span>Piano Gratis</span>
-            </div>
-            <p className="text-xs font-semibold text-slate-600 leading-snug">
-              Gli spazi pubblicitari non vengono mostrati sugli account con piano Pro o Elite AI attivo.
-            </p>
-          </div>
-        </div>
-      </aside>
-    );
+    return null;
+  }
+
+  // Web: hide completely while both AdSense and paid plans are paused (launch phase)
+  if (!hasAdSenseConfig && !paidPlansEnabled) {
+    return null;
   }
 
   return (

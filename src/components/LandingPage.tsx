@@ -36,6 +36,7 @@ import lookBeforeImg from "../assets/images/look_ai_before_1795004039966.webp";
 import lookAfterImg from "../assets/images/look_ai_after_1795004039052.webp";
 import { openCookiePreferences } from "../lib/cookieConsent";
 import { detectIsMobileApp } from "../lib/platform";
+import { usePaidPlansEnabled } from "../lib/billingStatus";
 import {
   LEGAL_CONFIG,
   hasFiscalEntityDetails,
@@ -562,6 +563,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
   const [selectedPromptId, setSelectedPromptId] = useState<string>(COACH_PROMPTS[0].id);
 
   // Act 4: Pricing, FAQ, Guides & Legal Modals
+  const { paidPlansEnabled } = usePaidPlansEnabled();
   const [billingCycle, setBillingCycle] = useState<"monthly" | "annual">("monthly");
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
   const [guideCategory, setGuideCategory] = useState<
@@ -1960,6 +1962,17 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                 </div>
               </div>
 
+              {!paidPlansEnabled && (
+                <div className="bg-blue-50/80 border border-[#1a3a8f]/20 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm text-[#1a2035] shadow-2xs">
+                  <div className="flex items-start gap-2.5">
+                    <Sparkles className="w-4 h-4 text-[#1a3a8f] shrink-0 mt-0.5" />
+                    <p className="leading-relaxed">
+                      <strong>Fase Lancio Gratuito attiva:</strong> puoi registrarti subito sul <strong>Piano Gratis (€0/mese)</strong> e usare SforbiciaSmart da Web e App Mobile (iOS e Android) senza alcuna carta. I piani <strong>Pro</strong> ed <strong>Elite AI</strong> saranno attivabili a breve.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* 3 Pricing Cards */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
                 {/* Plan 1: Gratis */}
@@ -2060,7 +2073,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                     onClick={() => onOpenAuth("register")}
                     className="w-full min-h-[48px] py-3 px-4 text-xs sm:text-sm font-bold uppercase tracking-wider text-white bg-[#1a3a8f] hover:bg-[#132c6e] rounded-2xl shadow-md shadow-blue-900/15 transition-colors cursor-pointer"
                   >
-                    Attiva Piano Pro
+                    {paidPlansEnabled ? "Attiva Piano Pro" : "In arrivo · Inizia Gratis"}
                   </button>
                 </div>
 
@@ -2111,7 +2124,7 @@ export default function LandingPage({ onOpenAuth, isAuthenticated = false }: Lan
                     onClick={() => onOpenAuth("register")}
                     className="w-full min-h-[48px] py-3 px-4 text-xs sm:text-sm font-bold uppercase tracking-wider text-[#1a2035] bg-amber-400 hover:bg-amber-300 rounded-2xl transition-colors cursor-pointer shadow-sm"
                   >
-                    Scegli Elite AI
+                    {paidPlansEnabled ? "Scegli Elite AI" : "In arrivo · Inizia Gratis"}
                   </button>
                 </div>
               </div>

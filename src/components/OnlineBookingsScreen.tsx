@@ -27,6 +27,7 @@ import {
 import { useBusiness } from "../context/BusinessContext";
 import { useNotification } from "../context/NotificationContext";
 import { authFetch } from "../lib/api";
+import { exportDataUrlFile } from "../lib/fileExport";
 import { hasOnlineBookingAccess } from "../lib/plans";
 import { detectIsMobileApp } from "../lib/platform";
 import {
@@ -366,15 +367,18 @@ export default function OnlineBookingsScreen({ setCurrentTab }: OnlineBookingsSc
     await handleCopyLink();
   };
 
-  const handleDownloadQr = () => {
+  const handleDownloadQr = async () => {
     if (!qrDataUrl || !config) return;
-    const link = document.createElement("a");
-    link.href = qrDataUrl;
-    link.download = `qr-prenota-${config.slug || "salone"}.png`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showSuccess("QR Code scaricato.");
+    try {
+      await exportDataUrlFile(
+        qrDataUrl,
+        `qr-prenota-${config.slug || "salone"}.png`,
+        `QR Code Prenotazione - ${selectedSalon?.name || "SforbiciaSmart"}`
+      );
+      showSuccess(isNativeApp ? "QR Code pronto per il salvataggio o la condivisione." : "QR Code scaricato.");
+    } catch {
+      showError("Impossibile esportare il QR Code. Riprova.");
+    }
   };
 
   const updateDaySchedule = (

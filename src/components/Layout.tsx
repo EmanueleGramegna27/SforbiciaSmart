@@ -144,6 +144,28 @@ export default function Layout({
     }
   };
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const defaultTab = isOperator ? "appointments" : "dashboard";
+    const handleAndroidBack = () => {
+      if (mobileMenuOpen) {
+        setMobileMenuOpen(false);
+        return true;
+      }
+      if (currentTab !== defaultTab) {
+        setCurrentTab(defaultTab);
+        return true;
+      }
+      return false;
+    };
+    (window as any).__sforbiciaHandleAndroidBack = handleAndroidBack;
+    return () => {
+      if ((window as any).__sforbiciaHandleAndroidBack === handleAndroidBack) {
+        delete (window as any).__sforbiciaHandleAndroidBack;
+      }
+    };
+  }, [mobileMenuOpen, currentTab, isOperator, setCurrentTab]);
+
   const getBreadcrumb = () => {
     switch (currentTab) {
       case "dashboard":

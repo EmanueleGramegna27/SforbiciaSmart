@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useBusiness } from "../context/BusinessContext";
 import { getPlanLimits } from "../lib/plans";
 import { authFetch } from "../lib/api";
+import { exportBlobFile } from "../lib/fileExport";
 import {
   Camera,
   Upload,
@@ -703,6 +704,16 @@ export default function HairLookStudio() {
         /iphone|ipad|ipod/.test(ua) ||
         (typeof navigator !== "undefined" && navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
       const isMobileDevice = isIOSDevice || /android|mobile/.test(ua);
+
+      // Native Android Capacitor bridge (FileProvider Share/Save sheet)
+      if (typeof (window as any).SforbiciaAndroidExport?.exportBase64File === "function") {
+        const exported = await exportBlobFile(blob, filename, "Consulenza Look AI - SforbiciaSmart");
+        if (exported) {
+          setDownloadToast("Foto pronta! Scegli dove salvarla o condividerla.");
+          setTimeout(() => setDownloadToast(""), 3500);
+          return;
+        }
+      }
 
       // On mobile (especially iOS Safari & installed iOS PWA), Web Share with File opens the native
       // Share Sheet with "Salva immagine" straight into Photos or instant WhatsApp photo sharing.

@@ -3577,12 +3577,71 @@ const rawStripeApiKey = (process.env.STRIPE_SECRET_KEY || "").trim().replace(/^[
 const STRIPE_SECRET_KEY = rawStripeApiKey;
 
 const STRIPE_WEBHOOK_SECRET = (process.env.STRIPE_WEBHOOK_SECRET || "").trim().replace(/^['"`]+|['"`]+$/g, "");
+const PLATFORM_ADMIN_BILLING_EMAIL = "emanuelegramegna27@gmail.com";
+
+function isPaidPlansPubliclyEnabled(): boolean {
+  return sanitizeEnv(process.env.PAID_PLANS_ENABLED).toLowerCase() === "true";
+}
+
+function isAdminSandboxTestAllowed(callerEmail?: string | null): boolean {
+  if (sanitizeEnv(process.env.ALLOW_ADMIN_SANDBOX_TEST).toLowerCase() !== "true") {
+    return false;
+  }
+  return String(callerEmail || "").trim().toLowerCase() === PLATFORM_ADMIN_BILLING_EMAIL;
+}
+
+function evaluateBillingGate(
+  keys: { useReal: boolean; environment: "production" | "sandbox" },
+  callerEmail?: string | null
+): { allowed: true } | { allowed: false; status: number; code: string; error: string } {
+  const publicEnabled = isPaidPlansPubliclyEnabled();
+  const adminSandboxAllowed = isAdminSandboxTestAllowed(callerEmail);
+
+  if (!publicEnabled && !adminSandboxAllowed) {
+    return {
+      allowed: false,
+      status: 403,
+      code: "BILLING_PAUSED",
+      error: "I piani Pro ed Elite AI sono attualmente in pausa durante la fase di lancio gratuito. Il Piano Gratis è completamente attivo e disponibile.",
+    };
+  }
+
+  // Anti-sandbox safety guard: when public paid plans are enabled in production,
+  // strictly refuse test keys (sk_test_...) so real customers can never hit Sandbox.
+  if (publicEnabled && process.env.NODE_ENV === "production" && keys.environment !== "production") {
+    return {
+      allowed: false,
+      status: 503,
+      code: "STRIPE_LIVE_KEY_REQUIRED",
+      error: "Servizio pagamenti temporaneamente non disponibile. Riprova più tardi.",
+    };
+  }
+
+  return { allowed: true };
+}
+
+// Public read-only billing availability endpoint (exposes zero secrets or keys)
+app.get("/api/billing/status", (_req, res) => {
+  const publicEnabled = isPaidPlansPubliclyEnabled();
+  const liveReady =
+    process.env.NODE_ENV !== "production" || STRIPE_SECRET_KEY.startsWith("sk_live_");
+  res.setHeader("Cache-Control", "no-store");
+  return res.json({
+    success: true,
+    paidPlansEnabled: publicEnabled && liveReady,
+  });
+});
 
 // Helper to resolve Stripe credentials strictly from environment Secrets
-async function getStripeKeys(_ownerId?: string) {
+async function getStripeKeys(_ownerId?: string): Promise<{
+  apiKey: string;
+  publishableKey: string;
+  environment: "production" | "sandbox";
+  useReal: boolean;
+}> {
   const apiKey = STRIPE_SECRET_KEY;
   const publishableKey = (process.env.VITE_STRIPE_PUBLISHABLE_KEY || "").trim().replace(/^['"`]+|['"`]+$/g, "");
-  const environment = apiKey.startsWith("sk_live_") ? "production" : "sandbox";
+  const environment: "production" | "sandbox" = apiKey.startsWith("sk_live_") ? "production" : "sandbox";
   const useReal = !!apiKey && !apiKey.startsWith("sk_mock_") && apiKey.length > 5;
 
   return {
@@ -3936,7 +3995,7 @@ async function reconcileCustomerSubscriptions(
 
 // 1. Endpoint to generate a checkout session OR switch an existing active subscription in-place (Opzione A with proration)
 app.post("/api/stripe/create-checkout-session", requireAuth, async (req: AuthenticatedRequest, res) => {
-  const { planKey, billingCycle, ownerId, customerEmail, priceId: frontendPriceId, stripeCustomerId } = req.body;
+  const { planKey, billingCycle, ownerId, customerEmail, stripeCustomerId } = req.body;
 
   if (!planKey || !billingCycle || !ownerId) {
     return res.status(400).json({ success: false, error: "Dati di checkout mancanti o non validi." });
@@ -3952,6 +4011,16 @@ app.post("/api/stripe/create-checkout-session", requireAuth, async (req: Authent
 
   const normalizedCycle: "monthly" | "yearly" = billingCycle === "yearly" ? "yearly" : "monthly";
   const keys = await getStripeKeys(ownerId);
+
+  const gate = evaluateBillingGate(keys, req.authUser?.email);
+  if ("error" in gate) {
+    return res.status(gate.status).json({
+      success: false,
+      code: gate.code,
+      error: gate.error,
+    });
+  }
+
   const useRealStripe = keys.useReal;
 
   if (!useRealStripe) {
@@ -3969,13 +4038,12 @@ app.post("/api/stripe/create-checkout-session", requireAuth, async (req: Authent
     });
   }
 
-  let priceId = frontendPriceId;
-  if (!priceId) {
-    if (planKey === "pro") {
-      priceId = normalizedCycle === "yearly" ? STRIPE_PRICE_PRO_YEARLY : STRIPE_PRICE_PRO_MONTHLY;
-    } else if (planKey === "elite_ai") {
-      priceId = normalizedCycle === "yearly" ? STRIPE_PRICE_ELITE_AI_YEARLY : STRIPE_PRICE_ELITE_AI_MONTHLY;
-    }
+  // Strictly derive Stripe Price ID server-side (never trust client-supplied priceId)
+  let priceId = "";
+  if (planKey === "pro") {
+    priceId = normalizedCycle === "yearly" ? STRIPE_PRICE_PRO_YEARLY : STRIPE_PRICE_PRO_MONTHLY;
+  } else if (planKey === "elite_ai") {
+    priceId = normalizedCycle === "yearly" ? STRIPE_PRICE_ELITE_AI_YEARLY : STRIPE_PRICE_ELITE_AI_MONTHLY;
   }
 
   if (!priceId || priceId.startsWith("price_mock_")) {
@@ -4317,6 +4385,14 @@ app.get("/api/stripe/payment-success", async (req, res) => {
   let subId = (subscription_id as string) || `sub_mock_${finalOwnerId}_${Date.now()}`;
 
   const keys = await getStripeKeys(finalOwnerId);
+  const publicEnabled = isPaidPlansPubliclyEnabled();
+  const allowAdminSandbox = sanitizeEnv(process.env.ALLOW_ADMIN_SANDBOX_TEST).toLowerCase() === "true";
+  if (!publicEnabled && !allowAdminSandbox) {
+    return res.status(403).send("<h1>I piani a pagamento sono temporaneamente in pausa</h1>");
+  }
+  if (publicEnabled && process.env.NODE_ENV === "production" && keys.environment !== "production") {
+    return res.status(503).send("<h1>Servizio pagamenti temporaneamente non disponibile</h1>");
+  }
   if (keys.useReal || process.env.NODE_ENV === "production") {
     if (!keys.useReal || !session_id || !String(session_id).startsWith("cs_")) {
       return res.status(403).send("<h1>Sessione di pagamento Stripe mancante o non autorizzata</h1>");
@@ -4324,6 +4400,9 @@ app.get("/api/stripe/payment-success", async (req, res) => {
     try {
       const stripe = getStripeInstance(keys.apiKey);
       const session = await stripe.checkout.sessions.retrieve(String(session_id));
+      if (publicEnabled && process.env.NODE_ENV === "production" && !session.livemode) {
+        return res.status(403).send("<h1>Sessione non valida in ambiente di produzione</h1>");
+      }
       if (session.payment_status !== "paid" && session.status !== "complete") {
         return res.status(402).send("<h1>Pagamento non ancora confermato da Stripe</h1>");
       }
@@ -4386,6 +4465,10 @@ app.post("/api/stripe/confirm-session", requireAuth, async (req: AuthenticatedRe
 
   try {
     const keys = await getStripeKeys(uid);
+    const gate = evaluateBillingGate(keys, req.authUser?.email);
+    if ("error" in gate) {
+      return res.status(gate.status).json({ success: false, code: gate.code, error: gate.error });
+    }
     if (!keys.useReal) {
       return res.status(400).json({ success: false, error: "Modalità Stripe reale non attiva." });
     }
@@ -4393,6 +4476,9 @@ app.post("/api/stripe/confirm-session", requireAuth, async (req: AuthenticatedRe
     const stripe = getStripeInstance(keys.apiKey);
     const session = await stripe.checkout.sessions.retrieve(sessionId);
 
+    if (isPaidPlansPubliclyEnabled() && process.env.NODE_ENV === "production" && !session.livemode) {
+      return res.status(403).json({ success: false, error: "Sessione Stripe non valida in produzione." });
+    }
     if (session.payment_status !== "paid" && session.status !== "complete") {
       return res.status(402).json({ success: false, error: "Pagamento non ancora confermato da Stripe." });
     }
@@ -4455,6 +4541,15 @@ app.post("/api/stripe/sync-subscription", requireAuth, async (req: Authenticated
 
   try {
     const keys = await getStripeKeys(uid);
+    const gate = evaluateBillingGate(keys, req.authUser?.email);
+    if ("error" in gate) {
+      return res.json({
+        success: true,
+        synced: false,
+        billingPaused: true,
+        message: gate.error,
+      });
+    }
     if (!keys.useReal) {
       return res.json({ success: true, synced: false, message: "Stripe reale non configurato in questo ambiente." });
     }
@@ -4503,6 +4598,14 @@ app.post("/api/stripe/create-portal-session", requireAuth, async (req: Authentic
 
   try {
     const keys = await getStripeKeys(ownerId);
+    const gate = evaluateBillingGate(keys, req.authUser?.email);
+    if ("error" in gate) {
+      return res.status(gate.status).json({
+        success: false,
+        code: gate.code,
+        error: gate.error,
+      });
+    }
 
     if (keys.useReal) {
       const stripe = getStripeInstance(keys.apiKey);
@@ -4807,15 +4910,30 @@ app.post("/api/stripe/webhook", async (req: AuthenticatedRequest, res) => {
         console.error("[Stripe Webhook Signature Error]:", sigErr?.message || sigErr);
         return res.status(400).json({ success: false, error: `Firma Webhook non valida: ${sigErr?.message}` });
       }
-    } else if (keys.environment === "production") {
-      console.error("[Stripe Webhook Security Error] STRIPE_WEBHOOK_SECRET mancante in ambiente live.");
+    } else if (process.env.NODE_ENV === "production" || keys.environment === "production") {
+      console.error("[Stripe Webhook Security Error] STRIPE_WEBHOOK_SECRET mancante in produzione.");
       return res.status(500).json({ success: false, error: "STRIPE_WEBHOOK_SECRET non configurato sul server." });
     } else {
-      console.warn("[Stripe Webhook Sandbox] STRIPE_WEBHOOK_SECRET non impostato: elaborazione payload senza verifica firma.");
+      console.warn("[Stripe Webhook Local Dev] STRIPE_WEBHOOK_SECRET non impostato in dev locale.");
       event = req.body;
     }
+  } else if (process.env.NODE_ENV === "production") {
+    return res.status(403).json({ success: false, error: "Webhook Stripe non attivo in questo ambiente." });
   } else {
     event = req.body;
+  }
+
+  const publicEnabled = isPaidPlansPubliclyEnabled();
+  const allowAdminSandbox = sanitizeEnv(process.env.ALLOW_ADMIN_SANDBOX_TEST).toLowerCase() === "true";
+
+  // Strictly block test-mode webhook events when production live billing is active
+  if (publicEnabled && process.env.NODE_ENV === "production" && event.livemode !== true) {
+    return res.json({ received: true, ignored: "non_live_event" });
+  }
+
+  // When paid plans are paused, ignore all activation/billing webhook events (preventing sandbox escalations)
+  if (!publicEnabled && !allowAdminSandbox && event.type !== "customer.subscription.deleted") {
+    return res.json({ received: true, ignored: "billing_paused" });
   }
 
   try {
