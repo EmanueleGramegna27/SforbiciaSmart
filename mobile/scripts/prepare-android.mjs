@@ -697,6 +697,7 @@ public class MainActivity extends BridgeActivity {
                 if (safeName.length() > 120) {
                     safeName = safeName.substring(safeName.length() - 120);
                 }
+                final String finalSafeName = safeName;
 
                 final File exportDir = new File(getCacheDir(), "shared_exports");
                 if (!exportDir.exists() && !exportDir.mkdirs()) {
@@ -704,7 +705,7 @@ public class MainActivity extends BridgeActivity {
                 }
                 pruneOldExports(exportDir);
 
-                final File outFile = new File(exportDir, safeName);
+                final File outFile = new File(exportDir, finalSafeName);
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
                     fos.write(fileBytes);
                     fos.flush();
@@ -728,8 +729,8 @@ public class MainActivity extends BridgeActivity {
                         Intent shareIntent = new Intent(Intent.ACTION_SEND);
                         shareIntent.setType(safeMime);
                         shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
-                        shareIntent.putExtra(Intent.EXTRA_SUBJECT, safeName);
-                        shareIntent.setClipData(ClipData.newRawUri(safeName, contentUri));
+                        shareIntent.putExtra(Intent.EXTRA_SUBJECT, finalSafeName);
+                        shareIntent.setClipData(ClipData.newRawUri(finalSafeName, contentUri));
                         shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         Intent chooser = Intent.createChooser(shareIntent, chooserTitle);
                         chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
