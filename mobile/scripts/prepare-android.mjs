@@ -2,7 +2,7 @@
  * Script automatico di preparazione Android per Google Play Console (eseguito su Codemagic / CI o PC locale).
  *
  * Cosa fa automaticamente dopo `npx cap add android && npx cap sync android`:
- * 1. Aggiorna `android/variables.gradle` a `minSdkVersion = 24`, `compileSdkVersion = 35` e `targetSdkVersion = 35` (Android 15, obbligatorio su Google Play)
+ * 1. Aggiorna `android/variables.gradle` a `minSdkVersion = 24`, `compileSdkVersion = 36` e `targetSdkVersion = 36` (Android 16, obbligatorio su Google Play) e aggiunge `android.suppressUnsupportedCompileSdk=36` in `gradle.properties`
  * 2. Genera automaticamente icone Android ridimensionate alle esatte densità `mipmap-mdpi..xxxhdpi` + Adaptive Icon foreground con safe-zone centrata su sfondo `#1a3a8f` (zero ritagli sulla home screen)
  * 3. Configura tema, colori brand `#1a3a8f`/`#f8f9fc` e Splash Screen nativa Android 7–15 (`colors.xml`, `styles.xml`, `values-v31/styles.xml`, `drawable/splash.xml`)
  * 4. Aggiorna `AndroidManifest.xml` (solo permessi necessari: `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `CAMERA` con `required="false"`) e `res/xml/file_paths.xml` per `FileProvider`
@@ -227,16 +227,27 @@ function encodePngFromRgba(img) {
 }
 
 // ============================================================================
-// 1. Aggiorna android/variables.gradle a minSdk=24, compileSdk=35, targetSdk=35
+// 1. Aggiorna android/variables.gradle a minSdk=24, compileSdk=36, targetSdk=36 (Android 16)
 // ============================================================================
 const variablesGradlePath = path.join(androidDir, "variables.gradle");
 if (fs.existsSync(variablesGradlePath)) {
   let varsGradle = fs.readFileSync(variablesGradlePath, "utf8");
-  varsGradle = varsGradle.replace(/compileSdkVersion\s*=\s*\d+/g, "compileSdkVersion = 35");
-  varsGradle = varsGradle.replace(/targetSdkVersion\s*=\s*\d+/g, "targetSdkVersion = 35");
+  varsGradle = varsGradle.replace(/compileSdkVersion\s*=\s*\d+/g, "compileSdkVersion = 36");
+  varsGradle = varsGradle.replace(/targetSdkVersion\s*=\s*\d+/g, "targetSdkVersion = 36");
   varsGradle = varsGradle.replace(/minSdkVersion\s*=\s*\d+/g, "minSdkVersion = 24");
   fs.writeFileSync(variablesGradlePath, varsGradle, "utf8");
-  console.log("[prepare-android] Aggiornato variables.gradle (minSdk=24, compileSdk=35, targetSdk=35)");
+  console.log("[prepare-android] Aggiornato variables.gradle (minSdk=24, compileSdk=36, targetSdk=36)");
+}
+
+// Garantisce compatibilità AGP 8.2.x (Capacitor 6) con compileSdk=36 senza blocchi Gradle
+const gradlePropsPath = path.join(androidDir, "gradle.properties");
+if (fs.existsSync(gradlePropsPath)) {
+  let props = fs.readFileSync(gradlePropsPath, "utf8");
+  if (!props.includes("android.suppressUnsupportedCompileSdk")) {
+    props = `${props.trimEnd()}\nandroid.suppressUnsupportedCompileSdk=36\n`;
+    fs.writeFileSync(gradlePropsPath, props, "utf8");
+    console.log("[prepare-android] Aggiunto android.suppressUnsupportedCompileSdk=36 in android/gradle.properties");
+  }
 }
 
 // ============================================================================

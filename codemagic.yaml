@@ -83,7 +83,7 @@ workflows:
       - name: Build frontend produzione SforbiciaSmart
         script: |
           npm run build
-      - name: Generazione progetto nativo Android Capacitor (Target SDK 35)
+      - name: Generazione progetto nativo Android Capacitor (Target SDK 36)
         script: |
           rm -rf android
           npx cap add android
